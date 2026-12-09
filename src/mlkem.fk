@@ -35,9 +35,11 @@
 --
 -- Constant time: secret values meet only + - * & | ^ ~ << >> and the
 -- reductions below. No secret branch, index, `/` or `%` (KyberSlash);
--- division by q is Barrett multiply-and-shift. Every product and sum is
--- bounded well below 2^31, so the overflow checks (docs/audit I2, I3)
--- never fire and never change direction.
+-- division by q is Barrett multiply-and-shift. Every value reduced or
+-- divided is below 2^31; the Barrett products x * KK_BARRETT_M behind them
+-- go above 2^31 (7 * KK_BARRETT_M already does) but stay below 2^60, far
+-- inside the signed 64-bit range. So the overflow checks (docs/audit I2,
+-- I3) never fire and never change direction.
 -- ===================================================================
 
 use self::core::{kk_ct_select, kk_ct_list_eq_mask, kk_wipe_list, kk_wipe_bytes, kk_zeros, kk_same_buffer, kk_room_for}
