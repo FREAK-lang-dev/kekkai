@@ -18,6 +18,8 @@ import sys
 
 W = 64  # lane width w for b = 1600 (FIPS 202 Table 1)
 ROUNDS = 24  # 12 + 2*l, l = 6 (FIPS 202 §3.4)
+# The widest rate in use: SHAKE128, 1344 bits = 21 lanes (FIPS 202 §6.2).
+MAX_RATE_LANES = 21
 
 
 def rho_offsets():
@@ -72,6 +74,33 @@ def u64_literal(v):
     return f"(0x{hi:08X} << 32) | 0x{lo:08X}"
 
 
+def emit_rounds(emit, off, ind):
+    """The 24 rounds on the locals a00..a44, at indentation `ind`."""
+    emit(f"{ind}pilot mut ir = 0")
+    emit(f"{ind}repeat while ir < {ROUNDS} {{")
+    emit(f"{ind}    -- theta (Algorithm 1)")
+    for x in range(5):
+        emit(f"{ind}    pilot c{x} = " + " ^ ".join(lane(x, y) for y in range(5)))
+    for x in range(5):
+        emit(f"{ind}    pilot d{x} = c{(x - 1) % 5} ^ {rotl(f'c{(x + 1) % 5}', 1)}")
+    for y in range(5):
+        for x in range(5):
+            emit(f"{ind}    {lane(x, y)} = {lane(x, y)} ^ d{x}")
+    emit(f"{ind}    -- rho and pi (Algorithms 2, 3): b(y, 2x + 3y) = rot(a(x, y), r[x][y])")
+    for y in range(5):
+        for x in range(5):
+            X, Y = y, (2 * x + 3 * y) % 5
+            emit(f"{ind}    pilot b{X}{Y} = {rotl(lane(x, y), off[(x, y)])}")
+    emit(f"{ind}    -- chi (Algorithm 4): a(x, y) = b(x, y) ^ (~b(x+1, y) & b(x+2, y))")
+    for y in range(5):
+        for x in range(5):
+            emit(f"{ind}    {lane(x, y)} = b{x}{y} ^ (~b{(x + 1) % 5}{y} & b{(x + 2) % 5}{y})")
+    emit(f"{ind}    -- iota (Algorithm 6)")
+    emit(f"{ind}    a00 = a00 ^ rc[rc_at + ir]")
+    emit(f"{ind}    ir += 1")
+    emit(f"{ind}}}")
+
+
 def generate():
     off = rho_offsets()
     out = []
@@ -110,28 +139,29 @@ def generate():
     for y in range(5):
         for x in range(5):
             emit(f"    pilot mut {lane(x, y)} = st[{x + 5 * y}]")
-    emit("    pilot mut ir = 0")
-    emit(f"    repeat while ir < {ROUNDS} {{")
-    emit("        -- theta (Algorithm 1)")
-    for x in range(5):
-        emit(f"        pilot c{x} = " + " ^ ".join(lane(x, y) for y in range(5)))
-    for x in range(5):
-        emit(f"        pilot d{x} = c{(x - 1) % 5} ^ {rotl(f'c{(x + 1) % 5}', 1)}")
+    emit_rounds(emit, off, "    ")
     for y in range(5):
         for x in range(5):
-            emit(f"        {lane(x, y)} = {lane(x, y)} ^ d{x}")
-    emit("        -- rho and pi (Algorithms 2, 3): b(y, 2x + 3y) = rot(a(x, y), r[x][y])")
+            emit(f"    st[{x + 5 * y}] = {lane(x, y)}")
+    emit("}")
+    emit("")
+    emit("-- Absorb `blocks` whole blocks of `lanes` lanes (rate / 8) each from d,")
+    emit("-- read with read_int (8 bytes, little-endian = the lane byte order of")
+    emit("-- §B.1), permuting after each: Algorithm 8 step 6 for a block-aligned")
+    emit("-- run. The lanes stay in locals for the whole run. `blocks` and `lanes`")
+    emit("-- are public lengths; the branches below depend on them only.")
+    emit("task kk_keccak_absorb_blocks(st: List<int>, rc: List<int>, rc_at: int, d: ByteBuffer, blocks: int, lanes: int) -> void {")
+    emit("    pilot mut src = d")
     for y in range(5):
         for x in range(5):
-            X, Y = y, (2 * x + 3 * y) % 5
-            emit(f"        pilot b{X}{Y} = {rotl(lane(x, y), off[(x, y)])}")
-    emit("        -- chi (Algorithm 4): a(x, y) = b(x, y) ^ (~b(x+1, y) & b(x+2, y))")
-    for y in range(5):
-        for x in range(5):
-            emit(f"        {lane(x, y)} = b{x}{y} ^ (~b{(x + 1) % 5}{y} & b{(x + 2) % 5}{y})")
-    emit("        -- iota (Algorithm 6)")
-    emit("        a00 = a00 ^ rc[rc_at + ir]")
-    emit("        ir += 1")
+            emit(f"    pilot mut {lane(x, y)} = st[{x + 5 * y}]")
+    emit("    pilot mut k = 0")
+    emit("    repeat while k < blocks {")
+    for i in range(MAX_RATE_LANES):
+        x, y = i % 5, i // 5
+        emit(f"        if lanes > {i} {{ {lane(x, y)} = {lane(x, y)} ^ src.read_int() }}")
+    emit_rounds(emit, off, "        ")
+    emit("        k += 1")
     emit("    }")
     for y in range(5):
         for x in range(5):
