@@ -5,3 +5,4 @@ qual/out/
 .freak/
 hangar.lock
 .freak-tmp*
+__pycache__/
