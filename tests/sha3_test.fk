@@ -11,7 +11,7 @@
 -- qual/ref/differential.py.
 use std::test::{test_assert, test_assert_int, test_assert_word}
 use self::core::{kk_hex, kk_unhex}
-use self::hash::{kk_sha3, kk_shake, kk_sha3_init, kk_shake_init, kk_sponge_absorb, kk_sponge_absorb_range, kk_sponge_absorb_list, kk_sha3_final, kk_shake_squeeze, kk_shake_squeeze_list, kk_sponge_wipe, kk_sha3_256, kk_shake128}
+use self::hash::{kk_sha3, kk_shake, kk_sha3_init, kk_shake_init, kk_sponge_absorb, kk_sponge_absorb_range, kk_sponge_absorb_list, kk_sha3_final, kk_sha3_final_list, kk_shake_squeeze, kk_shake_squeeze_list, kk_sponge_wipe, kk_sha3_256, kk_shake128}
 
 -- The test message pattern: byte i is (7i + 3) mod 256.
 task pattern(n: int) -> ByteBuffer {
@@ -251,6 +251,41 @@ task refusal_checks() -> void {
     test_assert_word("refused ranges left the state alone", kk_hex(erp), kk_hex(out))
     empty.release()
     erp.release()
+    -- The state can't be its own output or input list.
+    pilot xo = kk_shake_init(128)
+    test_assert("squeeze into the state refused", not kk_shake_squeeze_list(xo, 1, xo))
+    test_assert_int("state kept its size", 32, xo.length())
+    test_assert("absorb the state refused", not kk_sponge_absorb_list(xo, xo, 0, 8))
+    pilot s3 = kk_sha3_init(256)
+    test_assert("sha3 final into the state refused", not kk_sha3_final_list(s3, s3))
+    -- ... and it still works afterwards, the same as a fresh one.
+    pilot fresh = ByteBuffer::new()
+    test_assert("squeeze after refusal", kk_shake_squeeze(xo, 16, fresh))
+    pilot nothing = ByteBuffer::new()
+    test_assert_word("refusals left the stream alone", shake_hex(128, nothing, 16), kk_hex(fresh))
+    fresh.release()
+    nothing.release()
+    -- A same-length list that isn't the state is still a fine output.
+    pilot other: List<int> = []
+    repeat 32 times { other.push(0) }
+    test_assert("same-length output list", kk_shake_squeeze_list(xo, 1, other))
+    test_assert_int("same-length output list grew", 33, other.length())
+    -- Damaged metadata is refused instead of indexing out of range.
+    pilot dmg = kk_sha3_init(256)
+    dmg[26] = 0 - 8
+    test_assert("negative position refused", not kk_sponge_absorb_list(dmg, other, 0, 1))
+    dmg[26] = 136
+    test_assert("position = rate while absorbing refused", not kk_sponge_absorb_list(dmg, other, 0, 1))
+    dmg[26] = 0
+    dmg[25] = 200
+    test_assert("unknown rate refused", not kk_sponge_absorb_list(dmg, other, 0, 1))
+    dmg[25] = 136
+    dmg[28] = 7
+    test_assert("unknown phase refused", not kk_sponge_absorb_list(dmg, other, 0, 1))
+    dmg[28] = 0
+    test_assert("repaired state absorbs", kk_sponge_absorb_list(dmg, other, 0, 1))
+    -- An oversized SHAKE request is refused before the input is read.
+    test_assert("oversized one-shot shake refused", not kk_shake(128, data, 16777217, out))
     -- Failed buffers are refused, and so is a list that isn't a sponge.
     pilot mut broken = ByteBuffer::new()
     broken.seek(5)

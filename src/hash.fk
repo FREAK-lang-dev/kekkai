@@ -89,13 +89,44 @@ task kk_shake_init(level: int) -> List<int> {
     give back kk_sponge_new(200 - level / 4, KK_DS_SHAKE, 0)
 }
 
+-- A live sponge: the right size and tag, and metadata that a sponge from
+-- kk_sha3_init / kk_shake_init can have (rate, domain byte and digest size
+-- of one of the six functions, a known phase, and a position inside the
+-- block; pos == rate only while squeezing, where the next squeeze permutes
+-- first). A damaged state is refused instead of indexing out of range.
 task kk_sponge_live(st: List<int>) -> bool {
     if st.length() != KK_SPONGE_SIZE { give back false }
-    give back st[KK_SPONGE_MAGIC] == KK_SPONGE_TAG
+    if st[KK_SPONGE_MAGIC] != KK_SPONGE_TAG { give back false }
+    pilot rate = st[KK_SPONGE_RATE]
+    pilot digest = st[KK_SPONGE_DIGEST]
+    pilot ds = st[KK_SPONGE_DS]
+    if digest == 0 {
+        if ds != KK_DS_SHAKE or (rate != 168 and rate != 136) { give back false }
+    } else {
+        if digest != 28 and digest != 32 and digest != 48 and digest != 64 { give back false }
+        if ds != KK_DS_SHA3 or rate != 200 - 2 * digest { give back false }
+    }
+    pilot phase = st[KK_SPONGE_PHASE]
+    pilot pos = st[KK_SPONGE_POS]
+    if phase == KK_PHASE_ABSORB { give back pos >= 0 and pos < rate }
+    if phase == KK_PHASE_SQUEEZE { give back pos >= 0 and pos <= rate }
+    give back phase == KK_PHASE_DONE
 }
 
 task kk_sponge_is_xof(st: List<int>) -> bool {
     give back st[KK_SPONGE_DIGEST] == 0
+}
+
+-- True when xs is the state itself (a list passed twice). Lists of
+-- another length can't be; for one of the same length, flip a bit of xs[0]
+-- and see whether st[0] moved, then flip it back.
+task kk_sponge_aliases(st: List<int>, xs: List<int>) -> bool {
+    if xs.length() != st.length() or xs.length() == 0 { give back false }
+    pilot before = st[0]
+    xs[0] = xs[0] ^ 1
+    pilot same = st[0] != before
+    xs[0] = xs[0] ^ 1
+    give back same
 }
 
 -- Absorb every byte of data. False (state untouched) if the sponge isn't
@@ -153,6 +184,7 @@ task kk_sponge_absorb_list(st: List<int>, xs: List<int>, from: int, count: int) 
     if not kk_sponge_live(st) { give back false }
     if st[KK_SPONGE_PHASE] != KK_PHASE_ABSORB { give back false }
     if from < 0 or count < 0 or from > xs.length() or count > xs.length() - from { give back false }
+    if kk_sponge_aliases(st, xs) { give back false }
     -- Range check first, so a bad entry can't leave a half-absorbed state.
     -- The check ORs every entry together: no early exit on a byte value.
     pilot mut bad = 0
@@ -206,7 +238,14 @@ task kk_sponge_squeeze_into(st: List<int>, n: int, out: ByteBuffer) -> void {
     pilot mut o = out
     pilot rate = st[KK_SPONGE_RATE]
     pilot mut pos = st[KK_SPONGE_POS]
-    o.reserve(o.length() + n)
+    -- Grow geometrically (like write_byte does) so many small squeezes into
+    -- one buffer don't reallocate every time; a big enough buffer is left
+    -- alone.
+    if o.capacity() - o.length() < n {
+        pilot mut want = o.capacity() * 2
+        if want < o.length() + n { want = o.length() + n }
+        o.reserve(want)
+    }
     pilot mut k = 0
     repeat while k < n {
         if pos == rate {
@@ -274,6 +313,7 @@ task kk_sha3_final(st: List<int>, out: ByteBuffer) -> bool {
 task kk_sha3_final_list(st: List<int>, xs: List<int>) -> bool {
     if not kk_sponge_live(st) { give back false }
     if kk_sponge_is_xof(st) or st[KK_SPONGE_PHASE] != KK_PHASE_ABSORB { give back false }
+    if kk_sponge_aliases(st, xs) { give back false }
     kk_sponge_pad(st)
     kk_sponge_squeeze_list_into(st, st[KK_SPONGE_DIGEST], xs)
     kk_sponge_wipe(st)
@@ -293,11 +333,13 @@ task kk_shake_squeeze(st: List<int>, n: int, out: ByteBuffer) -> bool {
     give back o.status() == 0
 }
 
--- Like kk_shake_squeeze, appending the n bytes to the list xs.
+-- Like kk_shake_squeeze, appending the n bytes to the list xs (which must
+-- not be the state itself).
 task kk_shake_squeeze_list(st: List<int>, n: int, xs: List<int>) -> bool {
     if not kk_sponge_live(st) or not kk_sponge_is_xof(st) { give back false }
     if n < 0 or n > KK_SHAKE_MAX { give back false }
     if st[KK_SPONGE_PHASE] == KK_PHASE_DONE { give back false }
+    if kk_sponge_aliases(st, xs) { give back false }
     if st[KK_SPONGE_PHASE] == KK_PHASE_ABSORB { kk_sponge_pad(st) }
     kk_sponge_squeeze_list_into(st, n, xs)
     give back true
@@ -327,6 +369,7 @@ task kk_sha3_512(data: ByteBuffer, out: ByteBuffer) -> bool { give back kk_sha3(
 
 -- One-shot SHAKE of data, n output bytes appended to out.
 task kk_shake(level: int, data: ByteBuffer, n: int, out: ByteBuffer) -> bool {
+    if n < 0 or n > KK_SHAKE_MAX { give back false }
     pilot st = kk_shake_init(level)
     if not kk_sponge_live(st) { give back false }
     pilot mut fine = out.status() == 0
