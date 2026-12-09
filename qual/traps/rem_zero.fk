@@ -1,0 +1,8 @@
+-- expect-stderr: zero
+-- x % 0 must stop the program.
+task rem(x: int, y: int) -> int { give back x % y }
+task main() {
+    say "BEFORE"
+    say rem(7, process::args_count() - 1)
+    say "AFTER"
+}

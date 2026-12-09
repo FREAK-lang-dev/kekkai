@@ -1,0 +1,18 @@
+-- ct-shape canary (qual/run_qual.py): a loop whose trip count is the
+-- argument. The ct-shape check must report its back edge as a branch
+-- that is not an overflow trap; if it ever reports this canary clean, the
+-- check has gone blind and every ct-shape pass is void.
+task kk_canary_secret_loop(x: int) -> int {
+    pilot mut s = 0
+    pilot mut i = 0
+    repeat while i < (x & 63) {
+        s = s ^ (i * 3)
+        i += 1
+    }
+    give back s
+}
+
+task main() {
+    -- The argument count keeps the input unknown to the optimizer.
+    say kk_canary_secret_loop(process::args_count() + 5).to_word()
+}

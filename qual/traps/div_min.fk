@@ -1,0 +1,8 @@
+-- expect-stderr: overflow
+-- INT_MIN / -1 has no int result and must stop the program.
+task div(x: int, y: int) -> int { give back x / y }
+task main() {
+    say "BEFORE"
+    say div(-9223372036854775807 - 1, 0 - process::args_count())
+    say "AFTER"
+}

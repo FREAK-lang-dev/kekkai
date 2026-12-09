@@ -1,0 +1,224 @@
+-- ===================================================================
+-- kekkai::core: 64-bit bit patterns, constant-time helpers, bytes, wiping
+-- ===================================================================
+-- V3.5 facts this module is built on (docs/audit/v35-integers-and-bytebuffers.md):
+--   * `int` is a 64-bit two's-complement value; `+ - *` stop the program
+--     on overflow, so nothing here relies on wraparound.
+--   * `& | ^ ~ <<` work on the full 64-bit pattern; `<<` takes the count
+--     mod 64. `>>` is arithmetic (copies the sign bit), so a logical shift
+--     is spelled with a mask: kk_lsr.
+--   * There is no uint and no literal above 0x7FFF_FFFF_FFFF_FFFF, so
+--     patterns with bit 63 set are built from two 32-bit halves: kk_u64.
+--
+-- Constant-time rules (SECURITY.md): the kk_ct_* helpers use only bitwise
+-- operations and `0 - bit`, never a comparison operator, `if`, `/` or `%`
+-- on their inputs. Their callers must not branch on the masks they return.
+-- ===================================================================
+
+use std::crypto::{crypto_wipe}
+
+-- x shifted right by n (1..63) with zeros coming in from the top.
+-- (x >> n) copies the sign; ~(-1 << (64 - n)) keeps its low 64 - n bits.
+task kk_lsr(x: int, n: int) -> int {
+    give back (x >> n) & ~(-1 << (64 - n))
+}
+
+-- x rotated left by n (1..63) as a 64-bit pattern.
+task kk_rotl(x: int, n: int) -> int {
+    give back (x << n) | ((x >> (64 - n)) & ~(-1 << n))
+}
+
+-- The 64-bit pattern hi:lo from two 32-bit halves (each 0..0xFFFF_FFFF).
+-- Lets constants with bit 63 set be written the way the standards print them.
+task kk_u64(hi: int, lo: int) -> int {
+    give back (hi << 32) | lo
+}
+
+-- -1 (all ones) when x != 0, else 0. Folds all 64 bits into bit 0 with
+-- logical shifts, so it is exact for every pattern, INT_MIN included.
+task kk_ct_nonzero_mask(x: int) -> int {
+    pilot mut y = x | kk_lsr(x, 32)
+    y = y | kk_lsr(y, 16)
+    y = y | kk_lsr(y, 8)
+    y = y | kk_lsr(y, 4)
+    y = y | kk_lsr(y, 2)
+    y = y | kk_lsr(y, 1)
+    give back 0 - (y & 1)
+}
+
+-- -1 when a == b (as 64-bit patterns), else 0.
+task kk_ct_eq_mask(a: int, b: int) -> int {
+    give back ~kk_ct_nonzero_mask(a ^ b)
+}
+
+-- -1 when a < b, else 0, for 0 <= a, b < 2^62 (a - b can't overflow and
+-- its sign bit is the answer).
+task kk_ct_lt_mask(a: int, b: int) -> int {
+    give back (a - b) >> 63
+}
+
+-- a where mask is all ones, b where it is 0 (mask must be 0 or -1).
+task kk_ct_select(mask: int, a: int, b: int) -> int {
+    give back (a & mask) | (b & ~mask)
+}
+
+-- -1 when the first n entries of a and b match, else 0. Reads all n entries
+-- whatever they hold; n is public. Entries are compared as 64-bit patterns.
+task kk_ct_list_eq_mask(a: List<int>, b: List<int>, n: int) -> int {
+    pilot mut diff = 0
+    pilot mut i = 0
+    repeat while i < n {
+        diff = diff | (a[i] ^ b[i])
+        i += 1
+    }
+    give back ~kk_ct_nonzero_mask(diff)
+}
+
+-- True when a and b hold the same bytes. The lengths are public: different
+-- lengths answer false at once, and so does a buffer whose status isn't 0
+-- (its reads answer 0, which must not count as equal bytes). Equal lengths
+-- read every byte (no early exit). Each byte is read after a seek to its
+-- index, so passing the same buffer twice (copies share one cursor) reads
+-- each byte twice instead of running off the end. Both read positions are
+-- left at 0.
+task kk_ct_bytes_equal(a: ByteBuffer, b: ByteBuffer) -> bool {
+    if a.status() != 0 or b.status() != 0 { give back false }
+    if a.length() != b.length() { give back false }
+    pilot mut x = a
+    pilot mut y = b
+    pilot mut diff = 0
+    pilot n = x.length()
+    pilot mut i = 0
+    repeat while i < n {
+        x.seek(i)
+        pilot u = x.read_byte()
+        y.seek(i)
+        diff = diff | (u ^ y.read_byte())
+        i += 1
+    }
+    x.seek(0)
+    y.seek(0)
+    give back kk_ct_nonzero_mask(diff) == 0 and x.status() == 0 and y.status() == 0
+}
+
+-- Overwrite every entry of xs with 0. Best effort: each store goes through
+-- the runtime's list set, which the compiler can't see into, but V3.5 has
+-- no wipe guarantee for List storage (Freak-lang #463).
+task kk_wipe_list(xs: List<int>) -> void {
+    pilot n = xs.length()
+    pilot mut i = 0
+    repeat while i < n {
+        xs[i] = 0
+        i += 1
+    }
+}
+
+-- Zero a ByteBuffer's whole capacity and empty it (std::crypto::crypto_wipe:
+-- stores the compiler can't drop). Bytes the buffer left behind while
+-- growing are out of reach, so secret buffers come from kk_secret_buffer.
+task kk_wipe_bytes(buf: ByteBuffer) -> void {
+    crypto_wipe(buf)
+}
+
+-- An empty buffer with room for n bytes, for secrets: it never has to grow
+-- (and leave an unwiped copy behind) as long as no more than n go in.
+task kk_secret_buffer(n: int) -> ByteBuffer {
+    give back ByteBuffer::with_capacity(n)
+}
+
+-- True when a and b are the same buffer (copies of a ByteBuffer share one
+-- buffer). Both statuses must be 0: the probe sets a's status with an
+-- out-of-range seek (which moves nothing), looks at b's, and clears a's.
+-- False when either status isn't 0.
+task kk_same_buffer(a: ByteBuffer, b: ByteBuffer) -> bool {
+    if a.status() != 0 or b.status() != 0 { give back false }
+    pilot mut x = a
+    x.seek(x.length() + 1)
+    pilot same = b.status() != 0
+    x.clear_status()
+    give back same
+}
+
+-- True when out can take n more bytes without growing: a buffer that
+-- already holds secret bytes must never move them (the old storage would
+-- be freed unwiped). An empty buffer may still grow.
+task kk_room_for(out: ByteBuffer, n: int) -> bool {
+    give back out.length() == 0 or out.capacity() - out.length() >= n
+}
+
+-- A list of n zeros.
+task kk_zeros(n: int) -> List<int> {
+    pilot xs: List<int> = []
+    xs.reserve(n)
+    repeat n times { xs.push(0) }
+    give back xs
+}
+
+-- The bytes of buf as a list of ints 0..255. buf's read position ends at 0.
+task kk_bytes_to_list(buf: ByteBuffer) -> List<int> {
+    pilot mut b = buf
+    pilot n = b.length()
+    pilot xs: List<int> = []
+    xs.reserve(n)
+    b.seek(0)
+    repeat n times { xs.push(b.read_byte()) }
+    b.seek(0)
+    give back xs
+}
+
+-- Append xs[from .. from + count) to out (each entry must be 0..255).
+task kk_list_to_bytes(xs: List<int>, from: int, count: int, out: ByteBuffer) -> void {
+    pilot mut o = out
+    pilot mut i = from
+    pilot stop = from + count
+    repeat while i < stop {
+        o.write_byte(xs[i])
+        i += 1
+    }
+}
+
+-- Lowercase hex of every byte in buf. Not for secrets (word storage can't
+-- be wiped). "" for a buffer whose status isn't 0 (its reads don't
+-- advance). buf's read position ends at 0.
+task kk_hex(buf: ByteBuffer) -> word {
+    pilot digits = "0123456789abcdef"
+    pilot mut b = buf
+    pilot mut out = ""
+    if b.status() != 0 { give back out }
+    b.seek(0)
+    repeat while b.remaining() > 0 {
+        pilot v = b.read_byte()
+        out = out + digits.substring(v >> 4, 1) + digits.substring(v & 15, 1)
+    }
+    b.seek(0)
+    give back out
+}
+
+-- 0..15 for a hex digit (either case), -1 for anything else.
+task kk_hex_digit(c: int) -> int {
+    if c >= 48 and c <= 57 { give back c - 48 }
+    if c >= 97 and c <= 102 { give back c - 87 }
+    if c >= 65 and c <= 70 { give back c - 55 }
+    give back 0 - 1
+}
+
+-- Append the bytes spelled by hex text h (even length, digits only) to out.
+-- False, with nothing appended, for anything else or an out whose status
+-- isn't 0.
+task kk_unhex(h: word, out: ByteBuffer) -> bool {
+    if out.status() != 0 { give back false }
+    pilot n = h.byte_length()
+    if (n & 1) != 0 { give back false }
+    pilot mut i = 0
+    repeat while i < n {
+        if kk_hex_digit(h.byte_at(i)) < 0 { give back false }
+        i += 1
+    }
+    pilot mut o = out
+    i = 0
+    repeat while i < n {
+        o.write_byte(kk_hex_digit(h.byte_at(i)) * 16 + kk_hex_digit(h.byte_at(i + 1)))
+        i += 2
+    }
+    give back o.status() == 0
+}

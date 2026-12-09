@@ -1,0 +1,1080 @@
+-- ===================================================================
+-- kekkai::mlkem: ML-KEM-512/768/1024 (FIPS 203, August 2024)
+-- ===================================================================
+-- EXPERIMENTAL. Conformance-tested against NIST ACVP vectors; not
+-- independently reviewed, not side-channel qualified beyond the shape
+-- checks in qual/, not validated (SECURITY.md). Algorithm numbers below are
+-- FIPS 203's.
+--
+-- Key-encapsulation API (level = 512, 768 or 1024):
+--   kk_mlkem_keygen(level, ek, dk) -> bool         Algorithm 19
+--   kk_mlkem_encaps(level, ek, key, c) -> bool     Algorithm 20
+--   kk_mlkem_decaps(level, dk, c, key) -> bool     Algorithm 21
+--   kk_mlkem_ek_bytes / _dk_bytes / _ct_bytes(level), shared key 32 bytes
+-- Outputs are appended to the given buffers. `dk` and `key` are secrets:
+-- pass buffers from kk_secret_buffer(n) and wipe them (kk_wipe_bytes) when
+-- done. A secret output that already holds bytes must have room for the
+-- new ones (kk_secret_buffer of the total): it is never grown, since
+-- growing would free its old storage unwiped. Every call answers false and
+-- appends nothing when an input fails the checks of FIPS 203 §7
+-- (type/length, ek modulus check, dk hash check), a buffer's status isn't
+-- 0, a nonempty secret output lacks room, or the public and the secret
+-- output are the same buffer. If the OS has no randomness, keygen and
+-- encaps stop the process (kk_random_fill fails closed); they never fall
+-- back. Decaps of a well-formed ciphertext always succeeds: a wrong one
+-- yields the implicit-rejection key, chosen in constant time.
+--
+-- Test-only entry points take their randomness as arguments (FIPS 203
+-- §6, "internal" functions) and are named *_derand. The randomized API
+-- calls them only with fresh OS bytes as the seeds.
+--
+-- Representation: a polynomial is 256 coefficients in [0, q), packed four
+-- per List<int> entry (64 entries; "Packed polynomials" below); a vector
+-- of k polynomials is k*64 entries, a k x k matrix k*k*64, row-major
+-- (A[i][j] at (i*k + j)*64). Byte strings are List<int> of 0..255.
+--
+-- Constant time: secret values meet only + - * & | ^ ~ << >> and the
+-- reductions below. No secret branch, index, `/` or `%` (KyberSlash);
+-- division by q is Barrett multiply-and-shift. Every value reduced or
+-- divided is below 2^31; the Barrett products x * KK_BARRETT_M behind them
+-- go above 2^31 (7 * KK_BARRETT_M already does) but stay below 2^60, far
+-- inside the signed 64-bit range. So the overflow checks (docs/audit I2,
+-- I3) never fire and never change direction.
+-- ===================================================================
+
+use self::core::{kk_ct_select, kk_ct_list_eq_mask, kk_wipe_list, kk_wipe_bytes, kk_zeros, kk_same_buffer, kk_room_for}
+use self::hash::{kk_sha3_init, kk_shake_init, kk_sponge_absorb_list, kk_sponge_absorb_range, kk_sha3_final_list, kk_shake_squeeze, kk_shake_squeeze_list, kk_sponge_wipe}
+use self::random::{kk_random_fill}
+
+-- FIPS 203 §2.4 / §8: q = 3329, n = 256, zeta = 17 (a primitive 256th
+-- root of unity mod q).
+pilot KK_Q = 3329
+pilot KK_N = 256
+pilot KK_ZETA = 17
+-- floor(2^40 / q), for Barrett division: x - ((x * m) >> 40) * q lies in
+-- [0, 2q) for 0 <= x < 2^40 (the estimate is low by at most one), and
+-- x * m < 2^63 needs x < 2^34. Every caller passes x < 2^31.
+pilot KK_BARRETT_M = 330282856
+pilot KK_BARRETT_SHIFT = 40
+-- 128^-1 mod q, the scale at the end of NTT^-1 (Algorithm 10 line 14).
+pilot KK_INV128 = 3303
+
+-- ---------------- Parameter sets (FIPS 203 Table 2) ----------------
+
+task kk_mlkem_k(level: int) -> int {
+    if level == 512 { give back 2 }
+    if level == 768 { give back 3 }
+    if level == 1024 { give back 4 }
+    give back 0
+}
+task kk_mlkem_eta1(level: int) -> int {
+    if level == 512 { give back 3 }
+    give back 2
+}
+task kk_mlkem_eta2(level: int) -> int { give back 2 }
+task kk_mlkem_du(level: int) -> int {
+    if level == 1024 { give back 11 }
+    give back 10
+}
+task kk_mlkem_dv(level: int) -> int {
+    if level == 1024 { give back 5 }
+    give back 4
+}
+
+-- Sizes (FIPS 203 Table 3): ek 384k + 32, dk 768k + 96,
+-- ciphertext 32(du k + dv), shared secret 32. 0 for an unknown level.
+task kk_mlkem_ek_bytes(level: int) -> int {
+    pilot k = kk_mlkem_k(level)
+    if k == 0 { give back 0 }
+    give back 384 * k + 32
+}
+task kk_mlkem_dk_bytes(level: int) -> int {
+    pilot k = kk_mlkem_k(level)
+    if k == 0 { give back 0 }
+    give back 768 * k + 96
+}
+task kk_mlkem_ct_bytes(level: int) -> int {
+    pilot k = kk_mlkem_k(level)
+    if k == 0 { give back 0 }
+    give back 32 * (kk_mlkem_du(level) * k + kk_mlkem_dv(level))
+}
+
+-- ---------------- Arithmetic mod q (constant time) ----------------
+
+-- x mod q for 0 <= x < 2^31.
+task kk_q_reduce(x: int) -> int {
+    pilot r = x - ((x * KK_BARRETT_M) >> KK_BARRETT_SHIFT) * KK_Q
+    -- r in [0, 2q): subtract q unless that goes negative.
+    pilot s = r - KK_Q
+    give back s + (KK_Q & (s >> 63))
+}
+
+-- (a + b) mod q and (a - b) mod q for a, b in [0, q).
+task kk_q_add(a: int, b: int) -> int {
+    pilot s = a + b - KK_Q
+    give back s + (KK_Q & (s >> 63))
+}
+task kk_q_sub(a: int, b: int) -> int {
+    pilot s = a - b
+    give back s + (KK_Q & (s >> 63))
+}
+task kk_q_mul(a: int, b: int) -> int {
+    give back kk_q_reduce(a * b)
+}
+
+-- floor(x / q) for 0 <= x < 2^31, by Barrett with one correction step.
+task kk_q_div(x: int) -> int {
+    pilot e = (x * KK_BARRETT_M) >> KK_BARRETT_SHIFT
+    pilot r = x - e * KK_Q
+    -- r in [0, 2q): the quotient is e + 1 exactly when r >= q.
+    give back e + 1 + ((r - KK_Q) >> 63)
+}
+
+-- Compress_d (§4.2.1, eq. 4.7) for x in [0, q): round(2^d x / q) mod 2^d.
+-- q is odd, so 2^d x / q is never exactly halfway and
+-- round(z) = floor((2^d x + (q - 1)/2) / q).
+task kk_compress(x: int, d: int) -> int {
+    give back kk_q_div((x << d) + 1664) & ((1 << d) - 1)
+}
+
+-- Decompress_d (§4.2.1, eq. 4.8) for y in [0, 2^d): round(q y / 2^d).
+task kk_decompress(y: int, d: int) -> int {
+    give back (KK_Q * y + (1 << (d - 1))) >> d
+}
+
+-- 7-bit bit reversal (§2.3, BitRev7). Public indexes only.
+task kk_bitrev7(i: int) -> int {
+    pilot mut r = 0
+    pilot mut b = 0
+    repeat while b < 7 {
+        r = r | (((i >> b) & 1) << (6 - b))
+        b += 1
+    }
+    give back r
+}
+
+-- 17^e mod q for e = 0 .. 255 (public), by repeated multiplication.
+task kk_zeta_powers() -> List<int> {
+    pilot pw: List<int> = []
+    pw.reserve(256)
+    pilot mut r = 1
+    repeat 256 times {
+        pw.push(r)
+        r = kk_q_mul(r, KK_ZETA)
+    }
+    give back pw
+}
+
+-- Appendix A's first table: zeta^BitRev7(i) mod q, i = 0..127, derived
+-- from the definition (tests/mlkem_test.fk compares it with Appendix A).
+task kk_mlkem_zetas() -> List<int> {
+    pilot pw = kk_zeta_powers()
+    pilot z: List<int> = []
+    z.reserve(128)
+    pilot mut i = 0
+    repeat while i < 128 {
+        z.push(pw[kk_bitrev7(i)])
+        i += 1
+    }
+    give back z
+}
+
+-- Appendix A's second table: zeta^(2 BitRev7(i) + 1) mod q, i = 0..127.
+task kk_mlkem_gammas() -> List<int> {
+    pilot pw = kk_zeta_powers()
+    pilot g: List<int> = []
+    g.reserve(128)
+    pilot mut i = 0
+    repeat while i < 128 {
+        g.push(pw[2 * kk_bitrev7(i) + 1])
+        i += 1
+    }
+    give back g
+}
+
+-- ---------------- Packed polynomials ----------------
+--
+-- Every element access of a V3.5 list costs three runtime calls (docs/audit
+-- L5), so polynomials are packed: entry t of a polynomial holds
+-- coefficients 4t .. 4t + 3 in 16-bit slots (slot s at bits 16s). A
+-- polynomial is KK_PW = 64 entries; polynomial p of a vector starts at
+-- entry 64p. Coefficients are below 2^12, so every entry is a nonnegative
+-- int and no slot ever carries into the next. Unpacking and packing are
+-- shifts and masks only.
+pilot KK_PW = 64
+pilot KK_SLOT = 0xFFFF
+
+task kk_pack4(c0: int, c1: int, c2: int, c3: int) -> int {
+    give back c0 | (c1 << 16) | (c2 << 32) | (c3 << 48)
+}
+
+-- The gamma table two per entry: entry w = gammas[2w] | gammas[2w+1] << 16,
+-- the two coefficient pairs of packed entry w (Algorithm 11).
+task kk_gammas_packed(gammas: List<int>) -> List<int> {
+    pilot gp: List<int> = []
+    gp.reserve(64)
+    pilot mut w = 0
+    repeat while w < 64 {
+        gp.push(gammas[2 * w] | (gammas[2 * w + 1] << 16))
+        w += 1
+    }
+    give back gp
+}
+
+-- The tables the NTT uses, as literals: building them from kk_zeta_powers
+-- on every call cost ~3% of an operation. tests/mlkem_test.fk checks both
+-- against kk_mlkem_zetas / kk_gammas_packed(kk_mlkem_gammas()).
+task kk_zetas_table() -> List<int> {
+    pilot z: List<int> = [
+        1, 1729, 2580, 3289, 2642, 630, 1897, 848, 1062, 1919, 193, 797, 2786, 3260, 569, 1746,
+        296, 2447, 1339, 1476, 3046, 56, 2240, 1333, 1426, 2094, 535, 2882, 2393, 2879, 1974, 821,
+        289, 331, 3253, 1756, 1197, 2304, 2277, 2055, 650, 1977, 2513, 632, 2865, 33, 1320, 1915,
+        2319, 1435, 807, 452, 1438, 2868, 1534, 2402, 2647, 2617, 1481, 648, 2474, 3110, 1227, 910,
+        17, 2761, 583, 2649, 1637, 723, 2288, 1100, 1409, 2662, 3281, 233, 756, 2156, 3015, 3050,
+        1703, 1651, 2789, 1789, 1847, 952, 1461, 2687, 939, 2308, 2437, 2388, 733, 2337, 268, 641,
+        1584, 2298, 2037, 3220, 375, 2549, 2090, 1645, 1063, 319, 2773, 757, 2099, 561, 2466, 2594,
+        2804, 1092, 403, 1026, 1143, 2150, 2775, 886, 1722, 1212, 1874, 1029, 2110, 2935, 885, 2154
+    ]
+    give back z
+}
+
+task kk_gammas_packed_table() -> List<int> {
+    pilot gp: List<int> = [
+        217055249, 37227209, 179962439, 44567129, 110888549, 170787539, 68225264, 146080844,
+        125830529, 43715174, 3149009, 202899689, 168624884, 76875884, 20581319, 18287594,
+        106563239, 109971059, 35392229, 100927229, 97126199, 155780024, 122422709, 42076799,
+        156631979, 66914564, 58460549, 61671764, 170132189, 65014049, 200605964, 176161409,
+        114361904, 67569914, 84674549, 7146644, 193593719, 51120629, 81201194, 110364269,
+        148505639, 197263679, 36440789, 168559349, 80611379, 181404209, 56560034, 48171554,
+        34409204, 146605124, 191758739, 150930434, 143262839, 77269094, 36309719, 160105334,
+        105318074, 138740924, 95356754, 150733829, 79890494, 25824119, 160170869, 77006954
+    ]
+    give back gp
+}
+
+-- ---------------- NTT (Algorithms 9, 10, 11, 12) ----------------
+
+-- Slot-wise helpers on packed entries: z * x, x + y and x - y mod q in
+-- each of the four slots.
+task kk_p_mulz(x: int, z: int) -> int {
+    give back kk_pack4(kk_q_mul(z, x & KK_SLOT), kk_q_mul(z, (x >> 16) & KK_SLOT), kk_q_mul(z, (x >> 32) & KK_SLOT), kk_q_mul(z, x >> 48))
+}
+task kk_p_addw(x: int, y: int) -> int {
+    give back kk_pack4(kk_q_add(x & KK_SLOT, y & KK_SLOT), kk_q_add((x >> 16) & KK_SLOT, (y >> 16) & KK_SLOT), kk_q_add((x >> 32) & KK_SLOT, (y >> 32) & KK_SLOT), kk_q_add(x >> 48, y >> 48))
+}
+task kk_p_subw(x: int, y: int) -> int {
+    give back kk_pack4(kk_q_sub(x & KK_SLOT, y & KK_SLOT), kk_q_sub((x >> 16) & KK_SLOT, (y >> 16) & KK_SLOT), kk_q_sub((x >> 32) & KK_SLOT, (y >> 32) & KK_SLOT), kk_q_sub(x >> 48, y >> 48))
+}
+
+-- In-place NTT of the packed polynomial at f[off .. off + 63] (Algorithm 9).
+-- The zeta of group g in the layer of length len is zetas[128 / len + g]
+-- (the running index i of Algorithm 9). Layers with len >= 4 pair whole
+-- entries and run two at a time (128+64, 32+16, 8+4), so each entry is
+-- read and written once per pair of layers; the last layer (len = 2)
+-- pairs slots 0/2 and 1/3 inside each entry.
+task kk_ntt(f: List<int>, off: int, zetas: List<int>) -> void {
+    pilot mut big = 32
+    repeat while big >= 2 {
+        pilot small = big >> 1
+        -- outer layer len = 4 big, inner layer len = 2 big (coefficients)
+        pilot outer = 32 / big
+        pilot inner = 64 / big
+        pilot mut g = 0
+        pilot mut start = off
+        repeat while start < off + 64 {
+            pilot za = zetas[outer + g]
+            pilot zb0 = zetas[inner + 2 * g]
+            pilot zb1 = zetas[inner + 2 * g + 1]
+            pilot mut j = start
+            repeat while j < start + small {
+                pilot w0 = f[j]
+                pilot w1 = f[j + small]
+                pilot w2 = f[j + big]
+                pilot w3 = f[j + big + small]
+                pilot t2 = kk_p_mulz(w2, za)
+                pilot t3 = kk_p_mulz(w3, za)
+                pilot x0 = kk_p_addw(w0, t2)
+                pilot x2 = kk_p_subw(w0, t2)
+                pilot x1 = kk_p_addw(w1, t3)
+                pilot x3 = kk_p_subw(w1, t3)
+                pilot u1 = kk_p_mulz(x1, zb0)
+                pilot u3 = kk_p_mulz(x3, zb1)
+                f[j] = kk_p_addw(x0, u1)
+                f[j + small] = kk_p_subw(x0, u1)
+                f[j + big] = kk_p_addw(x2, u3)
+                f[j + big + small] = kk_p_subw(x2, u3)
+                j += 1
+            }
+            start += 2 * big
+            g += 1
+        }
+        big = big >> 2
+    }
+    -- len = 2: groups of four coefficients, one entry each (zetas 64..127).
+    pilot mut w = 0
+    repeat while w < 64 {
+        pilot zeta = zetas[64 + w]
+        pilot x = f[off + w]
+        pilot c0 = x & KK_SLOT
+        pilot c1 = (x >> 16) & KK_SLOT
+        pilot t0 = kk_q_mul(zeta, (x >> 32) & KK_SLOT)
+        pilot t1 = kk_q_mul(zeta, x >> 48)
+        f[off + w] = kk_pack4(kk_q_add(c0, t0), kk_q_add(c1, t1), kk_q_sub(c0, t0), kk_q_sub(c1, t1))
+        w += 1
+    }
+}
+
+-- In-place NTT^-1 (Algorithm 10), with the final 128^-1 scaling folded
+-- into the last pair of layers. The zeta of group g in the layer of length
+-- len is zetas[256 / len - 1 - g] (Algorithm 10's decreasing i).
+task kk_ntt_inverse(f: List<int>, off: int, zetas: List<int>) -> void {
+    -- len = 2 first: within each entry (zetas 127 down to 64).
+    pilot mut w = 0
+    repeat while w < 64 {
+        pilot zeta = zetas[127 - w]
+        pilot x = f[off + w]
+        pilot c0 = x & KK_SLOT
+        pilot c1 = (x >> 16) & KK_SLOT
+        pilot c2 = (x >> 32) & KK_SLOT
+        pilot c3 = x >> 48
+        f[off + w] = kk_pack4(kk_q_add(c0, c2), kk_q_add(c1, c3), kk_q_mul(zeta, kk_q_sub(c2, c0)), kk_q_mul(zeta, kk_q_sub(c3, c1)))
+        w += 1
+    }
+    pilot mut small = 1
+    repeat while small <= 16 {
+        pilot big = small << 1
+        -- inner layer len = 4 small, outer layer len = 4 big (coefficients)
+        pilot inner = 64 / small - 1
+        pilot outer = 64 / big - 1
+        -- After the last pair of layers every coefficient is scaled by
+        -- 128^-1 (Algorithm 10 line 14): fold it into that pass.
+        pilot mut scale = 1
+        if small == 16 { scale = KK_INV128 }
+        pilot mut g = 0
+        pilot mut start = off
+        repeat while start < off + 64 {
+            pilot zb0 = zetas[inner - 2 * g]
+            pilot zb1 = zetas[inner - 2 * g - 1]
+            pilot za = kk_q_mul(zetas[outer - g], scale)
+            pilot mut j = start
+            repeat while j < start + small {
+                pilot w0 = f[j]
+                pilot w1 = f[j + small]
+                pilot w2 = f[j + big]
+                pilot w3 = f[j + big + small]
+                pilot y0 = kk_p_addw(w0, w1)
+                pilot y1 = kk_p_mulz(kk_p_subw(w1, w0), zb0)
+                pilot y2 = kk_p_addw(w2, w3)
+                pilot y3 = kk_p_mulz(kk_p_subw(w3, w2), zb1)
+                f[j] = kk_p_mulz(kk_p_addw(y0, y2), scale)
+                f[j + small] = kk_p_mulz(kk_p_addw(y1, y3), scale)
+                f[j + big] = kk_p_mulz(kk_p_subw(y2, y0), za)
+                f[j + big + small] = kk_p_mulz(kk_p_subw(y3, y1), za)
+                j += 1
+            }
+            start += 2 * big
+            g += 1
+        }
+        small = small << 2
+    }
+}
+
+-- h[ho ..] += f[fo ..] * g[go ..] in the NTT domain (Algorithms 11, 12),
+-- accumulating mod q. gp is kk_gammas_packed(gammas).
+task kk_ntt_mul_add(h: List<int>, ho: int, f: List<int>, fo: int, g: List<int>, go: int, gp: List<int>) -> void {
+    pilot mut w = 0
+    repeat while w < 64 {
+        pilot fa = f[fo + w]
+        pilot gb = g[go + w]
+        pilot hw = h[ho + w]
+        pilot gg = gp[w]
+        pilot a0 = fa & KK_SLOT
+        pilot a1 = (fa >> 16) & KK_SLOT
+        pilot a2 = (fa >> 32) & KK_SLOT
+        pilot a3 = fa >> 48
+        pilot b0 = gb & KK_SLOT
+        pilot b1 = (gb >> 16) & KK_SLOT
+        pilot b2 = (gb >> 32) & KK_SLOT
+        pilot b3 = gb >> 48
+        -- c0 = a0 b0 + a1 b1 gamma, c1 = a0 b1 + a1 b0: each term < q^2,
+        -- each sum < 2^25.
+        pilot c0 = kk_q_reduce(a0 * b0 + kk_q_mul(a1, b1) * (gg & KK_SLOT))
+        pilot c1 = kk_q_reduce(a0 * b1 + a1 * b0)
+        pilot c2 = kk_q_reduce(a2 * b2 + kk_q_mul(a3, b3) * (gg >> 16))
+        pilot c3 = kk_q_reduce(a2 * b3 + a3 * b2)
+        h[ho + w] = kk_pack4(kk_q_add(hw & KK_SLOT, c0), kk_q_add((hw >> 16) & KK_SLOT, c1), kk_q_add((hw >> 32) & KK_SLOT, c2), kk_q_add(hw >> 48, c3))
+        w += 1
+    }
+}
+
+-- dst[d ..] = dst[d ..] + src[s ..] slot by slot mod q, over n entries.
+task kk_p_add(dst: List<int>, d: int, src: List<int>, s: int, n: int) -> void {
+    pilot mut w = 0
+    repeat while w < n {
+        pilot x = dst[d + w]
+        pilot y = src[s + w]
+        dst[d + w] = kk_pack4(kk_q_add(x & KK_SLOT, y & KK_SLOT), kk_q_add((x >> 16) & KK_SLOT, (y >> 16) & KK_SLOT), kk_q_add((x >> 32) & KK_SLOT, (y >> 32) & KK_SLOT), kk_q_add(x >> 48, y >> 48))
+        w += 1
+    }
+}
+
+-- f[off .. off + n) = Compress_d of each slot.
+task kk_p_compress(f: List<int>, off: int, n: int, d: int) -> void {
+    pilot mut w = off
+    repeat while w < off + n {
+        pilot x = f[w]
+        f[w] = kk_pack4(kk_compress(x & KK_SLOT, d), kk_compress((x >> 16) & KK_SLOT, d), kk_compress((x >> 32) & KK_SLOT, d), kk_compress(x >> 48, d))
+        w += 1
+    }
+}
+
+-- f[off .. off + n) = Decompress_d of each slot.
+task kk_p_decompress(f: List<int>, off: int, n: int, d: int) -> void {
+    pilot mut w = off
+    repeat while w < off + n {
+        pilot x = f[w]
+        f[w] = kk_pack4(kk_decompress(x & KK_SLOT, d), kk_decompress((x >> 16) & KK_SLOT, d), kk_decompress((x >> 32) & KK_SLOT, d), kk_decompress(x >> 48, d))
+        w += 1
+    }
+}
+
+-- ---------------- Encoding (Algorithms 5, 6) ----------------
+
+-- ByteEncode_d of the packed polynomial at f[off ..] appended to out (each
+-- coefficient < 2^d; for d = 12, < q).
+task kk_byte_encode(f: List<int>, off: int, d: int, out: List<int>) -> void {
+    pilot mut acc = 0
+    pilot mut bits = 0
+    pilot mut w = off
+    repeat while w < off + 64 {
+        pilot x = f[w]
+        pilot mut s = 0
+        repeat while s < 64 {
+            acc = acc | (((x >> s) & KK_SLOT) << bits)
+            bits += d
+            repeat while bits >= 8 {
+                out.push(acc & 255)
+                acc = acc >> 8
+                bits -= 8
+            }
+            s += 16
+        }
+        w += 1
+    }
+}
+
+-- ByteDecode_d of b[bo .. bo + 32d) into the packed polynomial at f[off ..].
+-- For d = 12 each value is reduced mod q (Algorithm 6 line 6), in
+-- constant time.
+task kk_byte_decode(b: List<int>, bo: int, d: int, f: List<int>, off: int) -> void {
+    pilot mask = (1 << d) - 1
+    pilot mut acc = 0
+    pilot mut bits = 0
+    pilot mut at = bo
+    pilot mut w = off
+    repeat while w < off + 64 {
+        pilot mut packed = 0
+        pilot mut s = 0
+        repeat while s < 64 {
+            repeat while bits < d {
+                acc = acc | (b[at] << bits)
+                at += 1
+                bits += 8
+            }
+            pilot mut v = acc & mask
+            acc = acc >> d
+            bits -= d
+            if d == 12 {
+                pilot r = v - KK_Q
+                v = r + (KK_Q & (r >> 63))
+            }
+            packed = packed | (v << s)
+            s += 16
+        }
+        f[w] = packed
+        w += 1
+    }
+}
+
+-- ---------------- Sampling (Algorithms 7, 8) ----------------
+
+-- SampleNTT (Algorithm 7) from SHAKE128(rho || j || i) into the packed
+-- polynomial at a[off ..]. rho is public, so the rejection loop may branch
+-- on it. Output blocks (168 bytes) go through a ByteBuffer, read a lane
+-- (8 bytes) per runtime call.
+task kk_sample_ntt(rho: List<int>, j: int, i: int, a: List<int>, off: int) -> void {
+    pilot xof = kk_shake_init(128)
+    kk_sponge_absorb_list(xof, rho, 0, 32)
+    pilot ji: List<int> = [j, i]
+    kk_sponge_absorb_list(xof, ji, 0, 2)
+    pilot mut buf = ByteBuffer::with_capacity(168)
+    pilot mut left = 0
+    pilot mut filled = 0
+    pilot mut packed = 0
+    repeat while filled < 256 {
+        -- A block of 168 bytes is 7 groups of 24 bytes = 3 lanes, each
+        -- group 16 candidates of 12 bits in little-endian bit order
+        -- (d1 = b0 + 256 (b1 mod 16), d2 = b1 / 16 + 16 b2 per 3 bytes).
+        if left == 0 {
+            buf.clear()
+            kk_shake_squeeze(xof, 168, buf)
+            buf.seek(0)
+            left = 7
+        }
+        pilot w0 = buf.read_int()
+        pilot w1 = buf.read_int()
+        pilot w2 = buf.read_int()
+        left -= 1
+        pilot mut bit = 0
+        repeat while bit < 192 and filled < 256 {
+            pilot mut d = 0
+            if bit < 60 {
+                d = (w0 >> bit) & 0xFFF
+            } else if bit == 60 {
+                d = ((w0 >> 60) & 15) | ((w1 & 0xFF) << 4)
+            } else if bit < 120 {
+                d = (w1 >> (bit - 64)) & 0xFFF
+            } else if bit == 120 {
+                d = ((w1 >> 56) & 0xFF) | ((w2 & 15) << 8)
+            } else {
+                d = (w2 >> (bit - 128)) & 0xFFF
+            }
+            if d < KK_Q {
+                packed = packed | (d << (16 * (filled & 3)))
+                filled += 1
+                if (filled & 3) == 0 {
+                    a[off + (filled >> 2) - 1] = packed
+                    packed = 0
+                }
+            }
+            bit += 12
+        }
+    }
+    buf.release()
+    kk_sponge_wipe(xof)
+}
+
+-- SamplePolyCBD_eta (Algorithm 8) from bytes b[0 .. 64 eta) into the
+-- packed polynomial at f[off ..]. Branch-free: bits are summed, and a - b
+-- is lifted into [0, q) by a mask.
+task kk_sample_cbd(b: List<int>, eta: int, f: List<int>, off: int) -> void {
+    pilot mut acc = 0
+    pilot mut bits = 0
+    pilot mut at = 0
+    pilot mut w = off
+    repeat while w < off + 64 {
+        pilot mut packed = 0
+        pilot mut sh = 0
+        repeat while sh < 64 {
+            repeat while bits < 2 * eta {
+                acc = acc | (b[at] << bits)
+                at += 1
+                bits += 8
+            }
+            pilot mut x = 0
+            pilot mut y = 0
+            pilot mut t = 0
+            repeat while t < eta {
+                x = x + ((acc >> t) & 1)
+                y = y + ((acc >> (eta + t)) & 1)
+                t += 1
+            }
+            acc = acc >> (2 * eta)
+            bits -= 2 * eta
+            pilot s = x - y
+            packed = packed | ((s + (KK_Q & (s >> 63))) << sh)
+            sh += 16
+        }
+        f[w] = packed
+        w += 1
+    }
+}
+
+-- PRF_eta(s, b) = SHAKE256(s || b, 64 eta) (§4.1, eq. 4.3), as a list.
+task kk_prf(s: List<int>, nonce: int, eta: int) -> List<int> {
+    pilot xof = kk_shake_init(256)
+    kk_sponge_absorb_list(xof, s, 0, 32)
+    pilot nb: List<int> = [nonce]
+    kk_sponge_absorb_list(xof, nb, 0, 1)
+    pilot out: List<int> = []
+    kk_shake_squeeze_list(xof, 64 * eta, out)
+    kk_sponge_wipe(xof)
+    give back out
+}
+
+-- H (SHA3-256), G (SHA3-512) and J (SHAKE256, 32 bytes) (§4.1, eq. 4.4
+-- and 4.5). H reads buf[from .. from + count): the byte strings ML-KEM
+-- receives stay in their ByteBuffers and are hashed a lane at a time.
+task kk_h_buf(buf: ByteBuffer, from: int, count: int) -> List<int> {
+    pilot st = kk_sha3_init(256)
+    kk_sponge_absorb_range(st, buf, from, count)
+    pilot out: List<int> = []
+    kk_sha3_final_list(st, out)
+    give back out
+}
+
+task kk_g2(xs: List<int>, xcount: int, ys: List<int>, ycount: int) -> List<int> {
+    pilot st = kk_sha3_init(512)
+    kk_sponge_absorb_list(st, xs, 0, xcount)
+    kk_sponge_absorb_list(st, ys, 0, ycount)
+    pilot out: List<int> = []
+    kk_sha3_final_list(st, out)
+    give back out
+}
+
+-- J(xs[0 .. xcount) || buf[0 .. ycount)).
+task kk_j2_buf(xs: List<int>, xcount: int, buf: ByteBuffer, ycount: int) -> List<int> {
+    pilot xof = kk_shake_init(256)
+    kk_sponge_absorb_list(xof, xs, 0, xcount)
+    kk_sponge_absorb_range(xof, buf, 0, ycount)
+    pilot out: List<int> = []
+    kk_shake_squeeze_list(xof, 32, out)
+    kk_sponge_wipe(xof)
+    give back out
+}
+
+-- xs[from .. from + count) as a new list.
+task kk_sub(xs: List<int>, from: int, count: int) -> List<int> {
+    pilot out: List<int> = []
+    out.reserve(count)
+    pilot mut i = 0
+    repeat while i < count {
+        out.push(xs[from + i])
+        i += 1
+    }
+    give back out
+}
+
+-- The k x k matrix A-hat from rho (Algorithm 13 lines 3-7): A[i][j] =
+-- SampleNTT(rho || j || i).
+task kk_gen_matrix(rho: List<int>, k: int) -> List<int> {
+    pilot a = kk_zeros(k * k * KK_PW)
+    pilot mut i = 0
+    repeat while i < k {
+        pilot mut j = 0
+        repeat while j < k {
+            kk_sample_ntt(rho, j, i, a, (i * k + j) * KK_PW)
+            j += 1
+        }
+        i += 1
+    }
+    give back a
+}
+
+-- ---------------- K-PKE (Algorithms 13, 14, 15) ----------------
+
+-- K-PKE.KeyGen(d): appends ek_pke (384k + 32 bytes) to ek and dk_pke
+-- (384k bytes) to dk. Polynomials are packed (see above).
+task kk_kpke_keygen(level: int, d: List<int>, ek: List<int>, dk: List<int>) -> void {
+    pilot k = kk_mlkem_k(level)
+    pilot eta1 = kk_mlkem_eta1(level)
+    pilot zetas = kk_zetas_table()
+    pilot gp = kk_gammas_packed_table()
+    -- (rho, sigma) = G(d || k)  (line 1; the k byte is FIPS 203's domain separation)
+    pilot kb: List<int> = [k]
+    pilot rs = kk_g2(d, 32, kb, 1)
+    pilot rho = kk_sub(rs, 0, 32)
+    pilot sigma = kk_sub(rs, 32, 32)
+    pilot a = kk_gen_matrix(rho, k)
+    pilot s = kk_zeros(k * KK_PW)
+    pilot e = kk_zeros(k * KK_PW)
+    pilot mut nonce = 0
+    pilot mut i = 0
+    repeat while i < k {
+        pilot bytes = kk_prf(sigma, nonce, eta1)
+        kk_sample_cbd(bytes, eta1, s, i * KK_PW)
+        kk_wipe_list(bytes)
+        nonce += 1
+        i += 1
+    }
+    i = 0
+    repeat while i < k {
+        pilot bytes = kk_prf(sigma, nonce, eta1)
+        kk_sample_cbd(bytes, eta1, e, i * KK_PW)
+        kk_wipe_list(bytes)
+        nonce += 1
+        i += 1
+    }
+    i = 0
+    repeat while i < k {
+        kk_ntt(s, i * KK_PW, zetas)
+        kk_ntt(e, i * KK_PW, zetas)
+        i += 1
+    }
+    -- t-hat = A-hat o s-hat + e-hat  (line 18)
+    pilot t = kk_zeros(k * KK_PW)
+    i = 0
+    repeat while i < k {
+        pilot mut j = 0
+        repeat while j < k {
+            kk_ntt_mul_add(t, i * KK_PW, a, (i * k + j) * KK_PW, s, j * KK_PW, gp)
+            j += 1
+        }
+        kk_p_add(t, i * KK_PW, e, i * KK_PW, KK_PW)
+        i += 1
+    }
+    i = 0
+    repeat while i < k {
+        kk_byte_encode(t, i * KK_PW, 12, ek)
+        kk_byte_encode(s, i * KK_PW, 12, dk)
+        i += 1
+    }
+    pilot mut r = 0
+    repeat while r < 32 {
+        ek.push(rho[r])
+        r += 1
+    }
+    kk_wipe_list(rs)
+    kk_wipe_list(sigma)
+    kk_wipe_list(s)
+    kk_wipe_list(e)
+}
+
+-- K-PKE.Encrypt(ek, m, r): appends the ciphertext to c. ek must already
+-- have passed the modulus check.
+task kk_kpke_encrypt(level: int, ek: List<int>, m: List<int>, r: List<int>, c: List<int>) -> void {
+    pilot k = kk_mlkem_k(level)
+    pilot eta1 = kk_mlkem_eta1(level)
+    pilot eta2 = kk_mlkem_eta2(level)
+    pilot du = kk_mlkem_du(level)
+    pilot dv = kk_mlkem_dv(level)
+    pilot zetas = kk_zetas_table()
+    pilot gp = kk_gammas_packed_table()
+    pilot t = kk_zeros(k * KK_PW)
+    pilot mut i = 0
+    repeat while i < k {
+        kk_byte_decode(ek, 384 * i, 12, t, i * KK_PW)
+        i += 1
+    }
+    pilot rho = kk_sub(ek, 384 * k, 32)
+    pilot a = kk_gen_matrix(rho, k)
+    pilot y = kk_zeros(k * KK_PW)
+    pilot e1 = kk_zeros(k * KK_PW)
+    pilot e2 = kk_zeros(KK_PW)
+    pilot mut nonce = 0
+    i = 0
+    repeat while i < k {
+        pilot bytes = kk_prf(r, nonce, eta1)
+        kk_sample_cbd(bytes, eta1, y, i * KK_PW)
+        kk_wipe_list(bytes)
+        nonce += 1
+        i += 1
+    }
+    i = 0
+    repeat while i < k {
+        pilot bytes = kk_prf(r, nonce, eta2)
+        kk_sample_cbd(bytes, eta2, e1, i * KK_PW)
+        kk_wipe_list(bytes)
+        nonce += 1
+        i += 1
+    }
+    pilot e2bytes = kk_prf(r, nonce, eta2)
+    kk_sample_cbd(e2bytes, eta2, e2, 0)
+    kk_wipe_list(e2bytes)
+    i = 0
+    repeat while i < k {
+        kk_ntt(y, i * KK_PW, zetas)
+        i += 1
+    }
+    -- u = NTT^-1(A-hat^T o y-hat) + e1  (line 19): u[i] = sum_j A[j][i] y[j]
+    pilot u = kk_zeros(k * KK_PW)
+    i = 0
+    repeat while i < k {
+        pilot mut j = 0
+        repeat while j < k {
+            kk_ntt_mul_add(u, i * KK_PW, a, (j * k + i) * KK_PW, y, j * KK_PW, gp)
+            j += 1
+        }
+        kk_ntt_inverse(u, i * KK_PW, zetas)
+        kk_p_add(u, i * KK_PW, e1, i * KK_PW, KK_PW)
+        i += 1
+    }
+    -- mu = Decompress_1(ByteDecode_1(m))  (line 20)
+    pilot mu = kk_zeros(KK_PW)
+    kk_byte_decode(m, 0, 1, mu, 0)
+    kk_p_decompress(mu, 0, KK_PW, 1)
+    -- v = NTT^-1(t-hat^T o y-hat) + e2 + mu  (line 21)
+    pilot v = kk_zeros(KK_PW)
+    i = 0
+    repeat while i < k {
+        kk_ntt_mul_add(v, 0, t, i * KK_PW, y, i * KK_PW, gp)
+        i += 1
+    }
+    kk_ntt_inverse(v, 0, zetas)
+    kk_p_add(v, 0, e2, 0, KK_PW)
+    kk_p_add(v, 0, mu, 0, KK_PW)
+    -- c1 = ByteEncode_du(Compress_du(u)), c2 = ByteEncode_dv(Compress_dv(v))
+    kk_p_compress(u, 0, k * KK_PW, du)
+    i = 0
+    repeat while i < k {
+        kk_byte_encode(u, i * KK_PW, du, c)
+        i += 1
+    }
+    kk_p_compress(v, 0, KK_PW, dv)
+    kk_byte_encode(v, 0, dv, c)
+    kk_wipe_list(y)
+    kk_wipe_list(e1)
+    kk_wipe_list(e2)
+    kk_wipe_list(mu)
+    kk_wipe_list(u)
+    kk_wipe_list(v)
+}
+
+-- K-PKE.Decrypt(dk_pke, c): appends the 32-byte message to m. dk_pke is
+-- dk[0 .. 384k).
+task kk_kpke_decrypt(level: int, dk: List<int>, c: List<int>, m: List<int>) -> void {
+    pilot k = kk_mlkem_k(level)
+    pilot du = kk_mlkem_du(level)
+    pilot dv = kk_mlkem_dv(level)
+    pilot zetas = kk_zetas_table()
+    pilot gp = kk_gammas_packed_table()
+    -- u' = Decompress_du(ByteDecode_du(c1)), v' = Decompress_dv(ByteDecode_dv(c2))
+    pilot u = kk_zeros(k * KK_PW)
+    pilot mut i = 0
+    repeat while i < k {
+        kk_byte_decode(c, 32 * du * i, du, u, i * KK_PW)
+        i += 1
+    }
+    kk_p_decompress(u, 0, k * KK_PW, du)
+    pilot v = kk_zeros(KK_PW)
+    kk_byte_decode(c, 32 * du * k, dv, v, 0)
+    kk_p_decompress(v, 0, KK_PW, dv)
+    pilot s = kk_zeros(k * KK_PW)
+    i = 0
+    repeat while i < k {
+        kk_byte_decode(dk, 384 * i, 12, s, i * KK_PW)
+        kk_ntt(u, i * KK_PW, zetas)
+        i += 1
+    }
+    -- w = v' - NTT^-1(s-hat^T o NTT(u'))  (line 6), then Compress_1
+    pilot w = kk_zeros(KK_PW)
+    i = 0
+    repeat while i < k {
+        kk_ntt_mul_add(w, 0, s, i * KK_PW, u, i * KK_PW, gp)
+        i += 1
+    }
+    kk_ntt_inverse(w, 0, zetas)
+    i = 0
+    repeat while i < KK_PW {
+        pilot x = v[i]
+        pilot y = w[i]
+        w[i] = kk_pack4(kk_compress(kk_q_sub(x & KK_SLOT, y & KK_SLOT), 1), kk_compress(kk_q_sub((x >> 16) & KK_SLOT, (y >> 16) & KK_SLOT), 1), kk_compress(kk_q_sub((x >> 32) & KK_SLOT, (y >> 32) & KK_SLOT), 1), kk_compress(kk_q_sub(x >> 48, y >> 48), 1))
+        i += 1
+    }
+    kk_byte_encode(w, 0, 1, m)
+    kk_wipe_list(s)
+    kk_wipe_list(w)
+    kk_wipe_list(u)
+    kk_wipe_list(v)
+}
+
+-- ---------------- Input checks (§7.2, §7.3) ----------------
+
+-- The bytes of a ByteBuffer as a list, or an empty list when the buffer's
+-- status isn't 0 or its length isn't `want`.
+task kk_take(buf: ByteBuffer, want: int) -> List<int> {
+    pilot xs: List<int> = []
+    if buf.status() != 0 or buf.length() != want { give back xs }
+    pilot mut b = buf
+    xs.reserve(want)
+    b.seek(0)
+    repeat want times { xs.push(b.read_byte()) }
+    b.seek(0)
+    give back xs
+}
+
+-- Encapsulation key check (§7.2): length 384k + 32 and the modulus check,
+-- ByteEncode_12(ByteDecode_12(ek[0 .. 384k))) == ek[0 .. 384k). ek is public.
+task kk_mlkem_ek_ok(level: int, ek: List<int>) -> bool {
+    pilot k = kk_mlkem_k(level)
+    if k == 0 or ek.length() != 384 * k + 32 { give back false }
+    pilot t = kk_zeros(KK_PW)
+    pilot again: List<int> = []
+    pilot mut i = 0
+    repeat while i < k {
+        kk_byte_decode(ek, 384 * i, 12, t, 0)
+        again.clear()
+        kk_byte_encode(t, 0, 12, again)
+        pilot mut b = 0
+        repeat while b < 384 {
+            if again[b] != ek[384 * i + b] { give back false }
+            b += 1
+        }
+        i += 1
+    }
+    give back true
+}
+
+-- Decapsulation key check (§7.3, hash check): length 768k + 96 and
+-- H(dk[384k .. 768k + 32)) == dk[768k + 32 .. 768k + 64). Compared in
+-- constant time: dk is secret.
+-- dk is dkb's bytes as a list (kk_take).
+task kk_mlkem_dk_ok(level: int, dkb: ByteBuffer, dk: List<int>) -> bool {
+    pilot k = kk_mlkem_k(level)
+    if k == 0 or dk.length() != 768 * k + 96 or dkb.length() != dk.length() { give back false }
+    pilot h = kk_h_buf(dkb, 384 * k, 384 * k + 32)
+    pilot stored = kk_sub(dk, 768 * k + 32, 32)
+    pilot same = kk_ct_list_eq_mask(h, stored, 32)
+    give back same != 0
+}
+
+-- ---------------- ML-KEM internal (Algorithms 16, 17, 18) ----------------
+
+-- ML-KEM.KeyGen_internal(d, z): appends ek and dk. For tests and for
+-- kk_mlkem_keygen only (d and z must be fresh OS randomness otherwise).
+task kk_mlkem_keygen_derand(level: int, d: ByteBuffer, z: ByteBuffer, ek_out: ByteBuffer, dk_out: ByteBuffer) -> bool {
+    pilot k = kk_mlkem_k(level)
+    if k == 0 or ek_out.status() != 0 or dk_out.status() != 0 { give back false }
+    if kk_same_buffer(ek_out, dk_out) or not kk_room_for(dk_out, kk_mlkem_dk_bytes(level)) { give back false }
+    pilot dl = kk_take(d, 32)
+    pilot zl = kk_take(z, 32)
+    if dl.length() != 32 or zl.length() != 32 {
+        kk_wipe_list(dl)
+        kk_wipe_list(zl)
+        give back false
+    }
+    pilot ek: List<int> = []
+    pilot dk: List<int> = []
+    -- dk never grows after secret bytes go in (a move would leave them
+    -- behind unwiped).
+    dk.reserve(kk_mlkem_dk_bytes(level))
+    kk_kpke_keygen(level, dl, ek, dk)
+    -- dk = dk_pke || ek || H(ek) || z  (Algorithm 16 line 3)
+    pilot mut ekb = ByteBuffer::with_capacity(ek.length())
+    for each b in ek {
+        dk.push(b)
+        ekb.write_byte(b)
+    }
+    pilot h = kk_h_buf(ekb, 0, ek.length())
+    ekb.release()
+    for each b in h { dk.push(b) }
+    for each b in zl { dk.push(b) }
+    pilot mut eo = ek_out
+    pilot mut dko = dk_out
+    eo.reserve(eo.length() + ek.length())
+    dko.reserve(dko.length() + dk.length())
+    for each b in ek { eo.write_byte(b) }
+    for each b in dk { dko.write_byte(b) }
+    kk_wipe_list(dl)
+    kk_wipe_list(zl)
+    kk_wipe_list(dk)
+    give back eo.status() == 0 and dko.status() == 0
+}
+
+-- ML-KEM.Encaps_internal(ek, m) after the §7.2 checks: appends the shared
+-- key (32 bytes) and the ciphertext. For tests and kk_mlkem_encaps only.
+task kk_mlkem_encaps_derand(level: int, ek_in: ByteBuffer, m_in: ByteBuffer, key_out: ByteBuffer, c_out: ByteBuffer) -> bool {
+    pilot k = kk_mlkem_k(level)
+    if k == 0 or key_out.status() != 0 or c_out.status() != 0 { give back false }
+    if kk_same_buffer(key_out, c_out) or not kk_room_for(key_out, 32) { give back false }
+    pilot ek = kk_take(ek_in, 384 * k + 32)
+    if not kk_mlkem_ek_ok(level, ek) { give back false }
+    pilot m = kk_take(m_in, 32)
+    if m.length() != 32 { give back false }
+    -- (K, r) = G(m || H(ek))  (Algorithm 17 line 1)
+    pilot hek = kk_h_buf(ek_in, 0, ek.length())
+    pilot kr = kk_g2(m, 32, hek, 32)
+    pilot key = kk_sub(kr, 0, 32)
+    pilot r = kk_sub(kr, 32, 32)
+    pilot c: List<int> = []
+    kk_kpke_encrypt(level, ek, m, r, c)
+    pilot mut ko = key_out
+    pilot mut co = c_out
+    ko.reserve(ko.length() + 32)
+    co.reserve(co.length() + c.length())
+    for each b in key { ko.write_byte(b) }
+    for each b in c { co.write_byte(b) }
+    kk_wipe_list(m)
+    kk_wipe_list(kr)
+    kk_wipe_list(key)
+    kk_wipe_list(r)
+    give back ko.status() == 0 and co.status() == 0
+}
+
+-- ---------------- ML-KEM (Algorithms 19, 20, 21) ----------------
+
+-- ML-KEM.KeyGen: d and z from the OS (fails closed), then Algorithm 16.
+task kk_mlkem_keygen(level: int, ek_out: ByteBuffer, dk_out: ByteBuffer) -> bool {
+    if kk_mlkem_k(level) == 0 { give back false }
+    pilot d = ByteBuffer::with_capacity(32)
+    pilot z = ByteBuffer::with_capacity(32)
+    pilot mut fine = kk_random_fill(d, 32) and kk_random_fill(z, 32)
+    if fine { fine = kk_mlkem_keygen_derand(level, d, z, ek_out, dk_out) }
+    kk_wipe_bytes(d)
+    kk_wipe_bytes(z)
+    give back fine
+}
+
+-- ML-KEM.Encaps: m from the OS (fails closed), then the §7.2 checks and
+-- Algorithm 17.
+task kk_mlkem_encaps(level: int, ek: ByteBuffer, key_out: ByteBuffer, c_out: ByteBuffer) -> bool {
+    if kk_mlkem_k(level) == 0 { give back false }
+    pilot m = ByteBuffer::with_capacity(32)
+    pilot mut fine = kk_random_fill(m, 32)
+    if fine { fine = kk_mlkem_encaps_derand(level, ek, m, key_out, c_out) }
+    kk_wipe_bytes(m)
+    give back fine
+}
+
+-- ML-KEM.Decaps (§7.3 checks, then Algorithm 18): appends the 32-byte
+-- shared key. A ciphertext of the right length always gives a key: the
+-- real one, or the implicit-rejection key J(z || c), selected in constant
+-- time with no observable difference in the result's shape.
+task kk_mlkem_decaps(level: int, dk_in: ByteBuffer, c_in: ByteBuffer, key_out: ByteBuffer) -> bool {
+    pilot k = kk_mlkem_k(level)
+    if k == 0 or key_out.status() != 0 or not kk_room_for(key_out, 32) { give back false }
+    pilot c = kk_take(c_in, kk_mlkem_ct_bytes(level))
+    if c.length() == 0 { give back false }
+    pilot dk = kk_take(dk_in, 768 * k + 96)
+    if not kk_mlkem_dk_ok(level, dk_in, dk) {
+        kk_wipe_list(dk)
+        give back false
+    }
+    -- dk = dk_pke || ek_pke || h || z  (Algorithm 18 lines 1-4)
+    pilot ek = kk_sub(dk, 384 * k, 384 * k + 32)
+    pilot h = kk_sub(dk, 768 * k + 32, 32)
+    pilot z = kk_sub(dk, 768 * k + 64, 32)
+    pilot m2: List<int> = []
+    kk_kpke_decrypt(level, dk, c, m2)
+    pilot kr = kk_g2(m2, 32, h, 32)
+    pilot key = kk_sub(kr, 0, 32)
+    pilot r2 = kk_sub(kr, 32, 32)
+    pilot kbar = kk_j2_buf(z, 32, c_in, c.length())
+    pilot c2: List<int> = []
+    kk_kpke_encrypt(level, ek, m2, r2, c2)
+    -- K' = K-bar unless c == c'  (lines 9-11), without a branch on it.
+    pilot same = kk_ct_list_eq_mask(c, c2, c.length())
+    pilot mut ko = key_out
+    ko.reserve(ko.length() + 32)
+    pilot mut i = 0
+    repeat while i < 32 {
+        ko.write_byte(kk_ct_select(same, key[i], kbar[i]))
+        i += 1
+    }
+    kk_wipe_list(dk)
+    kk_wipe_list(z)
+    kk_wipe_list(m2)
+    kk_wipe_list(kr)
+    kk_wipe_list(key)
+    kk_wipe_list(r2)
+    kk_wipe_list(kbar)
+    kk_wipe_list(c2)
+    give back ko.status() == 0
+}
+
+-- Public key checks on their own (ACVP "encapsulationKeyCheck" and
+-- "decapsulationKeyCheck").
+task kk_mlkem_check_ek(level: int, ek: ByteBuffer) -> bool {
+    pilot k = kk_mlkem_k(level)
+    if k == 0 { give back false }
+    give back kk_mlkem_ek_ok(level, kk_take(ek, 384 * k + 32))
+}
+
+task kk_mlkem_check_dk(level: int, dk: ByteBuffer) -> bool {
+    pilot k = kk_mlkem_k(level)
+    if k == 0 { give back false }
+    pilot xs = kk_take(dk, 768 * k + 96)
+    pilot fine = kk_mlkem_dk_ok(level, dk, xs)
+    kk_wipe_list(xs)
+    give back fine
+}

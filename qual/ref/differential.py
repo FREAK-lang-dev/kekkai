@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""Differential verification against independent implementations (plan §6 layer B).
+
+fips202  Random messages and output lengths, hashed by two independent
+         references, CPython's hashlib (OpenSSL's Keccak) and PyCryptodome
+         (its own C Keccak), then checked by Kekkai's tests/sha3_test.fk.
+         The references must agree with each other first: a disagreement is
+         reported as such and investigated against FIPS 202, never settled
+         by majority vote.
+mlkem    Random d, z, m per case for ML-KEM-512/768/1024. Expected answers
+         come from kyber-py (pure Python, written from FIPS 203) and are
+         cross-checked against pyca/cryptography (OpenSSL / AWS-LC) where it
+         has the set (768 and 1024): same ek from the seed d || z, its
+         decapsulation of kyber-py's ciphertext gives the same key, and both
+         give the same implicit-rejection key for a changed ciphertext.
+         cryptography has no ML-KEM-512 and no derandomized encaps, so for
+         512 (and for dk bytes) kyber-py is the only reference: the report
+         says so per case. Kekkai then checks every case through
+         tests/mlkem_test.fk (KEKKAI_FIPS203_DIR).
+
+The seed is printed and recorded so any run can be replayed:
+
+    python3 -I qual/ref/differential.py fips202 --freak /path/to/freak --cases 2000
+    python3 -I qual/ref/differential.py fips202 --freak ... --seed 1234 --backend c --opt 3
+    python3 -I qual/ref/differential.py mlkem --freak /path/to/freak --cases 300
+"""
+import argparse
+import hashlib
+import json
+import os
+import random
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+# Message lengths are drawn around the rates (136, 72, 104, 144, 168) so
+# every padding position near a block edge gets exercised, plus a uniform
+# spread up to MAX_LEN.
+RATES = (72, 104, 136, 144, 168)
+MAX_LEN = 4096
+MAX_SHAKE_OUT = 1024
+ALGS = ("sha3-224", "sha3-256", "sha3-384", "sha3-512", "shake128", "shake256")
+
+
+def reference_digests(alg, msg, n):
+    """The same answer from two independent implementations, or an error."""
+    from Crypto.Hash import SHA3_224, SHA3_256, SHA3_384, SHA3_512, SHAKE128, SHAKE256
+    if alg.startswith("sha3-"):
+        bits = int(alg[5:])
+        a = hashlib.new(f"sha3_{bits}", msg).digest()
+        b = {224: SHA3_224, 256: SHA3_256, 384: SHA3_384, 512: SHA3_512}[bits].new(msg).digest()
+    else:
+        level = int(alg[5:])
+        a = hashlib.new(f"shake_{level}", msg).digest(n)
+        b = {128: SHAKE128, 256: SHAKE256}[level].new(msg).read(n)
+    return a, b
+
+
+def pick_length(rng):
+    if rng.random() < 0.6:
+        rate = rng.choice(RATES)
+        return max(0, rate * rng.randint(0, 3) + rng.randint(-2, 2))
+    return rng.randint(0, MAX_LEN)
+
+
+def build(freak, source, backend, opt, out):
+    cmd = [freak, "build", source, f"--{backend}", f"--opt={opt}", f"--output={out}"]
+    p = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True,
+                       env=dict(os.environ, FREAK_PLAIN="1"))
+    if p.returncode != 0:
+        sys.exit(f"build failed:\n{p.stdout[-3000:]}{p.stderr[-3000:]}")
+
+
+def fips202(args):
+    try:
+        import Crypto  # noqa: F401
+    except ImportError:
+        sys.exit("not testable: PyCryptodome is missing (pip install pycryptodome)")
+    seed = args.seed if args.seed is not None else random.SystemRandom().randrange(2**32)
+    rng = random.Random(seed)
+    lines, disagreements = [], []
+    for i in range(args.cases):
+        alg = ALGS[i % len(ALGS)]
+        msg = bytes(rng.getrandbits(8) for _ in range(pick_length(rng)))
+        n = 0
+        if alg.startswith("shake"):
+            n = rng.choice((0, 1, rng.randint(1, MAX_SHAKE_OUT), 168, 136, 337))
+        a, b = reference_digests(alg, msg, n)
+        if a != b:
+            disagreements.append({"alg": alg, "msg": msg.hex(), "n": n,
+                                  "hashlib": a.hex(), "pycryptodome": b.hex()})
+            continue
+        lines.append(f"{alg} {len(a)} {msg.hex() or '-'} {a.hex()}")
+    report = {"seed": seed, "cases": len(lines), "reference_disagreements": disagreements,
+              "backend": args.backend, "opt": args.opt}
+    if disagreements:
+        print(json.dumps(report, indent=2))
+        sys.exit("the references disagree: investigate against FIPS 202 before anything else")
+    with tempfile.TemporaryDirectory(prefix="kekkai-diff-") as tmp:
+        vec = Path(tmp) / "fips202-diff.txt"
+        vec.write_text("\n".join(lines) + "\n", encoding="ascii")
+        exe = Path(tmp) / "sha3_test"
+        build(args.freak, "tests/sha3_test.fk", args.backend, args.opt, exe)
+        p = subprocess.run([str(exe)], cwd=ROOT, capture_output=True, text=True,
+                           env=dict(os.environ, KEKKAI_FIPS202_FILE=str(vec)))
+    want = f"kekkai sha3 differential: {len(lines)} cases agree"
+    report["kekkai_exit"] = p.returncode
+    report["kekkai_output"] = (p.stdout + p.stderr)[-2000:]
+    report["verdict"] = "PASS" if p.returncode == 0 and want in p.stdout else "FAIL"
+    print(json.dumps(report, indent=2))
+    return 0 if report["verdict"] == "PASS" else 1
+
+
+def mlkem_reference(level, d, z, m, flip_at):
+    """One case's expected values, plus which references vouched for them."""
+    from kyber_py import ml_kem
+    kem = {512: ml_kem.ML_KEM_512, 768: ml_kem.ML_KEM_768, 1024: ml_kem.ML_KEM_1024}[level]
+    ek, dk = kem._keygen_internal(d, z)
+    key, c = kem._encaps_internal(ek, m)
+    bad = bytearray(c)
+    bad[flip_at % len(c)] ^= 1 << (flip_at % 8)
+    bad = bytes(bad)
+    rejected = kem.decaps(dk, bad)
+    problems, refs = [], ["kyber-py"]
+    if kem.decaps(dk, c) != key:
+        problems.append("kyber-py decaps(encaps) disagrees with itself")
+    if level in (768, 1024):
+        from cryptography.hazmat.primitives.asymmetric import mlkem as pyca
+        cls = {768: pyca.MLKEM768PrivateKey, 1024: pyca.MLKEM1024PrivateKey}[level]
+        sk = cls.from_seed_bytes(d + z)
+        refs.append("pyca/cryptography")
+        if sk.public_key().public_bytes_raw() != ek:
+            problems.append("ek differs")
+        if sk.decapsulate(c) != key:
+            problems.append("shared key differs")
+        if sk.decapsulate(bad) != rejected:
+            problems.append("implicit-rejection key differs")
+    return ek, dk, key, c, bad, rejected, refs, problems
+
+
+def mlkem(args):
+    try:
+        import kyber_py  # noqa: F401
+        from cryptography.hazmat.primitives.asymmetric import mlkem as _  # noqa: F401
+    except ImportError as e:
+        sys.exit(f"not testable: {e} (pip install kyber-py cryptography)")
+    seed = args.seed if args.seed is not None else random.SystemRandom().randrange(2**32)
+    rng = random.Random(seed)
+    keygen, encap, decap, disagreements, single = [], [], [], [], 0
+    for i in range(args.cases):
+        level = (512, 768, 1024)[i % 3]
+        d, z, m = (bytes(rng.getrandbits(8) for _ in range(32)) for _ in range(3))
+        ek, dk, key, c, bad, rejected, refs, problems = mlkem_reference(
+            level, d, z, m, rng.randrange(1 << 20))
+        if problems:
+            disagreements.append({"level": level, "d": d.hex(), "z": z.hex(), "m": m.hex(),
+                                  "problems": problems})
+            continue
+        if len(refs) == 1:
+            single += 1
+        keygen.append(f"{level} {d.hex()} {z.hex()} {ek.hex()} {dk.hex()}")
+        encap.append(f"{level} {ek.hex()} {m.hex()} {c.hex()} {key.hex()}")
+        decap.append(f"{level} {dk.hex()} {c.hex()} {key.hex()}")
+        decap.append(f"{level} {dk.hex()} {bad.hex()} {rejected.hex()}")
+    report = {"seed": seed, "cases": len(keygen), "single_reference_cases (ML-KEM-512)": single,
+              "reference_disagreements": disagreements, "backend": args.backend, "opt": args.opt}
+    if disagreements:
+        print(json.dumps(report, indent=2))
+        sys.exit("the references disagree: investigate against FIPS 203 before anything else")
+    with tempfile.TemporaryDirectory(prefix="kekkai-diff-") as tmp:
+        for name, rows in (("keygen", keygen), ("encap", encap), ("decap", decap)):
+            (Path(tmp) / f"{name}.txt").write_text("\n".join(rows) + "\n", encoding="ascii")
+        exe = Path(tmp) / "mlkem_test"
+        build(args.freak, "tests/mlkem_test.fk", args.backend, args.opt, exe)
+        p = subprocess.run([str(exe)], cwd=ROOT, capture_output=True, text=True,
+                           env=dict(os.environ, KEKKAI_FIPS203_DIR=tmp))
+    total = len(keygen) + len(encap) + len(decap)
+    want = f"kekkai mlkem differential: {total} cases agree"
+    report["kekkai_checks"] = total
+    report["kekkai_exit"] = p.returncode
+    report["kekkai_output"] = (p.stdout + p.stderr)[-2000:]
+    report["verdict"] = "PASS" if p.returncode == 0 and want in p.stdout else "FAIL"
+    print(json.dumps(report, indent=2))
+    return 0 if report["verdict"] == "PASS" else 1
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = ap.add_subparsers(dest="mode", required=True)
+    f = sub.add_parser("fips202", help="SHA-3 / SHAKE against hashlib + PyCryptodome")
+    f.add_argument("--freak", required=True)
+    f.add_argument("--cases", type=int, default=1200)
+    f.add_argument("--seed", type=int)
+    f.add_argument("--backend", default="llvm", choices=("llvm", "c"))
+    f.add_argument("--opt", type=int, default=2)
+    k = sub.add_parser("mlkem", help="ML-KEM against kyber-py + pyca/cryptography")
+    k.add_argument("--freak", required=True)
+    k.add_argument("--cases", type=int, default=300)
+    k.add_argument("--seed", type=int)
+    k.add_argument("--backend", default="llvm", choices=("llvm", "c"))
+    k.add_argument("--opt", type=int, default=2)
+    args = ap.parse_args()
+    if args.mode == "fips202":
+        return fips202(args)
+    if args.mode == "mlkem":
+        return mlkem(args)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

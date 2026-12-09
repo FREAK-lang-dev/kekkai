@@ -1,0 +1,24 @@
+-- Entropy: the success path here, the failure path in qual/run_qual.py,
+-- which runs this same binary with the OS generator forced to fail
+-- (qual/entropy/*.c through LD_PRELOAD): it must then stop between BEFORE
+-- and AFTER, with nothing random handed out.
+use std::test::{test_assert, test_assert_int}
+use self::random::{kk_random_fill}
+
+task main() {
+    say "BEFORE"
+    pilot out = ByteBuffer::with_capacity(32)
+    pilot filled = kk_random_fill(out, 32)
+    say "AFTER " + filled.to_word() + " " + out.length().to_word()
+    test_assert("fill", filled)
+    test_assert_int("32 bytes", 32, out.length())
+    test_assert("n = 0 refused", not kk_random_fill(out, 0))
+    test_assert("n too big refused", not kk_random_fill(out, 1048577))
+    test_assert_int("refusals append nothing", 32, out.length())
+    -- 32 OS bytes all zero: about 2^-256, so this only fires when broken.
+    out.seek(0)
+    pilot mut any = 0
+    repeat 32 times { any = any | out.read_byte() }
+    test_assert("bytes are not all zero", any != 0)
+    out.release()
+}

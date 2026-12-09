@@ -1,0 +1,8 @@
+-- expect-stderr: integer overflow
+-- 0 - INT_MIN (negating INT_MIN) must stop the program.
+task negate(x: int) -> int { give back 0 - x }
+task main() {
+    say "BEFORE"
+    say negate((-9223372036854775807 - 1) * process::args_count())
+    say "AFTER"
+}

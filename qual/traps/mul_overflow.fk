@@ -1,0 +1,8 @@
+-- expect-stderr: integer overflow
+-- 2^62 * 2 must stop the program, not wrap.
+task times2(x: int, y: int) -> int { give back x * y }
+task main() {
+    say "BEFORE"
+    say times2(4611686018427387904, process::args_count() + 1)
+    say "AFTER"
+}

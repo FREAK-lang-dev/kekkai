@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""Kekkai performance evidence (plan §11: reproducible performance numbers).
+
+Builds bench/bench.fk per backend and opt level, runs it --runs times and
+keeps each operation's best run (least disturbed by the machine). For
+context it times the same operations in reference implementations on the
+same machine: CPython hashlib (OpenSSL C) for SHA-3/SHAKE, pyca/cryptography
+(OpenSSL / AWS-LC C, ML-KEM-768/1024 only) and kyber-py (pure Python).
+These are context, not targets: Kekkai is a portable FREAK implementation
+without vector code.
+
+    python3 -I qual/bench.py --freak /path/to/freak [--configs llvm:3,c:3] [--runs 5]
+
+Writes qual/out/<stamp>/bench.json and bench.md, with the same identity
+block as qual/run_qual.py.
+"""
+import argparse
+import datetime as _dt
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import run_qual  # noqa: E402  (identity, build)
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def kekkai_numbers(args, backend, opt, tmp):
+    exe = Path(tmp) / f"bench-{backend}-{opt}"
+    ok, _, log = run_qual.build(args, "bench/bench.fk", exe, backend, opt, ROOT)
+    if not ok:
+        sys.exit(f"bench build failed ({backend} O{opt}):\n{log}")
+    best = {}
+    for _ in range(args.runs):
+        out = subprocess.run([str(exe)], cwd=ROOT, capture_output=True, text=True, check=True).stdout
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) == 4 and parts[0] == "bench":
+                per_op_us = int(parts[3]) / int(parts[2]) / 1000
+                best[parts[1]] = min(best.get(parts[1], per_op_us), per_op_us)
+    return best
+
+
+def timed(fn, iterations):
+    best = None
+    for _ in range(3):
+        t = time.perf_counter_ns()
+        for _ in range(iterations):
+            fn()
+        us = (time.perf_counter_ns() - t) / iterations / 1000
+        best = us if best is None else min(best, us)
+    return best
+
+
+def reference_numbers():
+    import hashlib
+    refs = {}
+    mib = bytes((i * 131 + 7) & 255 for i in range(1 << 20))
+    refs["sha3-256/MiB"] = {"hashlib (OpenSSL)": timed(lambda: hashlib.sha3_256(mib).digest(), 8)}
+    refs["shake128/MiB"] = {"hashlib (OpenSSL)": timed(lambda: hashlib.shake_128(mib).digest(32), 8)}
+    d, z, m = bytes(range(32)), bytes(range(32, 64)), bytes(range(64, 96))
+    try:
+        from kyber_py import ml_kem
+        for level, kem in ((512, ml_kem.ML_KEM_512), (768, ml_kem.ML_KEM_768), (1024, ml_kem.ML_KEM_1024)):
+            ek, dk = kem._keygen_internal(d, z)
+            _, c = kem._encaps_internal(ek, m)
+            for op, fn in (("keygen", lambda: kem._keygen_internal(d, z)),
+                           ("encaps", lambda: kem._encaps_internal(ek, m)),
+                           ("decaps", lambda: kem.decaps(dk, c))):
+                refs.setdefault(f"mlkem{level}/{op}", {})["kyber-py (Python)"] = timed(fn, 20)
+    except ImportError:
+        pass
+    try:
+        from cryptography.hazmat.primitives.asymmetric import mlkem as pyca
+        for level, cls in ((768, pyca.MLKEM768PrivateKey), (1024, pyca.MLKEM1024PrivateKey)):
+            sk = cls.from_seed_bytes(d + z)
+            pk = sk.public_key()
+            _, c = pk.encapsulate()
+            for op, fn in (("keygen", lambda: cls.from_seed_bytes(d + z).public_key()),
+                           ("encaps", lambda: pk.encapsulate()),
+                           ("decaps", lambda: sk.decapsulate(c))):
+                refs.setdefault(f"mlkem{level}/{op}", {})["pyca/cryptography (C)"] = timed(fn, 500)
+    except ImportError:
+        pass
+    return refs
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--freak", required=True)
+    ap.add_argument("--freak-src")
+    ap.add_argument("--compiler-rev")
+    ap.add_argument("--configs", default="llvm:2,llvm:3,c:2,c:3")
+    ap.add_argument("--runs", type=int, default=5)
+    ap.add_argument("--out")
+    args = ap.parse_args()
+    if args.runs < 1:
+        ap.error("--runs must be at least 1")
+    args.freak = str(Path(args.freak).resolve())
+    stamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    out_dir = Path(args.out) if args.out else ROOT / "qual" / "out" / stamp
+    out_dir.mkdir(parents=True, exist_ok=True)
+    configs = [c.split(":") for c in args.configs.split(",")]
+    kekkai = {}
+    with tempfile.TemporaryDirectory(prefix="kekkai-bench-") as tmp:
+        for backend, opt in configs:
+            kekkai[f"{backend} O{opt}"] = kekkai_numbers(args, backend, int(opt), tmp)
+    refs = reference_numbers()
+    report = {"identity": run_qual.identity(args), "unit": "microseconds per operation (best of runs)",
+              "kekkai": kekkai, "references": refs, "runs": args.runs}
+    (out_dir / "bench.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    ref_names = sorted({n for r in refs.values() for n in r})
+    cols = list(kekkai) + ref_names
+    lines = ["| operation | " + " | ".join(cols) + " |", "|---" * (len(cols) + 1) + "|"]
+    for op in next(iter(kekkai.values())):
+        cells = [f"{kekkai[c].get(op, float('nan')):,.0f}" for c in kekkai]
+        cells += [f"{refs.get(op, {})[n]:,.1f}" if n in refs.get(op, {}) else "–" for n in ref_names]
+        lines.append(f"| {op} | " + " | ".join(cells) + " |")
+    ident = report["identity"]
+    md = (f"# Kekkai performance ({stamp})\n\nMicroseconds per operation, best of {args.runs} runs. "
+          f"kekkai {ident.get('kekkai_rev', '?')[:12]}, freak {ident.get('freak_version', '?')}, "
+          f"{ident.get('cpu', {}).get('model', '?')}.\n\n" + "\n".join(lines) + "\n")
+    (out_dir / "bench.md").write_text(md, encoding="utf-8")
+    print(md)
+    print(f"-> {out_dir}")
+
+
+if __name__ == "__main__":
+    main()

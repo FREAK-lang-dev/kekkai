@@ -1,0 +1,195 @@
+-- Compiler capability qualification (implementation plan §3, Slice 0).
+-- Pins every integer and ByteBuffer behaviour Kekkai relies on, with
+-- expected values written out literally (never computed by the code under
+-- test). Behaviours that stop the program (overflow, out-of-range index)
+-- can't be checked in-process; qual/traps/ covers them through
+-- qual/run_qual.py. Results are recorded per compiler, backend,
+-- optimization level and target (docs/qualification.md).
+use std::test::{test_assert, test_assert_int}
+use std::crypto::{crypto_wipe}
+use self::core::{kk_lsr, kk_rotl, kk_u64, kk_ct_nonzero_mask, kk_ct_eq_mask, kk_ct_lt_mask, kk_ct_select, kk_ct_list_eq_mask, kk_ct_bytes_equal, kk_wipe_list, kk_zeros, kk_unhex, kk_hex, kk_secret_buffer}
+
+-- A list argument is shared, not copied: writes in a task are seen outside.
+task poke(xs: List<int>) -> void {
+    xs[2] = 77
+}
+
+task main() {
+    -- ---- 64-bit two's complement and bitwise operators ----------------
+    pilot ones = ~0
+    test_assert_int("~0 is all ones", -1, ones)
+    pilot top = 1 << 63
+    test_assert_int("1 << 63 is INT_MIN", -9223372036854775807 - 1, top)
+    test_assert_int("and", 48, 0xF0 & 0x3C)
+    test_assert_int("or", 252, 0xF0 | 0x3C)
+    test_assert_int("xor", 204, 0xF0 ^ 0x3C)
+    test_assert_int("not", -241, ~0xF0)
+    test_assert_int("xor full width", 9223372036854775807, top ^ ones)
+    test_assert_int("and full width", -9223372036854775807 - 1, top & ones)
+    test_assert_int("shl", 3840, 0xF0 << 4)
+    test_assert_int("shl into bit 63", -9223372036854775807 - 1, 1 << 63)
+    test_assert_int("shl drops high bits", 0, 3 << 64 - 1 << 1)
+    -- The shift count is taken mod 64 (C#/Java/Rust-wrapping style).
+    test_assert_int("shl count 64 = 0", 5, 5 << 64)
+    test_assert_int("shl count 65 = 1", 10, 5 << 65)
+    test_assert_int("shl count -1 = 63", -9223372036854775807 - 1, 1 << (0 - 1))
+    -- >> is arithmetic: the sign bit is copied in.
+    test_assert_int("sar positive", 60, 0xF0 >> 2)
+    test_assert_int("sar negative", -4, -8 >> 1)
+    test_assert_int("sar -1", -1, -1 >> 63)
+    test_assert_int("sar INT_MIN by 63", -1, top >> 63)
+    -- Rust precedence: shifts above &, & above ^, ^ above |, all above ==.
+    test_assert("& binds tighter than ==", 6 & 3 == 2)
+    test_assert_int("+ binds tighter than <<", 8, 1 << 2 + 1)
+    test_assert_int("& binds tighter than ^", 4, 6 ^ 3 & 2)
+    test_assert_int("^ binds tighter than |", 7, 6 | 3 ^ 2)
+    test_assert_int("compound ^=", 6, 5 ^ 3)
+
+    -- ---- Logical shift, rotate and 64-bit patterns (kekkai::core) -----
+    test_assert_int("lsr INT_MIN by 63", 1, kk_lsr(top, 63))
+    test_assert_int("lsr INT_MIN by 1", 4611686018427387904, kk_lsr(top, 1))
+    test_assert_int("lsr -1 by 1", 9223372036854775807, kk_lsr(-1, 1))
+    test_assert_int("lsr -1 by 60", 15, kk_lsr(-1, 60))
+    test_assert_int("lsr positive", 60, kk_lsr(240, 2))
+    test_assert_int("rotl 1 by 63", -9223372036854775807 - 1, kk_rotl(1, 63))
+    test_assert_int("rotl INT_MIN by 1", 1, kk_rotl(top, 1))
+    test_assert_int("rotl pattern", 0x0123456789ABCDE0, kk_rotl(kk_u64(0x00123456, 0x789ABCDE), 4))
+    test_assert_int("rotl wraps top nibble", 0x0000000000000001, kk_rotl(kk_u64(0x10000000, 0), 4))
+    test_assert_int("u64 halves", -9223372036854742902, kk_u64(0x80000000, 0x0000808A))
+    test_assert_int("u64 all ones", -1, kk_u64(0xFFFFFFFF, 0xFFFFFFFF))
+
+    -- ---- Constant-time helpers --------------------------------------
+    test_assert_int("nonzero 0", 0, kk_ct_nonzero_mask(0))
+    test_assert_int("nonzero 1", -1, kk_ct_nonzero_mask(1))
+    test_assert_int("nonzero INT_MIN", -1, kk_ct_nonzero_mask(top))
+    test_assert_int("nonzero -1", -1, kk_ct_nonzero_mask(-1))
+    test_assert_int("nonzero bit 40", -1, kk_ct_nonzero_mask(1 << 40))
+    test_assert_int("eq same", -1, kk_ct_eq_mask(top, top))
+    test_assert_int("eq differ in bit 63", 0, kk_ct_eq_mask(top, 0))
+    test_assert_int("eq differ in bit 0", 0, kk_ct_eq_mask(4, 5))
+    test_assert_int("lt yes", -1, kk_ct_lt_mask(3, 3329))
+    test_assert_int("lt equal", 0, kk_ct_lt_mask(3329, 3329))
+    test_assert_int("lt no", 0, kk_ct_lt_mask(3330, 3329))
+    test_assert_int("select a", 11, kk_ct_select(-1, 11, 22))
+    test_assert_int("select b", 22, kk_ct_select(0, 11, 22))
+    test_assert_int("select full width", -9223372036854775807 - 1, kk_ct_select(-1, top, 0))
+    pilot la: List<int> = [1, 2, 3, 4]
+    pilot lb: List<int> = [1, 2, 3, 5]
+    test_assert_int("list eq prefix", -1, kk_ct_list_eq_mask(la, lb, 3))
+    test_assert_int("list eq differs", 0, kk_ct_list_eq_mask(la, lb, 4))
+
+    -- ---- Division, remainder, conversions ----------------------------
+    test_assert_int("division truncates", -3, -7 / 2)
+    test_assert_int("remainder sign follows dividend", -1, -7 % 2)
+    test_assert_int("byte_at", 98, "abc".byte_at(1))
+    test_assert_int("word to int", 3329, "3329".to_int())
+    test_assert("int to word", (0 - 42).to_word() == "-42")
+
+    -- ---- Lists: shared on call, mutable, sized -------------------------
+    pilot xs = kk_zeros(5)
+    poke(xs)
+    test_assert_int("list shared with callee", 77, xs[2])
+    test_assert_int("list length", 5, xs.length())
+    xs[4] = -1
+    kk_wipe_list(xs)
+    test_assert_int("wiped entry", 0, xs[2])
+    test_assert_int("wiped last", 0, xs[4])
+
+    -- ---- ByteBuffer: append-only writes, sticky statuses -------------
+    pilot mut b = ByteBuffer::with_capacity(8)
+    test_assert_int("capacity as asked", 8, b.capacity())
+    repeat 8 times { b.write_byte(255) }
+    test_assert_int("no growth within capacity", 8, b.capacity())
+    test_assert_int("length", 8, b.length())
+    b.write_byte(256)
+    test_assert_int("byte 256 refused (INVALID_ARGUMENT)", 2, b.status())
+    test_assert_int("refused byte not appended", 8, b.length())
+    b.write_byte(1)
+    test_assert_int("status is sticky: later writes ignored", 8, b.length())
+    b.clear_status()
+    b.seek(7)
+    test_assert_int("read at 7", 255, b.read_byte())
+    test_assert_int("read past end gives 0", 0, b.read_byte())
+    test_assert_int("read past end is OOB", 1, b.status())
+    b.clear_status()
+    b.seek(9)
+    test_assert_int("seek past end is OOB", 1, b.status())
+    b.clear_status()
+    b.seek(0)
+    b.write_byte(9)
+    test_assert_int("write_byte appends even after seek", 9, b.length())
+    test_assert_int("seek moved only the read position", 255, b.read_byte())
+
+    -- ---- read_int / write_int: 8 bytes, little-endian (the Keccak lane
+    -- order of FIPS 202 §B.1; kekkai::hash moves whole lanes with them) --
+    pilot le = ByteBuffer::new()
+    le.write_int(kk_u64(0x01234567, 0x89ABCDEF))
+    test_assert("write_int is little-endian", kk_hex(le) == "efcdab8967452301")
+    le.write_int(-2)
+    test_assert_int("write_int appends 8 bytes", 16, le.length())
+    le.seek(0)
+    test_assert_int("read_int low half", 0x89ABCDEF, le.read_int() & 0xFFFFFFFF)
+    test_assert_int("read_int all 64 bits", -2, le.read_int())
+    test_assert_int("read_int moved the position", 16, le.position())
+    test_assert_int("read_int past end gives 0", 0, le.read_int())
+    test_assert_int("read_int past end is OOB", 1, le.status())
+    le.clear_status()
+    le.seek(10)
+    test_assert_int("read_int needs 8 bytes left", 0, le.read_int())
+    test_assert_int("short read_int is OOB", 1, le.status())
+    le.release()
+
+    -- ---- crypto_wipe (Freak-lang #468) -------------------------------
+    test_assert("wipe", crypto_wipe(b))
+    test_assert_int("wipe empties", 0, b.length())
+    test_assert_int("wipe keeps capacity", 16, b.capacity())
+    test_assert_int("wipe resets position", 0, b.position())
+    b.write_byte(3)
+    test_assert_int("usable after wipe", 1, b.length())
+    b.seek(5)
+    test_assert_int("failed buffer", 1, b.status())
+    test_assert("failed buffer still wiped", crypto_wipe(b))
+    test_assert_int("failed buffer emptied", 0, b.length())
+    test_assert_int("failed buffer keeps status", 1, b.status())
+    b.release()
+
+    -- ---- Hex and constant-time byte comparison ----------------------
+    pilot s = kk_secret_buffer(4)
+    test_assert("unhex", kk_unhex("00ff10Ab", s))
+    test_assert("hex round trip", kk_hex(s) == "00ff10ab")
+    test_assert_int("secret buffer did not grow", 4, s.capacity())
+    pilot t = ByteBuffer::new()
+    test_assert("unhex odd refused", not kk_unhex("abc", t))
+    test_assert("unhex junk refused", not kk_unhex("zz", t))
+    test_assert_int("refused unhex appends nothing", 0, t.length())
+    kk_unhex("00ff10ab", t)
+    test_assert("bytes equal", kk_ct_bytes_equal(s, t))
+    t.clear()
+    kk_unhex("00ff10ac", t)
+    test_assert("bytes differ in last byte", not kk_ct_bytes_equal(s, t))
+    t.clear()
+    kk_unhex("00ff10", t)
+    test_assert("bytes differ in length", not kk_ct_bytes_equal(s, t))
+    -- The same buffer twice: equal, read position back at 0, status 0.
+    test_assert("same buffer equals itself", kk_ct_bytes_equal(s, s))
+    test_assert_int("same buffer keeps status", 0, s.status())
+    test_assert_int("same buffer back at 0", 0, s.position())
+    -- Failed buffers: reads answer 0 without advancing, so they are refused.
+    pilot mut f1 = ByteBuffer::new()
+    f1.write_byte(1)
+    f1.seek(5)
+    pilot mut f2 = ByteBuffer::new()
+    f2.write_byte(2)
+    f2.seek(5)
+    test_assert_int("failed buffer status", 1, f1.status())
+    test_assert("failed buffers are not equal", not kk_ct_bytes_equal(f1, f2))
+    test_assert("failed buffer is not equal to itself", not kk_ct_bytes_equal(f1, f1))
+    test_assert("hex of a failed buffer is empty", kk_hex(f1) == "")
+    test_assert("unhex into a failed buffer refused", not kk_unhex("01", f2))
+    test_assert_int("refused unhex appended nothing", 1, f2.length())
+    f1.release()
+    f2.release()
+    s.release()
+    t.release()
+    say "kekkai capability: ok"
+}

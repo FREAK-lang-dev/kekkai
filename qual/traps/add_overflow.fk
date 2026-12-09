@@ -1,0 +1,8 @@
+-- expect-stderr: integer overflow
+-- INT_MAX + 1 must stop the program, not wrap.
+task bump(x: int, y: int) -> int { give back x + y }
+task main() {
+    say "BEFORE"
+    say bump(9223372036854775807, process::args_count())
+    say "AFTER"
+}
