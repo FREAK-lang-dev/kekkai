@@ -11,6 +11,7 @@ core = "src/core.fk"
 random = "src/random.fk"
 keccak = "src/keccak.fk"
 hash = "src/hash.fk"
+mlkem = "src/mlkem.fk"
 
 [exports]
 kk_lsr = "core::kk_lsr"
@@ -42,10 +43,21 @@ kk_sha3_final = "hash::kk_sha3_final"
 kk_shake_squeeze = "hash::kk_shake_squeeze"
 kk_shake_squeeze_list = "hash::kk_shake_squeeze_list"
 kk_sponge_wipe = "hash::kk_sponge_wipe"
+kk_mlkem_keygen = "mlkem::kk_mlkem_keygen"
+kk_mlkem_encaps = "mlkem::kk_mlkem_encaps"
+kk_mlkem_decaps = "mlkem::kk_mlkem_decaps"
+kk_mlkem_check_ek = "mlkem::kk_mlkem_check_ek"
+kk_mlkem_check_dk = "mlkem::kk_mlkem_check_dk"
+kk_mlkem_ek_bytes = "mlkem::kk_mlkem_ek_bytes"
+kk_mlkem_dk_bytes = "mlkem::kk_mlkem_dk_bytes"
+kk_mlkem_ct_bytes = "mlkem::kk_mlkem_ct_bytes"
+kk_mlkem_keygen_derand = "mlkem::kk_mlkem_keygen_derand"
+kk_mlkem_encaps_derand = "mlkem::kk_mlkem_encaps_derand"
 
 [tests]
 capability = "tests/capability_test.fk"
 entropy = "tests/entropy_test.fk"
 sha3 = "tests/sha3_test.fk"
+mlkem = "tests/mlkem_test.fk"
 
 [dependencies]
