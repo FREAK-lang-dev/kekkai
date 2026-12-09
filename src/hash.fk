@@ -27,7 +27,7 @@
 -- Timing depends only on lengths (public); never on byte values.
 -- ===================================================================
 
-use self::keccak::{kk_keccak_f1600, kk_keccak_round_constants}
+use self::keccak::{kk_keccak_f1600, kk_keccak_absorb_blocks, kk_keccak_round_constants}
 use self::core::{kk_wipe_list}
 
 -- Sponge state layout: one List<int> (V3.5 shapes can't hold lists).
@@ -104,34 +104,43 @@ task kk_sponge_is_xof(st: List<int>) -> bool {
     give back st[KK_SPONGE_DIGEST] == 0
 }
 
--- XOR one byte into the state at the current position, permuting when the
--- block is full. The position is public; the byte only meets ^ and <<.
-task kk_sponge_absorb_byte(st: List<int>, b: int) -> void {
-    pilot pos = st[KK_SPONGE_POS]
-    pilot lane = pos >> 3
-    st[lane] = st[lane] ^ (b << ((pos & 7) << 3))
-    if pos + 1 == st[KK_SPONGE_RATE] {
-        kk_keccak_f1600(st, st, KK_SPONGE_RC)
-        st[KK_SPONGE_POS] = 0
-    } else {
-        st[KK_SPONGE_POS] = pos + 1
-    }
-}
-
 -- Absorb every byte of data. False (state untouched) if the sponge isn't
 -- live and absorbing, or data's status isn't 0.
+-- Whole blocks go through kk_keccak_absorb_blocks (lanes in locals),
+-- aligned lanes through one read_int each, the rest byte by byte; which
+-- path runs depends on lengths and the position only (public).
 task kk_sponge_absorb(st: List<int>, data: ByteBuffer) -> bool {
     if not kk_sponge_live(st) { give back false }
     if st[KK_SPONGE_PHASE] != KK_PHASE_ABSORB { give back false }
     if data.status() != 0 { give back false }
     pilot mut d = data
     pilot n = d.length()
+    pilot rate = st[KK_SPONGE_RATE]
+    pilot mut pos = st[KK_SPONGE_POS]
     d.seek(0)
     pilot mut i = 0
     repeat while i < n {
-        kk_sponge_absorb_byte(st, d.read_byte())
-        i += 1
+        if pos == 0 and n - i >= rate {
+            pilot blocks = (n - i) / rate
+            kk_keccak_absorb_blocks(st, st, KK_SPONGE_RC, d, blocks, rate >> 3)
+            i += blocks * rate
+        } else if (pos & 7) == 0 and n - i >= 8 {
+            pilot lane = pos >> 3
+            st[lane] = st[lane] ^ d.read_int()
+            pos += 8
+            i += 8
+        } else {
+            pilot lane = pos >> 3
+            st[lane] = st[lane] ^ (d.read_byte() << ((pos & 7) << 3))
+            pos += 1
+            i += 1
+        }
+        if pos == rate {
+            kk_keccak_f1600(st, st, KK_SPONGE_RC)
+            pos = 0
+        }
     }
+    st[KK_SPONGE_POS] = pos
     d.seek(0)
     give back true
 }
@@ -153,11 +162,28 @@ task kk_sponge_absorb_list(st: List<int>, xs: List<int>, from: int, count: int) 
         i += 1
     }
     if bad != 0 { give back false }
+    pilot rate = st[KK_SPONGE_RATE]
+    pilot mut pos = st[KK_SPONGE_POS]
     i = from
     repeat while i < stop {
-        kk_sponge_absorb_byte(st, xs[i])
-        i += 1
+        if (pos & 7) == 0 and stop - i >= 8 {
+            pilot w = xs[i] | (xs[i + 1] << 8) | (xs[i + 2] << 16) | (xs[i + 3] << 24) | (xs[i + 4] << 32) | (xs[i + 5] << 40) | (xs[i + 6] << 48) | (xs[i + 7] << 56)
+            pilot lane = pos >> 3
+            st[lane] = st[lane] ^ w
+            pos += 8
+            i += 8
+        } else {
+            pilot lane = pos >> 3
+            st[lane] = st[lane] ^ (xs[i] << ((pos & 7) << 3))
+            pos += 1
+            i += 1
+        }
+        if pos == rate {
+            kk_keccak_f1600(st, st, KK_SPONGE_RC)
+            pos = 0
+        }
     }
+    st[KK_SPONGE_POS] = pos
     give back true
 }
 
@@ -172,16 +198,62 @@ task kk_sponge_pad(st: List<int>) -> void {
     st[KK_SPONGE_PHASE] = KK_PHASE_SQUEEZE
 }
 
--- Next output byte, permuting when the block is used up.
-task kk_sponge_squeeze_byte(st: List<int>) -> int {
+-- n output bytes appended to o, a lane (one write_int, little-endian) at
+-- a time where the position is lane-aligned. The block is permuted when
+-- it is used up and more output is wanted (FIPS 202 Algorithm 8 step 10).
+task kk_sponge_squeeze_into(st: List<int>, n: int, out: ByteBuffer) -> void {
+    pilot mut o = out
+    pilot rate = st[KK_SPONGE_RATE]
     pilot mut pos = st[KK_SPONGE_POS]
-    if pos == st[KK_SPONGE_RATE] {
-        kk_keccak_f1600(st, st, KK_SPONGE_RC)
-        pos = 0
+    o.reserve(o.length() + n)
+    pilot mut k = 0
+    repeat while k < n {
+        if pos == rate {
+            kk_keccak_f1600(st, st, KK_SPONGE_RC)
+            pos = 0
+        }
+        if (pos & 7) == 0 and n - k >= 8 {
+            o.write_int(st[pos >> 3])
+            pos += 8
+            k += 8
+        } else {
+            o.write_byte((st[pos >> 3] >> ((pos & 7) << 3)) & 255)
+            pos += 1
+            k += 1
+        }
     }
-    st[KK_SPONGE_POS] = pos + 1
-    -- & 255 drops the sign bits the arithmetic >> copies in.
-    give back (st[pos >> 3] >> ((pos & 7) << 3)) & 255
+    st[KK_SPONGE_POS] = pos
+}
+
+-- Like kk_sponge_squeeze_into, appending to the list xs.
+task kk_sponge_squeeze_list_into(st: List<int>, n: int, xs: List<int>) -> void {
+    pilot rate = st[KK_SPONGE_RATE]
+    pilot mut pos = st[KK_SPONGE_POS]
+    pilot mut k = 0
+    repeat while k < n {
+        if pos == rate {
+            kk_keccak_f1600(st, st, KK_SPONGE_RC)
+            pos = 0
+        }
+        if (pos & 7) == 0 and n - k >= 8 {
+            pilot w = st[pos >> 3]
+            xs.push(w & 255)
+            xs.push((w >> 8) & 255)
+            xs.push((w >> 16) & 255)
+            xs.push((w >> 24) & 255)
+            xs.push((w >> 32) & 255)
+            xs.push((w >> 40) & 255)
+            xs.push((w >> 48) & 255)
+            xs.push((w >> 56) & 255)
+            pos += 8
+            k += 8
+        } else {
+            xs.push((st[pos >> 3] >> ((pos & 7) << 3)) & 255)
+            pos += 1
+            k += 1
+        }
+    }
+    st[KK_SPONGE_POS] = pos
 }
 
 -- SHA-3: pad, squeeze the digest into out, and close the sponge (it is
@@ -192,9 +264,7 @@ task kk_sha3_final(st: List<int>, out: ByteBuffer) -> bool {
     if out.status() != 0 { give back false }
     pilot mut o = out
     kk_sponge_pad(st)
-    pilot n = st[KK_SPONGE_DIGEST]
-    o.reserve(o.length() + n)
-    repeat n times { o.write_byte(kk_sponge_squeeze_byte(st)) }
+    kk_sponge_squeeze_into(st, st[KK_SPONGE_DIGEST], o)
     kk_sponge_wipe(st)
     give back o.status() == 0
 }
@@ -204,7 +274,7 @@ task kk_sha3_final_list(st: List<int>, xs: List<int>) -> bool {
     if not kk_sponge_live(st) { give back false }
     if kk_sponge_is_xof(st) or st[KK_SPONGE_PHASE] != KK_PHASE_ABSORB { give back false }
     kk_sponge_pad(st)
-    repeat st[KK_SPONGE_DIGEST] times { xs.push(kk_sponge_squeeze_byte(st)) }
+    kk_sponge_squeeze_list_into(st, st[KK_SPONGE_DIGEST], xs)
     kk_sponge_wipe(st)
     give back true
 }
@@ -218,8 +288,7 @@ task kk_shake_squeeze(st: List<int>, n: int, out: ByteBuffer) -> bool {
     if out.status() != 0 { give back false }
     pilot mut o = out
     if st[KK_SPONGE_PHASE] == KK_PHASE_ABSORB { kk_sponge_pad(st) }
-    o.reserve(o.length() + n)
-    repeat n times { o.write_byte(kk_sponge_squeeze_byte(st)) }
+    kk_sponge_squeeze_into(st, n, o)
     give back o.status() == 0
 }
 
@@ -229,7 +298,7 @@ task kk_shake_squeeze_list(st: List<int>, n: int, xs: List<int>) -> bool {
     if n < 0 or n > KK_SHAKE_MAX { give back false }
     if st[KK_SPONGE_PHASE] == KK_PHASE_DONE { give back false }
     if st[KK_SPONGE_PHASE] == KK_PHASE_ABSORB { kk_sponge_pad(st) }
-    repeat n times { xs.push(kk_sponge_squeeze_byte(st)) }
+    kk_sponge_squeeze_list_into(st, n, xs)
     give back true
 }
 
