@@ -37,7 +37,7 @@ needs a new run.
 | `trap:*` (11) | overflow on `+ - *` and negation, division and remainder by zero, `INT_MIN / -1`, list index out of bounds (get, set, negative) and use of a released buffer each stop the program before it goes on | `qual/traps/*.fk` |
 | `entropy:*` (2) | with the OS generator failing (getrandom EIO; no source at all), the program stops between BEFORE and AFTER: nothing random is handed out | `qual/entropy/*.c` (LD_PRELOAD) |
 | `ct-shape:canary` | the shape check still sees a secret-dependent loop (if it doesn't, every shape result is void) | `qual/ct/canary.fk` |
-| `ct-shape:kekkai::core`, `::mlkem` | the helpers secrets pass through compile to code whose only conditional jumps are overflow-trap edges | `BRANCH_FREE` in `qual/run_qual.py` |
+| `ct-shape:kekkai::core`, `::mlkem` | the helpers secrets pass through (incl. the packed-polynomial slot helpers) compile to code whose only conditional jumps are overflow-trap edges | `BRANCH_FREE` in `qual/run_qual.py` |
 
 ## Differential runs
 

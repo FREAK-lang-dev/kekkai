@@ -57,7 +57,8 @@ BRANCH_FREE = {
         "kk_ct_lt_mask", "kk_ct_select")),
     "mlkem": ("mlkem", (
         "kk_q_reduce", "kk_q_add", "kk_q_sub", "kk_q_mul", "kk_q_div",
-        "kk_compress", "kk_decompress")),
+        "kk_compress", "kk_decompress",
+        "kk_pack4", "kk_p_mulz", "kk_p_addw", "kk_p_subw")),
 }
 # An x86 conditional jump: mnemonic and target address.
 X86_JCC = re.compile(r"^\s*[0-9a-f]+:\s+(j(?!mp\b)[a-z]+)\s+([0-9a-f]+)\b")
