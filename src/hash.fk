@@ -27,7 +27,7 @@
 -- Timing depends only on lengths (public); never on byte values.
 -- ===================================================================
 
-use self::keccak::{kk_keccak_f1600, kk_keccak_absorb_blocks, kk_keccak_round_constants}
+use self::keccak::{kk_keccak_f1600, kk_keccak_absorb_blocks}
 use self::core::{kk_wipe_list}
 
 -- Sponge state layout: one List<int> (V3.5 shapes can't hold lists).
@@ -37,8 +37,7 @@ pilot KK_SPONGE_DS = 27        -- domain + first pad bit: 0x06 SHA-3, 0x1F SHAKE
 pilot KK_SPONGE_PHASE = 28     -- see the KK_PHASE_* values
 pilot KK_SPONGE_DIGEST = 29    -- SHA-3 digest bytes; 0 for SHAKE
 pilot KK_SPONGE_MAGIC = 30     -- KK_SPONGE_TAG while the state is live
-pilot KK_SPONGE_RC = 32        -- 24 round constants, KK_SPONGE_RC .. +23
-pilot KK_SPONGE_SIZE = 56
+pilot KK_SPONGE_SIZE = 32
 pilot KK_SPONGE_TAG = 0x4B4B4543   -- "KKEC"
 pilot KK_PHASE_ABSORB = 0
 pilot KK_PHASE_SQUEEZE = 1
@@ -64,12 +63,6 @@ task kk_sponge_new(rate: int, ds: int, digest: int) -> List<int> {
     st[KK_SPONGE_DIGEST] = digest
     st[KK_SPONGE_PHASE] = KK_PHASE_ABSORB
     st[KK_SPONGE_MAGIC] = KK_SPONGE_TAG
-    pilot rc = kk_keccak_round_constants()
-    pilot mut i = 0
-    repeat while i < 24 {
-        st[KK_SPONGE_RC + i] = rc[i]
-        i += 1
-    }
     give back st
 }
 
@@ -122,7 +115,7 @@ task kk_sponge_absorb(st: List<int>, data: ByteBuffer) -> bool {
     repeat while i < n {
         if pos == 0 and n - i >= rate {
             pilot blocks = (n - i) / rate
-            kk_keccak_absorb_blocks(st, st, KK_SPONGE_RC, d, blocks, rate >> 3)
+            kk_keccak_absorb_blocks(st, d, blocks, rate >> 3)
             i += blocks * rate
         } else if (pos & 7) == 0 and n - i >= 8 {
             pilot lane = pos >> 3
@@ -136,7 +129,7 @@ task kk_sponge_absorb(st: List<int>, data: ByteBuffer) -> bool {
             i += 1
         }
         if pos == rate {
-            kk_keccak_f1600(st, st, KK_SPONGE_RC)
+            kk_keccak_f1600(st)
             pos = 0
         }
     }
@@ -179,7 +172,7 @@ task kk_sponge_absorb_list(st: List<int>, xs: List<int>, from: int, count: int) 
             i += 1
         }
         if pos == rate {
-            kk_keccak_f1600(st, st, KK_SPONGE_RC)
+            kk_keccak_f1600(st)
             pos = 0
         }
     }
@@ -193,7 +186,7 @@ task kk_sponge_pad(st: List<int>) -> void {
     pilot last = st[KK_SPONGE_RATE] - 1
     st[pos >> 3] = st[pos >> 3] ^ (st[KK_SPONGE_DS] << ((pos & 7) << 3))
     st[last >> 3] = st[last >> 3] ^ (0x80 << ((last & 7) << 3))
-    kk_keccak_f1600(st, st, KK_SPONGE_RC)
+    kk_keccak_f1600(st)
     st[KK_SPONGE_POS] = 0
     st[KK_SPONGE_PHASE] = KK_PHASE_SQUEEZE
 }
@@ -209,7 +202,7 @@ task kk_sponge_squeeze_into(st: List<int>, n: int, out: ByteBuffer) -> void {
     pilot mut k = 0
     repeat while k < n {
         if pos == rate {
-            kk_keccak_f1600(st, st, KK_SPONGE_RC)
+            kk_keccak_f1600(st)
             pos = 0
         }
         if (pos & 7) == 0 and n - k >= 8 {
@@ -232,7 +225,7 @@ task kk_sponge_squeeze_list_into(st: List<int>, n: int, xs: List<int>) -> void {
     pilot mut k = 0
     repeat while k < n {
         if pos == rate {
-            kk_keccak_f1600(st, st, KK_SPONGE_RC)
+            kk_keccak_f1600(st)
             pos = 0
         }
         if (pos & 7) == 0 and n - k >= 8 {
@@ -302,7 +295,7 @@ task kk_shake_squeeze_list(st: List<int>, n: int, xs: List<int>) -> bool {
     give back true
 }
 
--- Zero the whole state (lanes, position, constants) and mark it closed.
+-- Zero the whole state (lanes and position) and mark it closed.
 task kk_sponge_wipe(st: List<int>) -> void {
     kk_wipe_list(st)
     if st.length() == KK_SPONGE_SIZE { st[KK_SPONGE_PHASE] = KK_PHASE_DONE }
