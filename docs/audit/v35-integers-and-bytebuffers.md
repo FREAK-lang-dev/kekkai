@@ -64,8 +64,14 @@ V4 is not covered here; it gets its own audit when Kekkai qualifies on it.
 
 The branch-free helpers in `kekkai::core` (`kk_lsr`, `kk_rotl`, `kk_u64`,
 `kk_ct_nonzero_mask`, `kk_ct_eq_mask`, `kk_ct_lt_mask`, `kk_ct_select`)
-compile to straight-line code on LLVM and C at `-O0`, `-O2` and `-O3`, apart
-from the trap edges of I3. That is evidence about these binaries on this
+and the mod-q arithmetic in `kekkai::mlkem` (`kk_q_reduce`, `kk_q_add`,
+`kk_q_sub`, `kk_q_mul`, `kk_q_div`, `kk_compress`, `kk_decompress`) compile
+to straight-line code on LLVM and C at `-O0`, `-O2` and `-O3`, apart from
+the trap edges of I3. A trap edge is a conditional jump whose target block
+(read to its first control transfer, following up to three unconditional
+jumps) calls `__freak_int_fail`, or a `jno` whose fall-through does. The
+check is itself checked: `qual/ct/canary.fk` holds a loop over a secret
+count, and the gate fails if the classifier ever calls it clean. That is evidence about these binaries on this
 compiler, not a proof: a different compiler revision, flag or target must be
 re-qualified (plan §6 layer E), and statistical timing tests (layer D) come
 later.
