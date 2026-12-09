@@ -9,6 +9,8 @@ license_file = "LICENSE"
 [modules]
 core = "src/core.fk"
 random = "src/random.fk"
+keccak = "src/keccak.fk"
+hash = "src/hash.fk"
 
 [exports]
 kk_lsr = "core::kk_lsr"
@@ -26,9 +28,24 @@ kk_secret_buffer = "core::kk_secret_buffer"
 kk_hex = "core::kk_hex"
 kk_unhex = "core::kk_unhex"
 kk_random_fill = "random::kk_random_fill"
+kk_sha3_224 = "hash::kk_sha3_224"
+kk_sha3_256 = "hash::kk_sha3_256"
+kk_sha3_384 = "hash::kk_sha3_384"
+kk_sha3_512 = "hash::kk_sha3_512"
+kk_shake128 = "hash::kk_shake128"
+kk_shake256 = "hash::kk_shake256"
+kk_sha3_init = "hash::kk_sha3_init"
+kk_shake_init = "hash::kk_shake_init"
+kk_sponge_absorb = "hash::kk_sponge_absorb"
+kk_sponge_absorb_list = "hash::kk_sponge_absorb_list"
+kk_sha3_final = "hash::kk_sha3_final"
+kk_shake_squeeze = "hash::kk_shake_squeeze"
+kk_shake_squeeze_list = "hash::kk_shake_squeeze_list"
+kk_sponge_wipe = "hash::kk_sponge_wipe"
 
 [tests]
 capability = "tests/capability_test.fk"
 entropy = "tests/entropy_test.fk"
+sha3 = "tests/sha3_test.fk"
 
 [dependencies]

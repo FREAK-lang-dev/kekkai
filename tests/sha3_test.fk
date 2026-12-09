@@ -1,0 +1,252 @@
+-- SHA-3 and SHAKE (FIPS 202), Slice 1 exit gate (implementation plan §5):
+--   * NIST ACVP AFT vectors (vectors/fips202-acvp.txt, pinned in
+--     docs/standards.md): every byte-oriented case for all six functions.
+--   * Literal digests for the empty message, "abc" and messages one byte
+--     either side of each rate boundary, taken from an independent
+--     implementation (CPython hashlib / OpenSSL), never from Kekkai.
+--   * Incremental absorption and squeezing equal one-shot, for every chunk
+--     size around the rate.
+--   * Every refusal: bad sizes, wrong phase, failed buffers, bad list bytes.
+-- The randomized comparison against two independent implementations is
+-- qual/ref/differential.py.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::core::{kk_hex, kk_unhex}
+use self::hash::{kk_sha3, kk_shake, kk_sha3_init, kk_shake_init, kk_sponge_absorb, kk_sponge_absorb_list, kk_sha3_final, kk_shake_squeeze, kk_shake_squeeze_list, kk_sponge_wipe, kk_sha3_256, kk_shake128}
+
+-- The test message pattern: byte i is (7i + 3) mod 256.
+task pattern(n: int) -> ByteBuffer {
+    pilot b = ByteBuffer::with_capacity(n + 1)
+    pilot mut i = 0
+    repeat while i < n {
+        b.write_byte((i * 7 + 3) & 255)
+        i += 1
+    }
+    give back b
+}
+
+task sha3_hex(bits: int, data: ByteBuffer) -> word {
+    pilot out = ByteBuffer::new()
+    test_assert("sha3 one-shot", kk_sha3(bits, data, out))
+    pilot h = kk_hex(out)
+    out.release()
+    give back h
+}
+
+task shake_hex(level: int, data: ByteBuffer, n: int) -> word {
+    pilot out = ByteBuffer::new()
+    test_assert("shake one-shot", kk_shake(level, data, n, out))
+    pilot h = kk_hex(out)
+    out.release()
+    give back h
+}
+
+task literal_checks() -> void {
+    pilot empty = ByteBuffer::new()
+    test_assert_word("sha3-224('')", "6b4e03423667dbb73b6e15454f0eb1abd4597f9a1b078e3f5b5a6bc7", sha3_hex(224, empty))
+    test_assert_word("sha3-256('')", "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a", sha3_hex(256, empty))
+    test_assert_word("sha3-384('')", "0c63a75b845e4f7d01107d852e4c2485c51a50aaaa94fc61995e71bbee983a2ac3713831264adb47fb6bd1e058d5f004", sha3_hex(384, empty))
+    test_assert_word("sha3-512('')", "a69f73cca23a9ac5c8b567dc185a756e97c982164fe25859e0d1dcc1475c80a615b2123af1f5f94c11e3e9402c3ac558f500199d95b6d3e301758586281dcd26", sha3_hex(512, empty))
+    test_assert_word("shake128('', 32)", "7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef26", shake_hex(128, empty, 32))
+    test_assert_word("shake256('', 64)", "46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762fd75dc4ddd8c0f200cb05019d67b592f6fc821c49479ab48640292eacb3b7c4be", shake_hex(256, empty, 64))
+    test_assert_word("shake128('', 0)", "", shake_hex(128, empty, 0))
+    empty.release()
+    pilot abc = ByteBuffer::new()
+    abc.write_word("abc")
+    test_assert_word("sha3-256('abc')", "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532", sha3_hex(256, abc))
+    abc.release()
+
+    -- One byte either side of each rate (SHA3-256 136, SHA3-512 72, SHAKE128 168).
+    pilot p135 = pattern(135)
+    pilot p136 = pattern(136)
+    pilot p137 = pattern(137)
+    pilot p272 = pattern(272)
+    test_assert_word("sha3-256 135", "d9dcf1f98e49a79b0643a9e68fef48079ff8777c5e7e7f93469ded65f192ac71", sha3_hex(256, p135))
+    test_assert_word("sha3-256 136", "743bd32e775ac7387a57d4d574c89ddef5ebcb08bb5cc6b88c55a27b5035cc45", sha3_hex(256, p136))
+    test_assert_word("sha3-256 137", "01d47e8d6dce6e3dcbf1baa6f845b6ace4ef74bd17da8176ecc49bc35dbe5d21", sha3_hex(256, p137))
+    test_assert_word("sha3-256 272", "ddeb5151c079739970e780e6257d0c4d52d83bf82c6aa8d47d5195530b5d5f4b", sha3_hex(256, p272))
+    pilot p71 = pattern(71)
+    pilot p72 = pattern(72)
+    pilot p73 = pattern(73)
+    test_assert_word("sha3-512 71", "a02d5795bffd44cb0ac3cc3401ae89056b8017242eaf7e802033e974672ce7945811760c3b0d9578bc51bf90c364636ac87cda9b4f3e45620ea9c030421e9d86", sha3_hex(512, p71))
+    test_assert_word("sha3-512 72", "2ec0da5ff440c192d33033c4257eb39dcbd27edd7e41b5ac8db9daf13db501a2ef938151aaddd82f600335654f77512cbcc926ec5abb05b79282ec716d685618", sha3_hex(512, p72))
+    test_assert_word("sha3-512 73", "d26d1f9fc91b1d6c31405cc4a546f246fa7777f698d956c26a15170bccdd696aab3ee2e0597ee6f33bc7ac0336b1e4bfa0cc4355ab9faf8111cf27312640fd65", sha3_hex(512, p73))
+    pilot p167 = pattern(167)
+    pilot p168 = pattern(168)
+    pilot p169 = pattern(169)
+    test_assert_word("shake128 167", "bb961bb015521037905f9baf69ce60dd3ba73f6ead09a559c8d8a85e10753bca9a8a96b773b3dbae", shake_hex(128, p167, 40))
+    test_assert_word("shake128 168", "d4f73f3b6c4b72d05f45ed1f80b5774409f9cf336fc202bffa42ac38a6d3fbee3d8bdcebc4fbd562", shake_hex(128, p168, 40))
+    test_assert_word("shake128 169", "30454dd0f630ab1bb8fada554060d54012efdbb8e782d013f83a16af1282ca8158bbd3cd16300be2", shake_hex(128, p169, 40))
+    -- 300 output bytes from SHAKE256 cross two squeeze blocks (rate 136).
+    pilot p3 = pattern(3)
+    pilot long_out = shake_hex(256, p3, 300)
+    test_assert_word("shake256 300-byte tail", "26bc546d0fd01c66660ac3cc7dffacb565fa04f36a4cdeae9ad40680096f2f08", long_out.substring(536, 64))
+    p135.release()
+    p136.release()
+    p137.release()
+    p272.release()
+    p71.release()
+    p72.release()
+    p73.release()
+    p167.release()
+    p168.release()
+    p169.release()
+    p3.release()
+}
+
+-- Every byte-oriented ACVP AFT case. Returns how many ran.
+task acvp_checks() -> int {
+    pilot text = fs::read("vectors/fips202-acvp.txt")
+    test_assert("vector file read", text.byte_length() > 1000000)
+    pilot lines = text.split("\n")
+    pilot mut count = 0
+    for each line in lines {
+        if line == "" { continue }
+        pilot f = line.split(" ")
+        test_assert_int("vector fields", 4, f.length())
+        pilot alg = f[0]
+        pilot n = f[1].to_int()
+        pilot msg = ByteBuffer::new()
+        if f[2] != "-" { test_assert("vector msg hex", kk_unhex(f[2], msg)) }
+        pilot mut answer = ""
+        if alg == "sha3-224" { answer = sha3_hex(224, msg) }
+        else if alg == "sha3-256" { answer = sha3_hex(256, msg) }
+        else if alg == "sha3-384" { answer = sha3_hex(384, msg) }
+        else if alg == "sha3-512" { answer = sha3_hex(512, msg) }
+        else if alg == "shake128" { answer = shake_hex(128, msg, n) }
+        else if alg == "shake256" { answer = shake_hex(256, msg, n) }
+        else { test_assert("known algorithm " + alg, false) }
+        if answer != f[3] {
+            say "ACVP mismatch: " + alg + " len " + msg.length().to_word()
+            test_assert_word("acvp " + alg, f[3], answer)
+        }
+        msg.release()
+        count += 1
+    }
+    give back count
+}
+
+-- Absorb data in chunks of `chunk` bytes through the list path, then finish.
+task sha3_chunked_hex(bits: int, data: ByteBuffer, chunk: int) -> word {
+    pilot st = kk_sha3_init(bits)
+    pilot mut d = data
+    pilot xs: List<int> = []
+    d.seek(0)
+    repeat d.length() times { xs.push(d.read_byte()) }
+    d.seek(0)
+    pilot mut at = 0
+    repeat while at < xs.length() {
+        pilot mut take = chunk
+        if take > xs.length() - at { take = xs.length() - at }
+        test_assert("absorb chunk", kk_sponge_absorb_list(st, xs, at, take))
+        at += take
+    }
+    pilot out = ByteBuffer::new()
+    test_assert("final", kk_sha3_final(st, out))
+    pilot h = kk_hex(out)
+    out.release()
+    give back h
+}
+
+task incremental_checks() -> void {
+    pilot sizes: List<int> = [224, 256, 384, 512]
+    for each bits in sizes {
+        pilot rate = 200 - bits / 4
+        pilot lengths: List<int> = [0, 1, rate - 1, rate, rate + 1, 2 * rate - 1, 2 * rate, 2 * rate + 1]
+        for each len in lengths {
+            pilot data = pattern(len)
+            pilot whole = sha3_hex(bits, data)
+            pilot chunks: List<int> = [1, 7, rate - 1, rate, rate + 1]
+            for each c in chunks {
+                test_assert_word("sha3-" + bits.to_word() + " len " + len.to_word() + " chunk " + c.to_word(), whole, sha3_chunked_hex(bits, data, c))
+            }
+            -- ByteBuffer absorb in two pieces equals one-shot too.
+            pilot st = kk_sha3_init(bits)
+            pilot half = len / 2
+            pilot mut d = data
+            pilot first = d.slice(0, half)
+            pilot second = d.slice(half, len - half)
+            test_assert("absorb first", kk_sponge_absorb(st, first))
+            test_assert("absorb second", kk_sponge_absorb(st, second))
+            pilot out = ByteBuffer::new()
+            test_assert("final two-piece", kk_sha3_final(st, out))
+            test_assert_word("two-piece", whole, kk_hex(out))
+            out.release()
+            first.release()
+            second.release()
+            data.release()
+        }
+    }
+    -- SHAKE: squeezing in pieces continues the same stream.
+    pilot levels: List<int> = [128, 256]
+    for each level in levels {
+        pilot rate = 200 - level / 4
+        pilot data = pattern(rate + 5)
+        pilot whole = shake_hex(level, data, 3 * rate + 11)
+        pilot st = kk_shake_init(level)
+        test_assert("shake absorb", kk_sponge_absorb(st, data))
+        pilot out = ByteBuffer::new()
+        pilot pieces: List<int> = [1, rate - 2, 1, rate, 0, rate + 11]
+        for each p in pieces { test_assert("squeeze piece", kk_shake_squeeze(st, p, out)) }
+        test_assert_word("shake" + level.to_word() + " pieces", whole, kk_hex(out))
+        pilot more: List<int> = []
+        test_assert("squeeze into list", kk_shake_squeeze_list(st, 4, more))
+        test_assert_int("list squeeze length", 4, more.length())
+        test_assert("absorb after squeeze refused", not kk_sponge_absorb(st, data))
+        kk_sponge_wipe(st)
+        test_assert("squeeze after wipe refused", not kk_shake_squeeze(st, 1, out))
+        out.release()
+        data.release()
+    }
+}
+
+task refusal_checks() -> void {
+    pilot data = pattern(10)
+    pilot out = ByteBuffer::new()
+    test_assert("sha3-255 refused", not kk_sha3(255, data, out))
+    test_assert("shake192 refused", not kk_shake(192, data, 8, out))
+    test_assert("negative shake length refused", not kk_shake(128, data, 0 - 1, out))
+    test_assert("huge shake length refused", not kk_shake(128, data, 16777217, out))
+    test_assert_int("refusals wrote nothing", 0, out.length())
+    pilot st = kk_sha3_init(256)
+    test_assert("squeeze on sha3 refused", not kk_shake_squeeze(st, 4, out))
+    test_assert("sha3 final", kk_sha3_final(st, out))
+    test_assert("final twice refused", not kk_sha3_final(st, out))
+    test_assert("absorb after final refused", not kk_sponge_absorb(st, data))
+    out.clear()
+    pilot sh = kk_shake_init(128)
+    test_assert("final on shake refused", not kk_sha3_final(sh, out))
+    pilot bad: List<int> = [1, 2, 256]
+    test_assert("byte 256 refused", not kk_sponge_absorb_list(sh, bad, 0, 3))
+    test_assert("range past end refused", not kk_sponge_absorb_list(sh, bad, 2, 2))
+    test_assert("negative range refused", not kk_sponge_absorb_list(sh, bad, 0 - 1, 1))
+    pilot neg: List<int> = [0 - 1]
+    test_assert("negative byte refused", not kk_sponge_absorb_list(sh, neg, 0, 1))
+    -- The refused absorbs above changed nothing: same as a fresh SHAKE128.
+    test_assert("still absorbing", kk_sponge_absorb_list(sh, bad, 0, 2))
+    pilot two = ByteBuffer::new()
+    two.write_byte(1)
+    two.write_byte(2)
+    pilot want = shake_hex(128, two, 16)
+    test_assert("squeeze", kk_shake_squeeze(sh, 16, out))
+    test_assert_word("refusals left the state alone", want, kk_hex(out))
+    -- Failed buffers are refused, and so is a list that isn't a sponge.
+    pilot mut broken = ByteBuffer::new()
+    broken.seek(5)
+    test_assert("failed input refused", not kk_sha3_256(broken, out))
+    test_assert("failed output refused", not kk_shake128(data, 4, broken))
+    pilot notsponge: List<int> = [1, 2, 3]
+    test_assert("not a sponge refused", not kk_sponge_absorb(notsponge, data))
+    data.release()
+    out.release()
+    two.release()
+    broken.release()
+}
+
+task main() {
+    literal_checks()
+    incremental_checks()
+    refusal_checks()
+    pilot n = acvp_checks()
+    test_assert("all ACVP byte cases ran", n == 828)
+    say "kekkai sha3: ok (" + n.to_word() + " ACVP cases)"
+}
