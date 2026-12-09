@@ -12,7 +12,7 @@
 --   pilot s = kk_sha3_init(256)             or kk_shake_init(128 / 256)
 --   kk_sponge_absorb(s, chunk)              ByteBuffer, or
 --   kk_sponge_absorb_list(s, xs, from, n)   bytes held in a List<int>
---   kk_sha3_final(s, out)                   SHA-3: once
+--   kk_sha3_final(s, out)                   SHA-3: once (or kk_sha3_final_list)
 --   kk_shake_squeeze(s, n, out)             SHAKE: as often as wanted;
 --   kk_shake_squeeze_list(s, n, xs)         outputs continue the stream
 --   kk_sponge_wipe(s)                       when done (the state is secret
@@ -197,6 +197,16 @@ task kk_sha3_final(st: List<int>, out: ByteBuffer) -> bool {
     repeat n times { o.write_byte(kk_sponge_squeeze_byte(st)) }
     kk_sponge_wipe(st)
     give back o.status() == 0
+}
+
+-- Like kk_sha3_final, appending the digest to the list xs.
+task kk_sha3_final_list(st: List<int>, xs: List<int>) -> bool {
+    if not kk_sponge_live(st) { give back false }
+    if kk_sponge_is_xof(st) or st[KK_SPONGE_PHASE] != KK_PHASE_ABSORB { give back false }
+    kk_sponge_pad(st)
+    repeat st[KK_SPONGE_DIGEST] times { xs.push(kk_sponge_squeeze_byte(st)) }
+    kk_sponge_wipe(st)
+    give back true
 }
 
 -- SHAKE: n more bytes of output appended to out (the first call ends
