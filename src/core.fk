@@ -75,24 +75,30 @@ task kk_ct_list_eq_mask(a: List<int>, b: List<int>, n: int) -> int {
 }
 
 -- True when a and b hold the same bytes. The lengths are public: different
--- lengths answer false at once. Equal lengths read every byte (no early
--- exit). Both read positions are left at 0.
+-- lengths answer false at once, and so does a buffer whose status isn't 0
+-- (its reads answer 0, which must not count as equal bytes). Equal lengths
+-- read every byte (no early exit). Each byte is read after a seek to its
+-- index, so passing the same buffer twice (copies share one cursor) reads
+-- each byte twice instead of running off the end. Both read positions are
+-- left at 0.
 task kk_ct_bytes_equal(a: ByteBuffer, b: ByteBuffer) -> bool {
+    if a.status() != 0 or b.status() != 0 { give back false }
     if a.length() != b.length() { give back false }
     pilot mut x = a
     pilot mut y = b
-    x.seek(0)
-    y.seek(0)
     pilot mut diff = 0
     pilot n = x.length()
     pilot mut i = 0
     repeat while i < n {
-        diff = diff | (x.read_byte() ^ y.read_byte())
+        x.seek(i)
+        pilot u = x.read_byte()
+        y.seek(i)
+        diff = diff | (u ^ y.read_byte())
         i += 1
     }
     x.seek(0)
     y.seek(0)
-    give back kk_ct_nonzero_mask(diff) == 0
+    give back kk_ct_nonzero_mask(diff) == 0 and x.status() == 0 and y.status() == 0
 }
 
 -- Overwrite every entry of xs with 0. Best effort: each store goes through
@@ -152,11 +158,13 @@ task kk_list_to_bytes(xs: List<int>, from: int, count: int, out: ByteBuffer) -> 
 }
 
 -- Lowercase hex of every byte in buf. Not for secrets (word storage can't
--- be wiped). buf's read position ends at 0.
+-- be wiped). "" for a buffer whose status isn't 0 (its reads don't
+-- advance). buf's read position ends at 0.
 task kk_hex(buf: ByteBuffer) -> word {
     pilot digits = "0123456789abcdef"
     pilot mut b = buf
     pilot mut out = ""
+    if b.status() != 0 { give back out }
     b.seek(0)
     repeat while b.remaining() > 0 {
         pilot v = b.read_byte()
@@ -175,8 +183,10 @@ task kk_hex_digit(c: int) -> int {
 }
 
 -- Append the bytes spelled by hex text h (even length, digits only) to out.
--- False, with nothing appended, for anything else.
+-- False, with nothing appended, for anything else or an out whose status
+-- isn't 0.
 task kk_unhex(h: word, out: ByteBuffer) -> bool {
+    if out.status() != 0 { give back false }
     pilot n = h.byte_length()
     if (n & 1) != 0 { give back false }
     pilot mut i = 0
@@ -190,5 +200,5 @@ task kk_unhex(h: word, out: ByteBuffer) -> bool {
         o.write_byte(kk_hex_digit(h.byte_at(i)) * 16 + kk_hex_digit(h.byte_at(i + 1)))
         i += 2
     }
-    give back true
+    give back o.status() == 0
 }
