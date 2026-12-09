@@ -1,0 +1,31 @@
+[project]
+name = "kekkai"
+version = "0.0.1"
+kind = "lib"
+description = "結界 kekkai: FREAK-native cryptography. Experimental. Constant-time core helpers, SHA-3/SHAKE (FIPS 202) and ML-KEM (FIPS 203), with a compiler qualification suite and NIST vector conformance. LLVM and C."
+readme = "README.md"
+license_file = "LICENSE"
+
+[modules]
+core = "src/core.fk"
+
+[exports]
+kk_lsr = "core::kk_lsr"
+kk_rotl = "core::kk_rotl"
+kk_u64 = "core::kk_u64"
+kk_ct_nonzero_mask = "core::kk_ct_nonzero_mask"
+kk_ct_eq_mask = "core::kk_ct_eq_mask"
+kk_ct_lt_mask = "core::kk_ct_lt_mask"
+kk_ct_select = "core::kk_ct_select"
+kk_ct_list_eq_mask = "core::kk_ct_list_eq_mask"
+kk_ct_bytes_equal = "core::kk_ct_bytes_equal"
+kk_wipe_list = "core::kk_wipe_list"
+kk_wipe_bytes = "core::kk_wipe_bytes"
+kk_secret_buffer = "core::kk_secret_buffer"
+kk_hex = "core::kk_hex"
+kk_unhex = "core::kk_unhex"
+
+[tests]
+capability = "tests/capability_test.fk"
+
+[dependencies]
