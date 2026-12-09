@@ -41,6 +41,7 @@ V4 is not covered here; it gets its own audit when Kekkai qualifies on it.
 | L2 | Out-of-range reads and writes, including negative indexes, stop the program (`Runtime error: array index out of bounds`). | traps `list_*` | Bounds-checked memory access holds. Index checks compare the index (public in all Kekkai code) with the length. |
 | L3 | V3.5 shapes can't hold `List` fields. | compiler diagnostic | Incremental hash state is a `List<int>` with documented slots instead of a shape. |
 | L4 | There is no guaranteed wipe for list storage. | runtime reading | `kk_wipe_list` overwrites every entry through the runtime's list store, which the compiler can't see into; this is best effort, not a guarantee (Freak-lang #463). Long-lived secrets are kept in ByteBuffers, which can be wiped. |
+| L5 | Each `xs[i]` read or write on a named list costs three runtime calls (retain, bounds-checked get/set, release); `for each` costs one call per element. | `objdump` of `xs[i]` in a loop, LLVM `-O3`; callgrind | Element accesses dominate ML-KEM time. Hot code moves whole lanes or packs several values per entry instead of touching one value per access. |
 
 ## ByteBuffer
 
@@ -52,6 +53,7 @@ V4 is not covered here; it gets its own audit when Kekkai qualifies on it.
 | B4 | `clear`, `truncate` and `release` never zero memory; growth by `realloc` frees the old block unzeroed. | runtime reading | Secrets are wiped explicitly (B5) and never grown (B3). Freak-lang #463. |
 | B5 | `std::crypto::crypto_wipe(b)` (Freak-lang PR #468) zeroes the whole capacity through a volatile `memset` pointer plus a compiler barrier (`SecureZeroMemory` on Windows) and empties the buffer; it also wipes a buffer in a failed state. | capability; `objdump` of the runtime at `-O3` still shows the indirect call | Kekkai's `kk_wipe_bytes`. Kekkai requires a FREAK whose `std::crypto` has `crypto_wipe` and fails to build on one that doesn't (fails closed). |
 | B6 | Using a released buffer stops the program (`invalid or stale ByteBuffer handle`). | trap `released_buffer` | Use-after-release can't leak another buffer's bytes. |
+| B7 | `write_int(v)` appends v as 8 bytes, little-endian; `read_int()` reads 8 bytes little-endian at the read position and advances it, and with fewer than 8 bytes left answers 0 and sets status 1. | capability | Keccak lanes (byte order of FIPS 202 §B.1) move with one call each: `kk_sponge_absorb`, `kk_sponge_squeeze_into`, `kk_keccak_absorb_blocks`. |
 
 ## Entropy
 
