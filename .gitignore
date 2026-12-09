@@ -2,3 +2,6 @@ hangar_modules/
 hangar.lock.tmp
 qual/out/
 *.exe
+.freak/
+hangar.lock
+.freak-tmp*
