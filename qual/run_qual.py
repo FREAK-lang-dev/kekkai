@@ -63,9 +63,10 @@ X86_JCC = re.compile(r"^\s*[0-9a-f]+:\s+(j(?!mp\b)[a-z]+)\s+([0-9a-f]+)\b")
 # calls the runtime's integer-failure exit within this many instructions.
 # (LLVM emits `jo`; the C backend at -O0 tests a seto byte and emits `jne`.)
 TRAP_CALL = re.compile(r"\bcall\b.*<(__freak_int_fail|__freak_int_\w*fail\w*)>")
-TRAP_WINDOW = 4
+TRAP_WINDOW = 8
 # Unconditional jumps followed from a trap edge to the shared call block.
 TRAP_HOPS = 3
+X86_CONTROL = re.compile(r"^\s*[0-9a-f]+:\s+(j[a-z]+|call|ret)\b")
 X86_JMP = re.compile(r"^\s*[0-9a-f]+:\s+jmp\s+([0-9a-f]+)\b")
 # Per-run limits: a hung program fails instead of stalling the run.
 BUILD_TIMEOUT_S = 600
@@ -273,21 +274,75 @@ def disassembly_by_symbol(exe):
 
 
 def reaches_trap(body, by_address, target):
-    """True when the block at `target` calls the integer-failure exit within
-    TRAP_WINDOW instructions, following unconditional jumps inside the
-    function (LLVM shares one call block between several trap edges)."""
+    """True when the straight-line block at `target` ends in a call to the
+    integer-failure exit, following unconditional jumps inside the function
+    (LLVM shares one call block between several trap edges). A block is
+    read up to TRAP_WINDOW instructions or its first control transfer."""
     for _ in range(TRAP_HOPS):
         start = next((i for a, i in by_address.items() if int(a, 16) == int(target, 16)), None)
         if start is None:
             return False
-        window = body[start:start + TRAP_WINDOW]
-        if any(TRAP_CALL.search(w) for w in window):
-            return True
-        jump = next((X86_JMP.match(w) for w in window if X86_JMP.match(w)), None)
+        jump = None
+        for line in body[start:start + TRAP_WINDOW]:
+            if TRAP_CALL.search(line):
+                return True
+            jump = X86_JMP.match(line)
+            if jump or X86_CONTROL.match(line):
+                break
         if jump is None:
             return False
         target = jump.group(1)
     return False
+
+
+def classify_branches(body):
+    """Conditional jumps of one function: (overflow-trap edges, others)."""
+    by_address = {}
+    for index, line in enumerate(body):
+        m = re.match(r"^\s*([0-9a-f]+):", line)
+        if m:
+            by_address[m.group(1)] = index
+    traps, other = [], []
+    for index, line in enumerate(body):
+        m = X86_JCC.match(line)
+        if not m:
+            continue
+        hit = reaches_trap(body, by_address, m.group(2))
+        if not hit and m.group(1) == "jno":
+            # Inverted overflow test (C backend, tail call on success):
+            # the fall-through is the trap block.
+            after = re.match(r"^\s*([0-9a-f]+):", body[index + 1]) if index + 1 < len(body) else None
+            hit = after is not None and reaches_trap(body, by_address, after.group(1))
+        (traps if hit else other).append(m.group(1))
+    return traps, other
+
+
+def check_ct_canary(args, cfg, workdir, results):
+    """The ct-shape check must see the canary's secret-dependent loop."""
+    entry = {"check": "ct-shape:canary", **cfg}
+    if platform.machine() not in ("x86_64", "AMD64") or not shutil.which("objdump"):
+        results.append({**entry, "status": "not testable",
+                        "detail": f"x86-64 + objdump only (this is {platform.machine()})"})
+        return
+    canary_dir = workdir / "ct"
+    canary_dir.mkdir(exist_ok=True)
+    local = canary_dir / "canary.fk"
+    shutil.copyfile(QUAL / "ct" / "canary.fk", local)
+    exe = canary_dir / "canary"
+    ok, bms, log = build(args, local.name, exe, cfg["backend"], cfg["opt"], canary_dir)
+    if not ok:
+        results.append({**entry, "status": "fail", "detail": "build failed", "log": log})
+        return
+    functions, err = disassembly_by_symbol(exe)
+    names = [n for n in (functions or {}) if n.endswith("kk_canary_secret_loop")]
+    if not names:
+        results.append({**entry, "status": "not testable",
+                        "detail": "canary inlined or objdump failed " + err[-200:]})
+        return
+    traps, other = classify_branches(functions[names[0]])
+    results.append({**entry, "status": "pass" if other else "fail",
+                    "overflow_trap_edges": len(traps), "other_branches": other,
+                    "detail": None if other else "the check missed a secret-dependent loop"})
 
 
 def check_ct_shape(args, cfg, results, binaries):
@@ -321,23 +376,7 @@ def check_ct_shape_group(cfg, results, binaries, module, test, helpers):
             report[helper] = {"found": False}
             continue
         body = functions[names[0]]
-        by_address = {}
-        for index, line in enumerate(body):
-            m = re.match(r"^\s*([0-9a-f]+):", line)
-            if m:
-                by_address[m.group(1)] = index
-        traps, other = [], []
-        for index, line in enumerate(body):
-            m = X86_JCC.match(line)
-            if not m:
-                continue
-            hit = reaches_trap(body, by_address, m.group(2))
-            if not hit and m.group(1) == "jno":
-                # Inverted overflow test (C backend, tail call on success):
-                # the fall-through is the trap block.
-                after = re.match(r"^\s*([0-9a-f]+):", body[index + 1]) if index + 1 < len(body) else None
-                hit = after is not None and reaches_trap(body, by_address, after.group(1))
-            (traps if hit else other).append(m.group(1))
+        traps, other = classify_branches(body)
         report[helper] = {"found": True, "symbol": names[0], "instructions": len(body),
                           "overflow_trap_edges": len(traps), "other_branches": other}
         if other:
@@ -382,6 +421,7 @@ def main():
                 if not args.skip_traps:
                     check_traps(args, cfg, workdir, results)
                 check_entropy(args, cfg, workdir, results, binaries, shims)
+                check_ct_canary(args, cfg, workdir, results)
                 check_ct_shape(args, cfg, results, binaries)
                 for r in results:
                     if r.get("_printed") or r["backend"] != backend or r["opt"] != int(opt):
