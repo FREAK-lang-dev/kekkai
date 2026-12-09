@@ -1,0 +1,33 @@
+-- The ML-KEM example of README.md, with the import spelled for code inside
+-- the package and the printed answer asserted. Keep the two in step.
+use std::test::{test_assert}
+use self::mlkem::{kk_mlkem_keygen, kk_mlkem_encaps, kk_mlkem_decaps}
+use self::core::{kk_secret_buffer, kk_wipe_bytes, kk_ct_bytes_equal}
+
+task main() {
+    -- Alice: a key pair. dk is secret.
+    pilot ek = ByteBuffer::new()
+    pilot dk = kk_secret_buffer(2400)
+    if not kk_mlkem_keygen(768, ek, dk) {
+        say "no randomness"
+        give back
+    }
+
+    -- Bob: a shared key and a ciphertext for Alice.
+    pilot bob_key = kk_secret_buffer(32)
+    pilot c = ByteBuffer::new()
+    if not kk_mlkem_encaps(768, ek, bob_key, c) {
+        say "bad key"
+        give back
+    }
+
+    -- Alice: the same shared key from the ciphertext.
+    pilot alice_key = kk_secret_buffer(32)
+    kk_mlkem_decaps(768, dk, c, alice_key)
+    say kk_ct_bytes_equal(alice_key, bob_key).to_word()
+    test_assert("README example: both sides agree", kk_ct_bytes_equal(alice_key, bob_key))
+
+    kk_wipe_bytes(dk)
+    kk_wipe_bytes(bob_key)
+    kk_wipe_bytes(alice_key)
+}
