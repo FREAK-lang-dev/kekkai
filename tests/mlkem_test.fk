@@ -148,9 +148,9 @@ task vector_lines(path: word, fields: int) -> List<word> {
 }
 
 -- keyGen: set d z ek dk
-task acvp_keygen() -> int {
+task acvp_keygen(path: word) -> int {
     pilot mut count = 0
-    for each line in vector_lines("vectors/fips203-keygen.txt", 5) {
+    for each line in vector_lines(path, 5) {
         pilot f = line.split(" ")
         pilot level = f[0].to_int()
         pilot d = unhex_buf(f[1])
@@ -172,9 +172,9 @@ task acvp_keygen() -> int {
 }
 
 -- encapsulation: set ek m c k
-task acvp_encaps() -> int {
+task acvp_encaps(path: word) -> int {
     pilot mut count = 0
-    for each line in vector_lines("vectors/fips203-encap.txt", 5) {
+    for each line in vector_lines(path, 5) {
         pilot f = line.split(" ")
         pilot level = f[0].to_int()
         pilot ek = unhex_buf(f[1])
@@ -197,9 +197,9 @@ task acvp_encaps() -> int {
 
 -- decapsulation: set dk c k (ACVP includes modified ciphertexts, whose
 -- expected key is the implicit-rejection key).
-task acvp_decaps() -> int {
+task acvp_decaps(path: word) -> int {
     pilot mut count = 0
-    for each line in vector_lines("vectors/fips203-decap.txt", 4) {
+    for each line in vector_lines(path, 4) {
         pilot f = line.split(" ")
         pilot level = f[0].to_int()
         pilot dk = unhex_buf(f[1])
@@ -217,10 +217,10 @@ task acvp_decaps() -> int {
 }
 
 -- key checks: set ek|dk keyhex 1|0
-task acvp_key_checks() -> int {
+task acvp_key_checks(path: word) -> int {
     pilot mut count = 0
     pilot mut valid = 0
-    for each line in vector_lines("vectors/fips203-check.txt", 4) {
+    for each line in vector_lines(path, 4) {
         pilot f = line.split(" ")
         pilot level = f[0].to_int()
         pilot key = unhex_buf(f[2])
@@ -379,6 +379,14 @@ task refusal_checks() -> void {
 }
 
 task main() {
+    -- qual/ref/differential.py points this at a directory of randomized
+    -- keygen.txt / encap.txt / decap.txt in the formats above.
+    pilot diff_dir = process::env("KEKKAI_FIPS203_DIR")
+    if diff_dir != "" {
+        pilot cases = acvp_keygen(diff_dir + "/keygen.txt") + acvp_encaps(diff_dir + "/encap.txt") + acvp_decaps(diff_dir + "/decap.txt")
+        say "kekkai mlkem differential: " + cases.to_word() + " cases agree"
+        give back
+    }
     table_checks()
     arithmetic_checks()
     size_checks()
@@ -386,10 +394,10 @@ task main() {
     round_trip(512)
     round_trip(768)
     round_trip(1024)
-    pilot nk = acvp_keygen()
-    pilot ne = acvp_encaps()
-    pilot nd = acvp_decaps()
-    pilot nc = acvp_key_checks()
+    pilot nk = acvp_keygen("vectors/fips203-keygen.txt")
+    pilot ne = acvp_encaps("vectors/fips203-encap.txt")
+    pilot nd = acvp_decaps("vectors/fips203-decap.txt")
+    pilot nc = acvp_key_checks("vectors/fips203-check.txt")
     test_assert_int("ACVP keyGen cases", 75, nk)
     test_assert_int("ACVP encapsulation cases", 75, ne)
     test_assert_int("ACVP decapsulation cases", 30, nd)
