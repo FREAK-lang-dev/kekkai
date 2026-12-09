@@ -93,10 +93,10 @@ task literal_checks() -> void {
     p3.release()
 }
 
--- Every byte-oriented ACVP AFT case. Returns how many ran.
-task acvp_checks() -> int {
-    pilot text = fs::read("vectors/fips202-acvp.txt")
-    test_assert("vector file read", text.byte_length() > 1000000)
+-- Every case in a vector file (format: docs/standards.md). Returns how many ran.
+task acvp_checks(path: word) -> int {
+    pilot text = fs::read(path)
+    test_assert("vector file read: " + path, text.byte_length() > 0)
     pilot lines = text.split("\n")
     pilot mut count = 0
     for each line in lines {
@@ -243,10 +243,17 @@ task refusal_checks() -> void {
 }
 
 task main() {
+    -- qual/ref/differential.py points this at its own randomized file.
+    pilot diff_file = process::env("KEKKAI_FIPS202_FILE")
+    if diff_file != "" {
+        pilot cases = acvp_checks(diff_file)
+        say "kekkai sha3 differential: " + cases.to_word() + " cases agree"
+        give back
+    }
     literal_checks()
     incremental_checks()
     refusal_checks()
-    pilot n = acvp_checks()
+    pilot n = acvp_checks("vectors/fips202-acvp.txt")
     test_assert("all ACVP byte cases ran", n == 828)
     say "kekkai sha3: ok (" + n.to_word() + " ACVP cases)"
 }
