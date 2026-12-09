@@ -1,0 +1,92 @@
+-- Kekkai performance probe (qual/bench.py runs it per backend and opt
+-- level and records the numbers next to the qualification report).
+-- Prints "bench <name> <iterations> <total ns>" lines; the runner turns
+-- them into per-operation figures. Inputs are fixed so runs compare.
+use self::core::{kk_secret_buffer, kk_wipe_bytes}
+use self::hash::{kk_sha3_256, kk_shake128}
+use self::mlkem::{kk_mlkem_keygen_derand, kk_mlkem_encaps_derand, kk_mlkem_decaps, kk_mlkem_dk_bytes}
+
+task filled(n: int, seed: int) -> ByteBuffer {
+    pilot b = ByteBuffer::with_capacity(n + 1)
+    pilot mut i = 0
+    repeat while i < n {
+        b.write_byte((i * 131 + seed) & 255)
+        i += 1
+    }
+    give back b
+}
+
+task report(name: word, iterations: int, start: int) -> void {
+    say "bench " + name + " " + iterations.to_word() + " " + (time::monotonic_ns() - start).to_word()
+}
+
+task bench_hash() -> void {
+    pilot data = filled(1048576, 7)
+    pilot mut t = time::monotonic_ns()
+    repeat 8 times {
+        pilot out = ByteBuffer::new()
+        kk_sha3_256(data, out)
+        out.release()
+    }
+    report("sha3-256/MiB", 8, t)
+    t = time::monotonic_ns()
+    repeat 8 times {
+        pilot out = ByteBuffer::new()
+        kk_shake128(data, 32, out)
+        out.release()
+    }
+    report("shake128/MiB", 8, t)
+    data.release()
+}
+
+task bench_mlkem(level: int, iterations: int) -> void {
+    pilot name = "mlkem" + level.to_word()
+    pilot d = filled(32, 1)
+    pilot z = filled(32, 2)
+    pilot m = filled(32, 3)
+    pilot mut t = time::monotonic_ns()
+    repeat iterations times {
+        pilot ek = ByteBuffer::new()
+        pilot dk = kk_secret_buffer(kk_mlkem_dk_bytes(level))
+        kk_mlkem_keygen_derand(level, d, z, ek, dk)
+        ek.release()
+        kk_wipe_bytes(dk)
+    }
+    report(name + "/keygen", iterations, t)
+    pilot ek = ByteBuffer::new()
+    pilot dk = kk_secret_buffer(kk_mlkem_dk_bytes(level))
+    kk_mlkem_keygen_derand(level, d, z, ek, dk)
+    t = time::monotonic_ns()
+    repeat iterations times {
+        pilot key = kk_secret_buffer(32)
+        pilot c = ByteBuffer::new()
+        kk_mlkem_encaps_derand(level, ek, m, key, c)
+        kk_wipe_bytes(key)
+        c.release()
+    }
+    report(name + "/encaps", iterations, t)
+    pilot key = kk_secret_buffer(32)
+    pilot c = ByteBuffer::new()
+    kk_mlkem_encaps_derand(level, ek, m, key, c)
+    t = time::monotonic_ns()
+    repeat iterations times {
+        pilot key2 = kk_secret_buffer(32)
+        kk_mlkem_decaps(level, dk, c, key2)
+        kk_wipe_bytes(key2)
+    }
+    report(name + "/decaps", iterations, t)
+    kk_wipe_bytes(dk)
+    kk_wipe_bytes(key)
+    ek.release()
+    c.release()
+    d.release()
+    z.release()
+    m.release()
+}
+
+task main() {
+    bench_hash()
+    bench_mlkem(512, 200)
+    bench_mlkem(768, 200)
+    bench_mlkem(1024, 200)
+}
