@@ -14,8 +14,11 @@ First cut. Experimental: not reviewed, not validated, not for real secrets.
 - `mlkem`: ML-KEM-512/768/1024 (FIPS 203) keygen, encaps, decaps with
   implicit rejection, and the §7 input checks.
 - Qualification gate (`qual/run_qual.py`): capability, overflow and bounds
-  traps, entropy fail-closed, branch-free shape of the secret-handling
-  helpers with a canary, on LLVM and C at `-O0/-O2/-O3`.
+  traps, entropy fail-closed, and no conditional branches (overflow-trap
+  edges aside) in a fixed list of `core` and ML-KEM arithmetic helpers,
+  with a canary, on LLVM and C at `-O0/-O2/-O3`. A helper inlined
+  everywhere can't be inspected and makes the check "not testable"; see
+  docs/qualification.md for what the check doesn't cover.
 - Pinned NIST ACVP vectors and differential runs against hashlib,
   PyCryptodome, kyber-py and pyca/cryptography.
 - Performance pass (docs/evidence/2026-12-09-perf.md): SHA3-256 about

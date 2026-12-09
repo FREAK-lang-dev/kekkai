@@ -31,13 +31,13 @@ needs a new run.
 |---|---|---|
 | `test:capability` | the integer, list, ByteBuffer and wipe semantics Kekkai relies on, as literal expectations | `tests/capability_test.fk`, [audit](audit/v35-integers-and-bytebuffers.md) |
 | `test:sha3` | all 828 byte-oriented NIST ACVP SHA-3/SHAKE cases, boundary literals, incremental = one-shot, refusals | `tests/sha3_test.fk` |
-| `test:mlkem` | FIPS 203 Appendix A tables, mod-q arithmetic exhaustively, all 240 ACVP ML-KEM cases, round trips, implicit rejection, refusals | `tests/mlkem_test.fk` |
+| `test:mlkem` | FIPS 203 Appendix A tables, mod-q reduce/divide on every input below 2^20 and sampled above, all 240 ACVP ML-KEM cases, round trips, implicit rejection, refusals | `tests/mlkem_test.fk` |
 | `test:readme` | the README's ML-KEM example compiles and both sides agree | `tests/readme_example.fk` |
 | `test:entropy` | the OS randomness path fills and refuses bad sizes | `tests/entropy_test.fk` |
 | `trap:*` (11) | overflow on `+ - *` and negation, division and remainder by zero, `INT_MIN / -1`, list index out of bounds (get, set, negative) and use of a released buffer each stop the program before it goes on | `qual/traps/*.fk` |
 | `entropy:*` (2) | with the OS generator failing (getrandom EIO; no source at all), the program stops between BEFORE and AFTER: nothing random is handed out | `qual/entropy/*.c` (LD_PRELOAD) |
 | `ct-shape:canary` | the shape check still sees a secret-dependent loop (if it doesn't, every shape result is void) | `qual/ct/canary.fk` |
-| `ct-shape:kekkai::core`, `::mlkem` | the helpers secrets pass through (incl. the packed-polynomial slot helpers) compile to code whose only conditional jumps are overflow-trap edges | `BRANCH_FREE` in `qual/run_qual.py` |
+| `ct-shape:kekkai::core`, `::mlkem` | the listed helpers secrets pass through (incl. the packed-polynomial slot helpers) compile to code whose only conditional jumps are overflow-trap edges; a listed helper with no out-of-line body (inlined everywhere) makes the group "not testable", not a pass | `BRANCH_FREE` in `qual/run_qual.py` |
 
 ## Differential runs
 

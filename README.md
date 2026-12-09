@@ -5,8 +5,10 @@ FREAK-native cryptography: SHA-3/SHAKE (FIPS 202) and ML-KEM-512/768/1024
 backends of FREAK V3.5.
 
 > **Experimental.** Kekkai is conformance-tested against NIST's vectors and
-> two independent implementations, and its secret-handling code is checked
-> for branch-free machine code, but it is not independently reviewed, not
+> two independent implementations, and selected `core` and ML-KEM
+> arithmetic helpers that secrets pass through are checked for conditional
+> branches in their machine code (overflow-trap edges aside; whole hash and
+> KEM operations are not), but it is not independently reviewed, not
 > side-channel qualified beyond those checks, and not validated (no CMVP).
 > Do not protect anything real with it yet. See [SECURITY.md](SECURITY.md).
 
@@ -34,7 +36,7 @@ task main() {
     pilot ek = ByteBuffer::new()
     pilot dk = kk_secret_buffer(2400)
     if not kk_mlkem_keygen(768, ek, dk) {
-        say "no randomness"
+        say "keygen refused its buffers"
         give back
     }
 
@@ -59,7 +61,11 @@ task main() {
 
 Every call answers `false` and appends nothing when an input is malformed
 (wrong length, an `ek` failing the FIPS 203 modulus check, a `dk` failing its
-hash check), an output buffer has failed, or the OS has no randomness.
+hash check), an output buffer has failed, the public and the secret output
+are the same buffer, or a secret output that already holds bytes has no room
+for the new ones (secret outputs are never grown). OS randomness is
+different: if the OS refuses it, `kk_mlkem_keygen` and `kk_mlkem_encaps`
+stop the process instead of returning (`kk_random_fill` fails closed).
 Decapsulating a well-formed but wrong ciphertext succeeds with the
 implicit-rejection key, as FIPS 203 requires.
 
@@ -81,16 +87,16 @@ task main() {
 |---|---|---|
 | NIST ACVP SHA-3/SHAKE (828 byte-oriented cases) | `tests/sha3_test.fk` | all pass, LLVM + C, `-O0/-O2/-O3` |
 | NIST ACVP ML-KEM keyGen/encap/decap/key checks (240 cases) | `tests/mlkem_test.fk` | all pass, LLVM + C, `-O0/-O2/-O3` |
-| FIPS 203 Appendix A tables, mod-q arithmetic exhaustively | `tests/mlkem_test.fk` | pass |
+| FIPS 203 Appendix A tables; mod-q reduce and divide on every input below 2^20, sampled (stride 65537) above | `tests/mlkem_test.fk` | pass |
 | Differential vs hashlib + PyCryptodome (3000 cases/run) | `qual/ref/differential.py fips202` | pass |
 | Differential vs kyber-py + pyca/cryptography (1200 checks/run) | `qual/ref/differential.py mlkem` | pass |
-| Compiler qualification (overflow traps, bounds, entropy fail-closed, branch-free shape) | `qual/run_qual.py` | pass |
+| Compiler qualification (overflow traps, bounds, entropy fail-closed, conditional branches in selected `core` and ML-KEM arithmetic helpers; overflow-trap edges allowed) | `qual/run_qual.py` | pass |
 
 How the gate works, what each check proves and what it doesn't:
 [docs/qualification.md](docs/qualification.md). The FREAK semantics Kekkai
 relies on: [docs/audit/v35-integers-and-bytebuffers.md](docs/audit/v35-integers-and-bytebuffers.md).
 Pinned standards, errata and vector sources: [docs/standards.md](docs/standards.md).
-The latest full record (identity, gate, seeds, timings): [docs/evidence/2026-12-09.md](docs/evidence/2026-12-09.md).
+The latest full record (identity, gate, seeds, timings): [docs/evidence/2026-12-09-perf.md](docs/evidence/2026-12-09-perf.md).
 
 ## Running the checks
 
