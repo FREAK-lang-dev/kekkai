@@ -59,5 +59,7 @@ capability = "tests/capability_test.fk"
 entropy = "tests/entropy_test.fk"
 sha3 = "tests/sha3_test.fk"
 mlkem = "tests/mlkem_test.fk"
+readme = "tests/readme_example.fk"
+bench = "bench/bench.fk"
 
 [dependencies]
