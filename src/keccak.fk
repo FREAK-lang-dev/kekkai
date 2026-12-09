@@ -41,41 +41,14 @@
 --   y=4: r[0][4]=18  r[1][4]= 2  r[2][4]=61  r[3][4]=56  r[4][4]=14
 -- ===================================================================
 
--- The 24 round constants, in order (Algorithm 6).
-task kk_keccak_round_constants() -> List<int> {
-    pilot rc: List<int> = []
-    rc.reserve(24)
-    rc.push(0x00000001)
-    rc.push(0x00008082)
-    rc.push((0x80000000 << 32) | 0x0000808A)
-    rc.push((0x80000000 << 32) | 0x80008000)
-    rc.push(0x0000808B)
-    rc.push(0x80000001)
-    rc.push((0x80000000 << 32) | 0x80008081)
-    rc.push((0x80000000 << 32) | 0x00008009)
-    rc.push(0x0000008A)
-    rc.push(0x00000088)
-    rc.push(0x80008009)
-    rc.push(0x8000000A)
-    rc.push(0x8000808B)
-    rc.push((0x80000000 << 32) | 0x0000008B)
-    rc.push((0x80000000 << 32) | 0x00008089)
-    rc.push((0x80000000 << 32) | 0x00008003)
-    rc.push((0x80000000 << 32) | 0x00008002)
-    rc.push((0x80000000 << 32) | 0x00000080)
-    rc.push(0x0000800A)
-    rc.push((0x80000000 << 32) | 0x8000000A)
-    rc.push((0x80000000 << 32) | 0x80008081)
-    rc.push((0x80000000 << 32) | 0x00008080)
-    rc.push(0x80000001)
-    rc.push((0x80000000 << 32) | 0x80008008)
-    give back rc
-}
+-- The round constants as 7-bit codes (see iota below), eight per int:
+-- code ir sits at bits 7(ir mod 8) of KK_IOTA_<8 floor(ir / 8)>.
+pilot KK_IOTA_0 = 0xABE509FE178D01
+pilot KK_IOTA_8 = 0xA7767BF4CD460E
+pilot KK_IOTA_16 = 0xE886C79CC5A452
 
 -- Keccak-p[1600, 24] = Keccak-f[1600] on st[0..24] in place (Algorithm 7).
--- rc[rc_at .. rc_at + 23] holds kk_keccak_round_constants(); rc may be
--- st itself (kekkai::hash keeps the constants in the sponge's list).
-task kk_keccak_f1600(st: List<int>, rc: List<int>, rc_at: int) -> void {
+task kk_keccak_f1600(st: List<int>) -> void {
     pilot mut a00 = st[0]
     pilot mut a10 = st[1]
     pilot mut a20 = st[2]
@@ -102,6 +75,7 @@ task kk_keccak_f1600(st: List<int>, rc: List<int>, rc_at: int) -> void {
     pilot mut a34 = st[23]
     pilot mut a44 = st[24]
     pilot mut ir = 0
+    pilot mut codes = KK_IOTA_0
     repeat while ir < 24 {
         -- theta (Algorithm 1)
         pilot c0 = a00 ^ a01 ^ a02 ^ a03 ^ a04
@@ -191,9 +165,13 @@ task kk_keccak_f1600(st: List<int>, rc: List<int>, rc_at: int) -> void {
         a24 = b24 ^ (~b34 & b44)
         a34 = b34 ^ (~b44 & b04)
         a44 = b44 ^ (~b04 & b14)
-        -- iota (Algorithm 6)
-        a00 = a00 ^ rc[rc_at + ir]
+        -- iota (Algorithm 6): bit j of the code is lane bit 2^j - 1
+        pilot code = codes & 127
+        a00 = a00 ^ ((code & 1) | (code & 2) | ((code & 4) << 1) | ((code & 8) << 4) | ((code & 16) << 11) | ((code & 32) << 26) | ((code & 64) << 57))
+        codes = codes >> 7
         ir += 1
+        if ir == 8 { codes = KK_IOTA_8 }
+        if ir == 16 { codes = KK_IOTA_16 }
     }
     st[0] = a00
     st[1] = a10
@@ -227,7 +205,7 @@ task kk_keccak_f1600(st: List<int>, rc: List<int>, rc_at: int) -> void {
 -- §B.1), permuting after each: Algorithm 8 step 6 for a block-aligned
 -- run. The lanes stay in locals for the whole run. `blocks` and `lanes`
 -- are public lengths; the branches below depend on them only.
-task kk_keccak_absorb_blocks(st: List<int>, rc: List<int>, rc_at: int, d: ByteBuffer, blocks: int, lanes: int) -> void {
+task kk_keccak_absorb_blocks(st: List<int>, d: ByteBuffer, blocks: int, lanes: int) -> void {
     pilot mut src = d
     pilot mut a00 = st[0]
     pilot mut a10 = st[1]
@@ -278,6 +256,7 @@ task kk_keccak_absorb_blocks(st: List<int>, rc: List<int>, rc_at: int, d: ByteBu
         if lanes > 19 { a43 = a43 ^ src.read_int() }
         if lanes > 20 { a04 = a04 ^ src.read_int() }
         pilot mut ir = 0
+        pilot mut codes = KK_IOTA_0
         repeat while ir < 24 {
             -- theta (Algorithm 1)
             pilot c0 = a00 ^ a01 ^ a02 ^ a03 ^ a04
@@ -367,9 +346,13 @@ task kk_keccak_absorb_blocks(st: List<int>, rc: List<int>, rc_at: int, d: ByteBu
             a24 = b24 ^ (~b34 & b44)
             a34 = b34 ^ (~b44 & b04)
             a44 = b44 ^ (~b04 & b14)
-            -- iota (Algorithm 6)
-            a00 = a00 ^ rc[rc_at + ir]
+            -- iota (Algorithm 6): bit j of the code is lane bit 2^j - 1
+            pilot code = codes & 127
+            a00 = a00 ^ ((code & 1) | (code & 2) | ((code & 4) << 1) | ((code & 8) << 4) | ((code & 16) << 11) | ((code & 32) << 26) | ((code & 64) << 57))
+            codes = codes >> 7
             ir += 1
+            if ir == 8 { codes = KK_IOTA_8 }
+            if ir == 16 { codes = KK_IOTA_16 }
         }
         k += 1
     }

@@ -55,6 +55,38 @@ def round_constant(ir):
     return rc
 
 
+# iota only ever sets bits 2^j - 1 of a lane (Algorithm 6 step 3), so RC[ir]
+# is a 7-bit code (bit j <-> lane bit 2^j - 1). Eight codes fit one int
+# literal below 2^56; the rounds shift through three of them instead of
+# reading a table from a list (docs/audit L5).
+IOTA_SHIFTS = [(1 << j) - 1 - j for j in range(7)]
+
+
+def iota_code(ir):
+    rc = round_constant(ir)
+    code = 0
+    for j in range(7):
+        if rc >> ((1 << j) - 1) & 1:
+            code |= 1 << j
+    assert expand_code(code) == rc, ir
+    return code
+
+
+def expand_code(code):
+    return sum(((code >> j) & 1) << ((1 << j) - 1) for j in range(7))
+
+
+def iota_words():
+    words = []
+    for g in range(3):
+        w = 0
+        for k in range(8):
+            w |= iota_code(8 * g + k) << (7 * k)
+        assert w < 1 << 56
+        words.append(w)
+    return words
+
+
 def lane(x, y):
     return f"a{x}{y}"
 
@@ -77,6 +109,7 @@ def u64_literal(v):
 def emit_rounds(emit, off, ind):
     """The 24 rounds on the locals a00..a44, at indentation `ind`."""
     emit(f"{ind}pilot mut ir = 0")
+    emit(f"{ind}pilot mut codes = KK_IOTA_0")
     emit(f"{ind}repeat while ir < {ROUNDS} {{")
     emit(f"{ind}    -- theta (Algorithm 1)")
     for x in range(5):
@@ -95,9 +128,17 @@ def emit_rounds(emit, off, ind):
     for y in range(5):
         for x in range(5):
             emit(f"{ind}    {lane(x, y)} = b{x}{y} ^ (~b{(x + 1) % 5}{y} & b{(x + 2) % 5}{y})")
-    emit(f"{ind}    -- iota (Algorithm 6)")
-    emit(f"{ind}    a00 = a00 ^ rc[rc_at + ir]")
+    emit(f"{ind}    -- iota (Algorithm 6): bit j of the code is lane bit 2^j - 1")
+    emit(f"{ind}    pilot code = codes & 127")
+    terms = []
+    for j, sh in enumerate(IOTA_SHIFTS):
+        t = f"(code & {1 << j})"
+        terms.append(t if sh == 0 else f"({t} << {sh})")
+    emit(f"{ind}    a00 = a00 ^ (" + " | ".join(terms) + ")")
+    emit(f"{ind}    codes = codes >> 7")
     emit(f"{ind}    ir += 1")
+    emit(f"{ind}    if ir == 8 {{ codes = KK_IOTA_8 }}")
+    emit(f"{ind}    if ir == 16 {{ codes = KK_IOTA_16 }}")
     emit(f"{ind}}}")
 
 
@@ -123,19 +164,13 @@ def generate():
         emit("--   y=" + str(y) + ": " + "  ".join(f"r[{x}][{y}]={off[(x, y)]:2d}" for x in range(5)))
     emit("-- ===================================================================")
     emit("")
-    emit("-- The 24 round constants, in order (Algorithm 6).")
-    emit("task kk_keccak_round_constants() -> List<int> {")
-    emit("    pilot rc: List<int> = []")
-    emit(f"    rc.reserve({ROUNDS})")
-    for ir in range(ROUNDS):
-        emit(f"    rc.push({u64_literal(round_constant(ir))})")
-    emit("    give back rc")
-    emit("}")
+    emit("-- The round constants as 7-bit codes (see iota below), eight per int:")
+    emit("-- code ir sits at bits 7(ir mod 8) of KK_IOTA_<8 floor(ir / 8)>.")
+    for g, w in enumerate(iota_words()):
+        emit(f"pilot KK_IOTA_{8 * g} = 0x{w:014X}")
     emit("")
     emit("-- Keccak-p[1600, 24] = Keccak-f[1600] on st[0..24] in place (Algorithm 7).")
-    emit("-- rc[rc_at .. rc_at + 23] holds kk_keccak_round_constants(); rc may be")
-    emit("-- st itself (kekkai::hash keeps the constants in the sponge's list).")
-    emit("task kk_keccak_f1600(st: List<int>, rc: List<int>, rc_at: int) -> void {")
+    emit("task kk_keccak_f1600(st: List<int>) -> void {")
     for y in range(5):
         for x in range(5):
             emit(f"    pilot mut {lane(x, y)} = st[{x + 5 * y}]")
@@ -150,7 +185,7 @@ def generate():
     emit("-- §B.1), permuting after each: Algorithm 8 step 6 for a block-aligned")
     emit("-- run. The lanes stay in locals for the whole run. `blocks` and `lanes`")
     emit("-- are public lengths; the branches below depend on them only.")
-    emit("task kk_keccak_absorb_blocks(st: List<int>, rc: List<int>, rc_at: int, d: ByteBuffer, blocks: int, lanes: int) -> void {")
+    emit("task kk_keccak_absorb_blocks(st: List<int>, d: ByteBuffer, blocks: int, lanes: int) -> void {")
     emit("    pilot mut src = d")
     for y in range(5):
         for x in range(5):
