@@ -10,9 +10,8 @@ capability is promoted (see "Promotion" below).
 
 Please don't open a public issue for a security bug.
 
-- Use GitHub's private vulnerability reporting on this repository
-  (Security tab, "Report a vulnerability"), or
-- mail the maintainer listed on the FREAK-lang-dev organization profile.
+Use GitHub's private vulnerability reporting on this repository (Security
+tab, "Report a vulnerability").
 
 Include the Kekkai commit, the FREAK compiler version (`freak version`), the
 backend (`--llvm` or `--c`), the optimization level and the target, plus a
@@ -49,7 +48,8 @@ These hold for every change, whatever the deadline:
   system through `std::random`; if the OS refuses, the program stops. There is
   no fallback generator. Deterministic randomness exists only behind
   explicitly named test entry points (`*_derand` / `*_from_seed`), which take
-  the seed as an argument and are never called by the randomized API.
+  the seed as an argument. The randomized API (`kk_mlkem_keygen`,
+  `kk_mlkem_encaps`) calls them only with fresh OS-generated seeds.
 - **Secrets are destroyed explicitly.** Secret `ByteBuffer`s are created at
   full size up front and wiped with `std::crypto::crypto_wipe` (stores the
   compiler can't remove). Secret `List<int>` scratch is overwritten through
