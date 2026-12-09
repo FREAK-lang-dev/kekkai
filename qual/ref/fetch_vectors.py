@@ -97,9 +97,9 @@ def fips203(local, report):
             elif fn == "decapsulation":
                 decap.append(f"{ps} {t['dk']} {t['c']} {t['k']}".lower())
             elif fn == "encapsulationKeyCheck":
-                check.append(f"{ps} ek {t['ek'].lower()} {1 if t['testPassed'] == 'True' else 0}")
+                check.append(f"{ps} ek {t['ek'].lower()} {1 if t['testPassed'] is True else 0}")
             elif fn == "decapsulationKeyCheck":
-                check.append(f"{ps} dk {t['dk'].lower()} {1 if t['testPassed'] == 'True' else 0}")
+                check.append(f"{ps} dk {t['dk'].lower()} {1 if t['testPassed'] is True else 0}")
     for file, rows in (("fips203-keygen.txt", keygen), ("fips203-encap.txt", encap),
                        ("fips203-decap.txt", decap), ("fips203-check.txt", check)):
         (ROOT / "vectors" / file).write_text("\n".join(rows) + "\n", encoding="ascii")
