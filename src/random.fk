@@ -1,0 +1,28 @@
+-- ===================================================================
+-- kekkai::random: operating-system entropy, failing closed
+-- ===================================================================
+-- Every random byte Kekkai uses comes from here, and here only from the
+-- OS generator behind std::random (BCryptGenRandom, arc4random_buf,
+-- getrandom or /dev/urandom). If the OS refuses, the runtime stops the
+-- program: there is no fallback generator and no "best effort" mode.
+--
+-- Deterministic inputs exist only for tests, through the separately named
+-- *_derand entry points of each algorithm, which take their randomness as
+-- an argument and are never reached from the randomized API.
+-- ===================================================================
+
+use std::random::{random_secure_fill}
+
+-- The most kk_random_fill gives in one call (std::random's per-call limit).
+pilot KK_RANDOM_MAX = 1048576
+
+-- Append n (1..KK_RANDOM_MAX) OS-random bytes to out. False, with nothing
+-- appended, for a bad n or a buffer whose status isn't 0; callers must
+-- treat false as failure and stop what they were doing. An OS failure
+-- never returns: the runtime ends the program.
+task kk_random_fill(out: ByteBuffer, n: int) -> bool {
+    if n < 1 or n > KK_RANDOM_MAX { give back false }
+    pilot before = out.length()
+    if not random_secure_fill(out, n) { give back false }
+    give back out.length() == before + n
+}

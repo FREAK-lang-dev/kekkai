@@ -8,6 +8,7 @@ license_file = "LICENSE"
 
 [modules]
 core = "src/core.fk"
+random = "src/random.fk"
 
 [exports]
 kk_lsr = "core::kk_lsr"
@@ -24,8 +25,10 @@ kk_wipe_bytes = "core::kk_wipe_bytes"
 kk_secret_buffer = "core::kk_secret_buffer"
 kk_hex = "core::kk_hex"
 kk_unhex = "core::kk_unhex"
+kk_random_fill = "random::kk_random_fill"
 
 [tests]
 capability = "tests/capability_test.fk"
+entropy = "tests/entropy_test.fk"
 
 [dependencies]
