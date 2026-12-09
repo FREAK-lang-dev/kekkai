@@ -13,7 +13,7 @@
 use std::test::{test_assert, test_assert_int, test_assert_word}
 use self::core::{kk_hex, kk_unhex, kk_bytes_to_list, kk_list_to_bytes, kk_secret_buffer, kk_wipe_bytes}
 use self::hash::{kk_shake256}
-use self::mlkem::{kk_mlkem_zetas, kk_mlkem_gammas, kk_q_reduce, kk_q_div, kk_q_add, kk_q_sub, kk_q_mul, kk_compress, kk_decompress, kk_mlkem_ek_bytes, kk_mlkem_dk_bytes, kk_mlkem_ct_bytes, kk_mlkem_keygen, kk_mlkem_encaps, kk_mlkem_decaps, kk_mlkem_keygen_derand, kk_mlkem_encaps_derand, kk_mlkem_check_ek, kk_mlkem_check_dk}
+use self::mlkem::{kk_mlkem_zetas, kk_mlkem_gammas, kk_zetas_table, kk_gammas_packed_table, kk_gammas_packed, kk_q_reduce, kk_q_div, kk_q_add, kk_q_sub, kk_q_mul, kk_compress, kk_decompress, kk_mlkem_ek_bytes, kk_mlkem_dk_bytes, kk_mlkem_ct_bytes, kk_mlkem_keygen, kk_mlkem_encaps, kk_mlkem_decaps, kk_mlkem_keygen_derand, kk_mlkem_encaps_derand, kk_mlkem_check_ek, kk_mlkem_check_dk}
 
 task table_checks() -> void {
     -- FIPS 203 Appendix A, first table: zeta^BitRev7(i) mod q.
@@ -46,6 +46,18 @@ task table_checks() -> void {
     repeat while i < 128 {
         if zs[i] != want_z[i] { test_assert_int("zeta " + i.to_word(), want_z[i], zs[i]) }
         if gs[i] != want_g[i] { test_assert_int("gamma " + i.to_word(), want_g[i], gs[i]) }
+        i += 1
+    }
+    -- The literal tables the NTT uses match the derived ones.
+    pilot zt = kk_zetas_table()
+    pilot gt = kk_gammas_packed_table()
+    pilot gd = kk_gammas_packed(gs)
+    test_assert_int("zeta table length", 128, zt.length())
+    test_assert_int("packed gamma table length", 64, gt.length())
+    i = 0
+    repeat while i < 128 {
+        if zt[i] != zs[i] { test_assert_int("zeta table " + i.to_word(), zs[i], zt[i]) }
+        if i < 64 and gt[i] != gd[i] { test_assert_int("packed gamma table " + i.to_word(), gd[i], gt[i]) }
         i += 1
     }
 }

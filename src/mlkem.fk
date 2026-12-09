@@ -214,6 +214,37 @@ task kk_gammas_packed(gammas: List<int>) -> List<int> {
     give back gp
 }
 
+-- The tables the NTT uses, as literals: building them from kk_zeta_powers
+-- on every call cost ~3% of an operation. tests/mlkem_test.fk checks both
+-- against kk_mlkem_zetas / kk_gammas_packed(kk_mlkem_gammas()).
+task kk_zetas_table() -> List<int> {
+    pilot z: List<int> = [
+        1, 1729, 2580, 3289, 2642, 630, 1897, 848, 1062, 1919, 193, 797, 2786, 3260, 569, 1746,
+        296, 2447, 1339, 1476, 3046, 56, 2240, 1333, 1426, 2094, 535, 2882, 2393, 2879, 1974, 821,
+        289, 331, 3253, 1756, 1197, 2304, 2277, 2055, 650, 1977, 2513, 632, 2865, 33, 1320, 1915,
+        2319, 1435, 807, 452, 1438, 2868, 1534, 2402, 2647, 2617, 1481, 648, 2474, 3110, 1227, 910,
+        17, 2761, 583, 2649, 1637, 723, 2288, 1100, 1409, 2662, 3281, 233, 756, 2156, 3015, 3050,
+        1703, 1651, 2789, 1789, 1847, 952, 1461, 2687, 939, 2308, 2437, 2388, 733, 2337, 268, 641,
+        1584, 2298, 2037, 3220, 375, 2549, 2090, 1645, 1063, 319, 2773, 757, 2099, 561, 2466, 2594,
+        2804, 1092, 403, 1026, 1143, 2150, 2775, 886, 1722, 1212, 1874, 1029, 2110, 2935, 885, 2154
+    ]
+    give back z
+}
+
+task kk_gammas_packed_table() -> List<int> {
+    pilot gp: List<int> = [
+        217055249, 37227209, 179962439, 44567129, 110888549, 170787539, 68225264, 146080844,
+        125830529, 43715174, 3149009, 202899689, 168624884, 76875884, 20581319, 18287594,
+        106563239, 109971059, 35392229, 100927229, 97126199, 155780024, 122422709, 42076799,
+        156631979, 66914564, 58460549, 61671764, 170132189, 65014049, 200605964, 176161409,
+        114361904, 67569914, 84674549, 7146644, 193593719, 51120629, 81201194, 110364269,
+        148505639, 197263679, 36440789, 168559349, 80611379, 181404209, 56560034, 48171554,
+        34409204, 146605124, 191758739, 150930434, 143262839, 77269094, 36309719, 160105334,
+        105318074, 138740924, 95356754, 150733829, 79890494, 25824119, 160170869, 77006954
+    ]
+    give back gp
+}
+
 -- ---------------- NTT (Algorithms 9, 10, 11, 12) ----------------
 
 -- Slot-wise helpers on packed entries: z * x, x + y and x - y mod q in
@@ -621,8 +652,8 @@ task kk_gen_matrix(rho: List<int>, k: int) -> List<int> {
 task kk_kpke_keygen(level: int, d: List<int>, ek: List<int>, dk: List<int>) -> void {
     pilot k = kk_mlkem_k(level)
     pilot eta1 = kk_mlkem_eta1(level)
-    pilot zetas = kk_mlkem_zetas()
-    pilot gp = kk_gammas_packed(kk_mlkem_gammas())
+    pilot zetas = kk_zetas_table()
+    pilot gp = kk_gammas_packed_table()
     -- (rho, sigma) = G(d || k)  (line 1; the k byte is FIPS 203's domain separation)
     pilot kb: List<int> = [k]
     pilot rs = kk_g2(d, 32, kb, 1)
@@ -691,8 +722,8 @@ task kk_kpke_encrypt(level: int, ek: List<int>, m: List<int>, r: List<int>, c: L
     pilot eta2 = kk_mlkem_eta2(level)
     pilot du = kk_mlkem_du(level)
     pilot dv = kk_mlkem_dv(level)
-    pilot zetas = kk_mlkem_zetas()
-    pilot gp = kk_gammas_packed(kk_mlkem_gammas())
+    pilot zetas = kk_zetas_table()
+    pilot gp = kk_gammas_packed_table()
     pilot t = kk_zeros(k * KK_PW)
     pilot mut i = 0
     repeat while i < k {
@@ -779,8 +810,8 @@ task kk_kpke_decrypt(level: int, dk: List<int>, c: List<int>, m: List<int>) -> v
     pilot k = kk_mlkem_k(level)
     pilot du = kk_mlkem_du(level)
     pilot dv = kk_mlkem_dv(level)
-    pilot zetas = kk_mlkem_zetas()
-    pilot gp = kk_gammas_packed(kk_mlkem_gammas())
+    pilot zetas = kk_zetas_table()
+    pilot gp = kk_gammas_packed_table()
     -- u' = Decompress_du(ByteDecode_du(c1)), v' = Decompress_dv(ByteDecode_dv(c2))
     pilot u = kk_zeros(k * KK_PW)
     pilot mut i = 0
