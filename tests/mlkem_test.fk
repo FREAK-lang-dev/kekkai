@@ -1,0 +1,398 @@
+-- ML-KEM (FIPS 203), Slice 2 exit gate (implementation plan §6):
+--   * Appendix A's two NTT tables, copied from the FIPS 203 PDF (sha256 in
+--     docs/standards.md; the second table's negative entries taken mod q).
+--   * Exhaustive checks of the constant-time arithmetic (Barrett reduce and
+--     divide, Compress_d, Decompress_d) against plain `/` and `%` written
+--     here, never against Kekkai.
+--   * NIST ACVP vectors for ML-KEM-512/768/1024 (vectors/fips203-*.txt,
+--     pinned in docs/standards.md): keyGen, encapsulation, decapsulation,
+--     and both key checks.
+--   * Randomized round trips, implicit rejection (a changed ciphertext
+--     yields J(z || c)), and every refusal: bad level, lengths, the ek
+--     modulus check, the dk hash check, failed buffers.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::core::{kk_hex, kk_unhex, kk_bytes_to_list, kk_list_to_bytes, kk_secret_buffer, kk_wipe_bytes}
+use self::hash::{kk_shake256}
+use self::mlkem::{kk_mlkem_zetas, kk_mlkem_gammas, kk_q_reduce, kk_q_div, kk_q_add, kk_q_sub, kk_q_mul, kk_compress, kk_decompress, kk_mlkem_ek_bytes, kk_mlkem_dk_bytes, kk_mlkem_ct_bytes, kk_mlkem_keygen, kk_mlkem_encaps, kk_mlkem_decaps, kk_mlkem_keygen_derand, kk_mlkem_encaps_derand, kk_mlkem_check_ek, kk_mlkem_check_dk}
+
+task table_checks() -> void {
+    -- FIPS 203 Appendix A, first table: zeta^BitRev7(i) mod q.
+    pilot want_z: List<int> = [
+        1, 1729, 2580, 3289, 2642, 630, 1897, 848, 1062, 1919, 193, 797, 2786, 3260, 569, 1746,
+        296, 2447, 1339, 1476, 3046, 56, 2240, 1333, 1426, 2094, 535, 2882, 2393, 2879, 1974, 821,
+        289, 331, 3253, 1756, 1197, 2304, 2277, 2055, 650, 1977, 2513, 632, 2865, 33, 1320, 1915,
+        2319, 1435, 807, 452, 1438, 2868, 1534, 2402, 2647, 2617, 1481, 648, 2474, 3110, 1227, 910,
+        17, 2761, 583, 2649, 1637, 723, 2288, 1100, 1409, 2662, 3281, 233, 756, 2156, 3015, 3050,
+        1703, 1651, 2789, 1789, 1847, 952, 1461, 2687, 939, 2308, 2437, 2388, 733, 2337, 268, 641,
+        1584, 2298, 2037, 3220, 375, 2549, 2090, 1645, 1063, 319, 2773, 757, 2099, 561, 2466, 2594,
+        2804, 1092, 403, 1026, 1143, 2150, 2775, 886, 1722, 1212, 1874, 1029, 2110, 2935, 885, 2154
+    ]
+    -- FIPS 203 Appendix A, second table: zeta^(2 BitRev7(i) + 1) mod q.
+    pilot want_g: List<int> = [
+        17, 3312, 2761, 568, 583, 2746, 2649, 680, 1637, 1692, 723, 2606, 2288, 1041, 1100, 2229,
+        1409, 1920, 2662, 667, 3281, 48, 233, 3096, 756, 2573, 2156, 1173, 3015, 314, 3050, 279,
+        1703, 1626, 1651, 1678, 2789, 540, 1789, 1540, 1847, 1482, 952, 2377, 1461, 1868, 2687, 642,
+        939, 2390, 2308, 1021, 2437, 892, 2388, 941, 733, 2596, 2337, 992, 268, 3061, 641, 2688,
+        1584, 1745, 2298, 1031, 2037, 1292, 3220, 109, 375, 2954, 2549, 780, 2090, 1239, 1645, 1684,
+        1063, 2266, 319, 3010, 2773, 556, 757, 2572, 2099, 1230, 561, 2768, 2466, 863, 2594, 735,
+        2804, 525, 1092, 2237, 403, 2926, 1026, 2303, 1143, 2186, 2150, 1179, 2775, 554, 886, 2443,
+        1722, 1607, 1212, 2117, 1874, 1455, 1029, 2300, 2110, 1219, 2935, 394, 885, 2444, 2154, 1175
+    ]
+    pilot zs = kk_mlkem_zetas()
+    pilot gs = kk_mlkem_gammas()
+    test_assert_int("zetas length", 128, zs.length())
+    test_assert_int("gammas length", 128, gs.length())
+    pilot mut i = 0
+    repeat while i < 128 {
+        if zs[i] != want_z[i] { test_assert_int("zeta " + i.to_word(), want_z[i], zs[i]) }
+        if gs[i] != want_g[i] { test_assert_int("gamma " + i.to_word(), want_g[i], gs[i]) }
+        i += 1
+    }
+}
+
+-- Reference rounding with plain `/` (variable time is fine in a test).
+-- round(a / b) for a >= 0, b > 0 odd or even: floor((2a + b) / 2b).
+task round_div(a: int, b: int) -> int {
+    give back (2 * a + b) / (2 * b)
+}
+
+task arithmetic_checks() -> void {
+    pilot q = 3329
+    -- Reduce and divide: every x below 2^20 and a stride up to 2^31.
+    pilot mut x = 0
+    repeat while x < 1048576 {
+        if kk_q_reduce(x) != x % q { test_assert_int("reduce " + x.to_word(), x % q, kk_q_reduce(x)) }
+        if kk_q_div(x) != x / q { test_assert_int("div " + x.to_word(), x / q, kk_q_div(x)) }
+        x += 1
+    }
+    x = 2147483647
+    repeat while x > 1048576 {
+        if kk_q_reduce(x) != x % q { test_assert_int("reduce " + x.to_word(), x % q, kk_q_reduce(x)) }
+        if kk_q_div(x) != x / q { test_assert_int("div " + x.to_word(), x / q, kk_q_div(x)) }
+        x -= 65537
+    }
+    test_assert_int("reduce q*q", 0, kk_q_reduce(q * q))
+    test_assert_int("reduce (q-1)^2", 1, kk_q_reduce((q - 1) * (q - 1)))
+    -- add, sub, mul over a grid of [0, q).
+    pilot mut a = 0
+    repeat while a < q {
+        pilot mut b = 0
+        repeat while b < q {
+            if kk_q_add(a, b) != (a + b) % q { test_assert_int("add", (a + b) % q, kk_q_add(a, b)) }
+            if kk_q_sub(a, b) != (a - b + q) % q { test_assert_int("sub", (a - b + q) % q, kk_q_sub(a, b)) }
+            if kk_q_mul(a, b) != (a * b) % q { test_assert_int("mul", (a * b) % q, kk_q_mul(a, b)) }
+            b += 37
+        }
+        a += 13
+    }
+    test_assert_int("add edge", 3327, kk_q_add(3328, 3328))
+    test_assert_int("sub edge", 1, kk_q_sub(0, 3328))
+    -- Compress_d / Decompress_d for every input and every d ML-KEM uses
+    -- (1 for messages, 4/5 for dv, 10/11 for du, 12 for ByteEncode).
+    pilot ds: List<int> = [1, 4, 5, 10, 11]
+    for each d in ds {
+        pilot two_d = 1 << d
+        pilot mut v = 0
+        repeat while v < q {
+            pilot want = round_div(two_d * v, q) % two_d
+            if kk_compress(v, d) != want { test_assert_int("compress d=" + d.to_word() + " x=" + v.to_word(), want, kk_compress(v, d)) }
+            v += 1
+        }
+        pilot mut y = 0
+        repeat while y < two_d {
+            pilot want = round_div(q * y, two_d)
+            if kk_decompress(y, d) != want { test_assert_int("decompress d=" + d.to_word() + " y=" + y.to_word(), want, kk_decompress(y, d)) }
+            y += 1
+        }
+    }
+    -- Literal spot values (FIPS 203 eq. 4.7: Compress_1 splits [0, q) at
+    -- q/4 and 3q/4).
+    test_assert_int("compress1 832", 0, kk_compress(832, 1))
+    test_assert_int("compress1 833", 1, kk_compress(833, 1))
+    test_assert_int("compress1 2496", 1, kk_compress(2496, 1))
+    test_assert_int("compress1 2497", 0, kk_compress(2497, 1))
+    test_assert_int("decompress1 1", 1665, kk_decompress(1, 1))
+}
+
+task size_checks() -> void {
+    -- FIPS 203 Table 3.
+    test_assert_int("ek 512", 800, kk_mlkem_ek_bytes(512))
+    test_assert_int("dk 512", 1632, kk_mlkem_dk_bytes(512))
+    test_assert_int("ct 512", 768, kk_mlkem_ct_bytes(512))
+    test_assert_int("ek 768", 1184, kk_mlkem_ek_bytes(768))
+    test_assert_int("dk 768", 2400, kk_mlkem_dk_bytes(768))
+    test_assert_int("ct 768", 1088, kk_mlkem_ct_bytes(768))
+    test_assert_int("ek 1024", 1568, kk_mlkem_ek_bytes(1024))
+    test_assert_int("dk 1024", 3168, kk_mlkem_dk_bytes(1024))
+    test_assert_int("ct 1024", 1568, kk_mlkem_ct_bytes(1024))
+    test_assert_int("ek bad level", 0, kk_mlkem_ek_bytes(769))
+}
+
+task unhex_buf(h: word) -> ByteBuffer {
+    pilot b = ByteBuffer::with_capacity(h.byte_length() / 2 + 1)
+    test_assert("vector hex", kk_unhex(h, b))
+    give back b
+}
+
+task vector_lines(path: word, fields: int) -> List<word> {
+    pilot text = fs::read(path)
+    test_assert("vector file read: " + path, text.byte_length() > 0)
+    pilot raw = text.split("\n")
+    pilot lines: List<word> = []
+    for each line in raw {
+        if line == "" { continue }
+        test_assert_int("vector fields " + path, fields, line.split(" ").length())
+        lines.push(line)
+    }
+    give back lines
+}
+
+-- keyGen: set d z ek dk
+task acvp_keygen() -> int {
+    pilot mut count = 0
+    for each line in vector_lines("vectors/fips203-keygen.txt", 5) {
+        pilot f = line.split(" ")
+        pilot level = f[0].to_int()
+        pilot d = unhex_buf(f[1])
+        pilot z = unhex_buf(f[2])
+        pilot ek = ByteBuffer::new()
+        pilot dk = ByteBuffer::new()
+        test_assert("keygen " + f[0], kk_mlkem_keygen_derand(level, d, z, ek, dk))
+        pilot ek_hex = kk_hex(ek)
+        pilot dk_hex = kk_hex(dk)
+        if ek_hex != f[3] { test_assert_word("keygen ek " + f[0] + " #" + count.to_word(), f[3], ek_hex) }
+        if dk_hex != f[4] { test_assert_word("keygen dk " + f[0] + " #" + count.to_word(), f[4], dk_hex) }
+        d.release()
+        z.release()
+        ek.release()
+        dk.release()
+        count += 1
+    }
+    give back count
+}
+
+-- encapsulation: set ek m c k
+task acvp_encaps() -> int {
+    pilot mut count = 0
+    for each line in vector_lines("vectors/fips203-encap.txt", 5) {
+        pilot f = line.split(" ")
+        pilot level = f[0].to_int()
+        pilot ek = unhex_buf(f[1])
+        pilot m = unhex_buf(f[2])
+        pilot key = ByteBuffer::new()
+        pilot c = ByteBuffer::new()
+        test_assert("encaps " + f[0], kk_mlkem_encaps_derand(level, ek, m, key, c))
+        pilot c_hex = kk_hex(c)
+        pilot k_hex = kk_hex(key)
+        if c_hex != f[3] { test_assert_word("encaps c " + f[0] + " #" + count.to_word(), f[3], c_hex) }
+        if k_hex != f[4] { test_assert_word("encaps k " + f[0] + " #" + count.to_word(), f[4], k_hex) }
+        ek.release()
+        m.release()
+        key.release()
+        c.release()
+        count += 1
+    }
+    give back count
+}
+
+-- decapsulation: set dk c k (ACVP includes modified ciphertexts, whose
+-- expected key is the implicit-rejection key).
+task acvp_decaps() -> int {
+    pilot mut count = 0
+    for each line in vector_lines("vectors/fips203-decap.txt", 4) {
+        pilot f = line.split(" ")
+        pilot level = f[0].to_int()
+        pilot dk = unhex_buf(f[1])
+        pilot c = unhex_buf(f[2])
+        pilot key = ByteBuffer::new()
+        test_assert("decaps " + f[0], kk_mlkem_decaps(level, dk, c, key))
+        pilot k_hex = kk_hex(key)
+        if k_hex != f[3] { test_assert_word("decaps k " + f[0] + " #" + count.to_word(), f[3], k_hex) }
+        dk.release()
+        c.release()
+        key.release()
+        count += 1
+    }
+    give back count
+}
+
+-- key checks: set ek|dk keyhex 1|0
+task acvp_key_checks() -> int {
+    pilot mut count = 0
+    pilot mut valid = 0
+    for each line in vector_lines("vectors/fips203-check.txt", 4) {
+        pilot f = line.split(" ")
+        pilot level = f[0].to_int()
+        pilot key = unhex_buf(f[2])
+        pilot want = f[3] == "1"
+        if want { valid += 1 }
+        pilot mut answer = false
+        if f[1] == "ek" { answer = kk_mlkem_check_ek(level, key) }
+        else if f[1] == "dk" { answer = kk_mlkem_check_dk(level, key) }
+        else { test_assert("known key kind " + f[1], false) }
+        if answer != want { test_assert("key check " + f[0] + " " + f[1] + " #" + count.to_word(), false) }
+        key.release()
+        count += 1
+    }
+    -- ACVP has 5 valid and 5 invalid keys per (set, kind): a converter that
+    -- lost the expected answers would make this 0 or 60.
+    test_assert_int("valid key-check cases", 30, valid)
+    give back count
+}
+
+-- A copy of buf with byte i xored by x.
+task flipped(buf: ByteBuffer, i: int, x: int) -> ByteBuffer {
+    pilot xs = kk_bytes_to_list(buf)
+    xs[i] = xs[i] ^ x
+    pilot out = ByteBuffer::with_capacity(xs.length() + 1)
+    kk_list_to_bytes(xs, 0, xs.length(), out)
+    give back out
+}
+
+task round_trip(level: int) -> void {
+    pilot name = "ML-KEM-" + level.to_word()
+    pilot ek = ByteBuffer::new()
+    pilot dk = kk_secret_buffer(kk_mlkem_dk_bytes(level))
+    test_assert(name + " keygen", kk_mlkem_keygen(level, ek, dk))
+    test_assert_int(name + " ek size", kk_mlkem_ek_bytes(level), ek.length())
+    test_assert_int(name + " dk size", kk_mlkem_dk_bytes(level), dk.length())
+    test_assert(name + " ek passes its check", kk_mlkem_check_ek(level, ek))
+    test_assert(name + " dk passes its check", kk_mlkem_check_dk(level, dk))
+
+    pilot key = kk_secret_buffer(32)
+    pilot c = ByteBuffer::new()
+    test_assert(name + " encaps", kk_mlkem_encaps(level, ek, key, c))
+    test_assert_int(name + " ct size", kk_mlkem_ct_bytes(level), c.length())
+    test_assert_int(name + " key size", 32, key.length())
+    pilot key2 = kk_secret_buffer(32)
+    test_assert(name + " decaps", kk_mlkem_decaps(level, dk, c, key2))
+    test_assert_word(name + " shared keys agree", kk_hex(key), kk_hex(key2))
+
+    -- Two encapsulations to the same key differ (fresh m each time).
+    pilot key3 = kk_secret_buffer(32)
+    pilot c3 = ByteBuffer::new()
+    test_assert(name + " encaps again", kk_mlkem_encaps(level, ek, key3, c3))
+    test_assert(name + " fresh ciphertext", kk_hex(c) != kk_hex(c3))
+
+    -- Implicit rejection: a changed ciphertext decapsulates (no error) to
+    -- J(z || c') = SHAKE256(z || c', 32), z = the last 32 bytes of dk.
+    pilot bad_c = flipped(c, 5, 1)
+    pilot rejected = kk_secret_buffer(32)
+    test_assert(name + " decaps of a changed ciphertext still answers", kk_mlkem_decaps(level, dk, bad_c, rejected))
+    pilot dks = kk_bytes_to_list(dk)
+    pilot zc = ByteBuffer::with_capacity(32 + bad_c.length())
+    kk_list_to_bytes(dks, dks.length() - 32, 32, zc)
+    kk_list_to_bytes(kk_bytes_to_list(bad_c), 0, bad_c.length(), zc)
+    pilot jkey = ByteBuffer::new()
+    test_assert(name + " J", kk_shake256(zc, 32, jkey))
+    test_assert_word(name + " implicit rejection key", kk_hex(jkey), kk_hex(rejected))
+    test_assert(name + " rejection key differs", kk_hex(rejected) != kk_hex(key))
+
+    -- Refusals append nothing.
+    pilot out = ByteBuffer::new()
+    pilot out_c = ByteBuffer::new()
+    test_assert(name + " short c refused", not kk_mlkem_decaps(level, dk, flipped_short(c), out))
+    -- ek modulus check: coefficient 0 set to q = 0xD01 (bytes 0x01, 0x?D).
+    pilot ek_list = kk_bytes_to_list(ek)
+    ek_list[0] = 1
+    ek_list[1] = (ek_list[1] & 240) | 13
+    pilot bad_ek = ByteBuffer::with_capacity(ek_list.length() + 1)
+    kk_list_to_bytes(ek_list, 0, ek_list.length(), bad_ek)
+    test_assert(name + " ek with a coefficient = q fails the check", not kk_mlkem_check_ek(level, bad_ek))
+    test_assert(name + " encaps refuses it", not kk_mlkem_encaps(level, bad_ek, out, out_c))
+    -- dk hash check: flip a bit of H(ek) inside dk.
+    pilot k = kk_mlkem_ek_bytes(level) / 384
+    pilot bad_dk = flipped(dk, 768 * k + 32, 128)
+    test_assert(name + " dk with a wrong H(ek) fails the check", not kk_mlkem_check_dk(level, bad_dk))
+    test_assert(name + " decaps refuses it", not kk_mlkem_decaps(level, bad_dk, c, out))
+    -- A key of the wrong level.
+    pilot other = 768
+    if level == 768 { other = 512 }
+    test_assert(name + " ek of another level refused", not kk_mlkem_encaps(other, ek, out, out_c))
+    test_assert(name + " dk of another level refused", not kk_mlkem_decaps(other, dk, c, out))
+    test_assert_int(name + " refusals appended nothing", 0, out.length() + out_c.length())
+
+    kk_wipe_bytes(dk)
+    kk_wipe_bytes(key)
+    kk_wipe_bytes(key2)
+    kk_wipe_bytes(key3)
+    kk_wipe_bytes(rejected)
+    kk_wipe_bytes(bad_dk)
+    ek.release()
+    c.release()
+    c3.release()
+    bad_c.release()
+    zc.release()
+    jkey.release()
+    out.release()
+    out_c.release()
+    bad_ek.release()
+}
+
+-- buf without its last byte.
+task flipped_short(buf: ByteBuffer) -> ByteBuffer {
+    pilot xs = kk_bytes_to_list(buf)
+    pilot out = ByteBuffer::with_capacity(xs.length())
+    kk_list_to_bytes(xs, 0, xs.length() - 1, out)
+    give back out
+}
+
+task refusal_checks() -> void {
+    pilot ek = ByteBuffer::new()
+    pilot dk = ByteBuffer::new()
+    test_assert("keygen bad level", not kk_mlkem_keygen(769, ek, dk))
+    test_assert("keygen level 0", not kk_mlkem_keygen(0, ek, dk))
+    test_assert_int("nothing appended", 0, ek.length() + dk.length())
+    -- A failed output buffer (sticky status 1 after reading past the end).
+    pilot broken = ByteBuffer::new()
+    broken.read_byte()
+    test_assert("broken buffer has a status", broken.status() != 0)
+    test_assert("keygen into a failed ek buffer", not kk_mlkem_keygen(768, broken, dk))
+    test_assert("keygen into a failed dk buffer", not kk_mlkem_keygen(768, ek, broken))
+    test_assert_int("nothing appended", 0, ek.length() + dk.length())
+    -- derand inputs of the wrong size.
+    pilot d31 = ByteBuffer::new()
+    repeat 31 times { d31.write_byte(7) }
+    pilot z32 = ByteBuffer::new()
+    repeat 32 times { z32.write_byte(9) }
+    test_assert("keygen d of 31 bytes", not kk_mlkem_keygen_derand(768, d31, z32, ek, dk))
+    test_assert("keygen z of 31 bytes", not kk_mlkem_keygen_derand(768, z32, d31, ek, dk))
+    test_assert_int("nothing appended", 0, ek.length() + dk.length())
+    -- Empty and wrong-length keys and ciphertexts.
+    pilot empty = ByteBuffer::new()
+    pilot key = ByteBuffer::new()
+    pilot c = ByteBuffer::new()
+    test_assert("encaps empty ek", not kk_mlkem_encaps(768, empty, key, c))
+    test_assert("decaps empty dk", not kk_mlkem_decaps(768, empty, empty, key))
+    test_assert("check_ek empty", not kk_mlkem_check_ek(768, empty))
+    test_assert("check_dk empty", not kk_mlkem_check_dk(768, empty))
+    test_assert("check_ek bad level", not kk_mlkem_check_ek(1, empty))
+    test_assert_int("nothing appended", 0, key.length() + c.length())
+    broken.release()
+    d31.release()
+    z32.release()
+    empty.release()
+    key.release()
+    c.release()
+    ek.release()
+    dk.release()
+}
+
+task main() {
+    table_checks()
+    arithmetic_checks()
+    size_checks()
+    refusal_checks()
+    round_trip(512)
+    round_trip(768)
+    round_trip(1024)
+    pilot nk = acvp_keygen()
+    pilot ne = acvp_encaps()
+    pilot nd = acvp_decaps()
+    pilot nc = acvp_key_checks()
+    test_assert_int("ACVP keyGen cases", 75, nk)
+    test_assert_int("ACVP encapsulation cases", 75, ne)
+    test_assert_int("ACVP decapsulation cases", 30, nd)
+    test_assert_int("ACVP key-check cases", 60, nc)
+    say "kekkai mlkem: ok (" + (nk + ne + nd + nc).to_word() + " ACVP cases)"
+}
