@@ -46,12 +46,17 @@ ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 # kekkai::core helpers that must compile to straight-line code. Their only
 # allowed conditional branch is the overflow trap of checked arithmetic.
-BRANCH_FREE = (
-    "kk_lsr", "kk_rotl", "kk_u64", "kk_ct_nonzero_mask", "kk_ct_eq_mask",
-    "kk_ct_lt_mask", "kk_ct_select",
-)
-# The binary the ct-shape check disassembles (it calls every helper above).
-CT_SHAPE_TEST = "capability"
+# module -> ([tests] binary that calls every helper, helpers). The mlkem
+# group is the straight-line arithmetic secrets go through (Barrett reduce
+# and divide, Compress_d); loops over public bounds are not listed.
+BRANCH_FREE = {
+    "core": ("capability", (
+        "kk_lsr", "kk_rotl", "kk_u64", "kk_ct_nonzero_mask", "kk_ct_eq_mask",
+        "kk_ct_lt_mask", "kk_ct_select")),
+    "mlkem": ("mlkem", (
+        "kk_q_reduce", "kk_q_add", "kk_q_sub", "kk_q_mul", "kk_q_div",
+        "kk_compress", "kk_decompress")),
+}
 # An x86 conditional jump: mnemonic and target address.
 X86_JCC = re.compile(r"^\s*[0-9a-f]+:\s+(j(?!mp\b)[a-z]+)\s+([0-9a-f]+)\b")
 # A conditional jump is an overflow-trap edge when the block it jumps to
@@ -59,6 +64,9 @@ X86_JCC = re.compile(r"^\s*[0-9a-f]+:\s+(j(?!mp\b)[a-z]+)\s+([0-9a-f]+)\b")
 # (LLVM emits `jo`; the C backend at -O0 tests a seto byte and emits `jne`.)
 TRAP_CALL = re.compile(r"\bcall\b.*<(__freak_int_fail|__freak_int_\w*fail\w*)>")
 TRAP_WINDOW = 4
+# Unconditional jumps followed from a trap edge to the shared call block.
+TRAP_HOPS = 3
+X86_JMP = re.compile(r"^\s*[0-9a-f]+:\s+jmp\s+([0-9a-f]+)\b")
 # Per-run limits: a hung program fails instead of stalling the run.
 BUILD_TIMEOUT_S = 600
 RUN_TIMEOUT_S = 1800
@@ -264,12 +272,37 @@ def disassembly_by_symbol(exe):
     return functions, ""
 
 
+def reaches_trap(body, by_address, target):
+    """True when the block at `target` calls the integer-failure exit within
+    TRAP_WINDOW instructions, following unconditional jumps inside the
+    function (LLVM shares one call block between several trap edges)."""
+    for _ in range(TRAP_HOPS):
+        start = next((i for a, i in by_address.items() if int(a, 16) == int(target, 16)), None)
+        if start is None:
+            return False
+        window = body[start:start + TRAP_WINDOW]
+        if any(TRAP_CALL.search(w) for w in window):
+            return True
+        jump = next((X86_JMP.match(w) for w in window if X86_JMP.match(w)), None)
+        if jump is None:
+            return False
+        target = jump.group(1)
+    return False
+
+
 def check_ct_shape(args, cfg, results, binaries):
-    entry = {"check": "ct-shape:kekkai::core", **cfg}
-    exe = binaries.get(CT_SHAPE_TEST)
+    for module, (test, helpers) in BRANCH_FREE.items():
+        if args.only and test not in args.only:
+            continue
+        check_ct_shape_group(cfg, results, binaries, module, test, helpers)
+
+
+def check_ct_shape_group(cfg, results, binaries, module, test, helpers):
+    entry = {"check": f"ct-shape:kekkai::{module}", **cfg}
+    exe = binaries.get(test)
     if exe is None:
         results.append({**entry, "status": "not testable",
-                        "detail": f"{CT_SHAPE_TEST} test binary missing"})
+                        "detail": f"{test} test binary missing"})
         return
     if platform.machine() not in ("x86_64", "AMD64") or not shutil.which("objdump"):
         results.append({**entry, "status": "not testable",
@@ -281,7 +314,7 @@ def check_ct_shape(args, cfg, results, binaries):
         results.append({**entry, "status": "not testable", "detail": f"objdump failed: {err[-300:]}"})
         return
     report, failures = {}, []
-    for helper in BRANCH_FREE:
+    for helper in helpers:
         names = [n for n in functions if n == helper or n.endswith("_" + helper)]
         if not names:
             # Inlined everywhere: no out-of-line body left to inspect.
@@ -294,16 +327,17 @@ def check_ct_shape(args, cfg, results, binaries):
             if m:
                 by_address[m.group(1)] = index
         traps, other = [], []
-        for line in body:
+        for index, line in enumerate(body):
             m = X86_JCC.match(line)
             if not m:
                 continue
-            start = by_address.get(m.group(2).lstrip("0") or "0")
-            if start is None:
-                start = next((i for a, i in by_address.items()
-                              if int(a, 16) == int(m.group(2), 16)), None)
-            window = body[start:start + TRAP_WINDOW] if start is not None else []
-            (traps if any(TRAP_CALL.search(w) for w in window) else other).append(m.group(1))
+            hit = reaches_trap(body, by_address, m.group(2))
+            if not hit and m.group(1) == "jno":
+                # Inverted overflow test (C backend, tail call on success):
+                # the fall-through is the trap block.
+                after = re.match(r"^\s*([0-9a-f]+):", body[index + 1]) if index + 1 < len(body) else None
+                hit = after is not None and reaches_trap(body, by_address, after.group(1))
+            (traps if hit else other).append(m.group(1))
         report[helper] = {"found": True, "symbol": names[0], "instructions": len(body),
                           "overflow_trap_edges": len(traps), "other_branches": other}
         if other:
