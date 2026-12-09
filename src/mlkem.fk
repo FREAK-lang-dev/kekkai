@@ -13,15 +13,20 @@
 --   kk_mlkem_ek_bytes / _dk_bytes / _ct_bytes(level), shared key 32 bytes
 -- Outputs are appended to the given buffers. `dk` and `key` are secrets:
 -- pass buffers from kk_secret_buffer(n) and wipe them (kk_wipe_bytes) when
--- done. Every call answers false and appends nothing when an input fails
--- the checks of FIPS 203 §7 (type/length, ek modulus check, dk hash
--- check), a buffer's status isn't 0, or the OS has no randomness. Decaps of
--- a well-formed ciphertext always succeeds: a wrong one yields the
--- implicit-rejection key, chosen in constant time.
+-- done. A secret output that already holds bytes must have room for the
+-- new ones (kk_secret_buffer of the total): it is never grown, since
+-- growing would free its old storage unwiped. Every call answers false and
+-- appends nothing when an input fails the checks of FIPS 203 §7
+-- (type/length, ek modulus check, dk hash check), a buffer's status isn't
+-- 0, a nonempty secret output lacks room, or the public and the secret
+-- output are the same buffer. If the OS has no randomness, keygen and
+-- encaps stop the process (kk_random_fill fails closed); they never fall
+-- back. Decaps of a well-formed ciphertext always succeeds: a wrong one
+-- yields the implicit-rejection key, chosen in constant time.
 --
 -- Test-only entry points take their randomness as arguments (FIPS 203
 -- §6, "internal" functions) and are named *_derand. The randomized API
--- never calls them with anything but fresh OS bytes.
+-- calls them only with fresh OS bytes as the seeds.
 --
 -- Representation: a polynomial is 256 coefficients in [0, q), packed four
 -- per List<int> entry (64 entries; "Packed polynomials" below); a vector
@@ -35,7 +40,7 @@
 -- never fire and never change direction.
 -- ===================================================================
 
-use self::core::{kk_ct_select, kk_ct_list_eq_mask, kk_wipe_list, kk_wipe_bytes, kk_zeros}
+use self::core::{kk_ct_select, kk_ct_list_eq_mask, kk_wipe_list, kk_wipe_bytes, kk_zeros, kk_same_buffer, kk_room_for}
 use self::hash::{kk_sha3_init, kk_shake_init, kk_sponge_absorb_list, kk_sponge_absorb_range, kk_sha3_final_list, kk_shake_squeeze, kk_shake_squeeze_list, kk_sponge_wipe}
 use self::random::{kk_random_fill}
 
@@ -918,6 +923,7 @@ task kk_mlkem_dk_ok(level: int, dkb: ByteBuffer, dk: List<int>) -> bool {
 task kk_mlkem_keygen_derand(level: int, d: ByteBuffer, z: ByteBuffer, ek_out: ByteBuffer, dk_out: ByteBuffer) -> bool {
     pilot k = kk_mlkem_k(level)
     if k == 0 or ek_out.status() != 0 or dk_out.status() != 0 { give back false }
+    if kk_same_buffer(ek_out, dk_out) or not kk_room_for(dk_out, kk_mlkem_dk_bytes(level)) { give back false }
     pilot dl = kk_take(d, 32)
     pilot zl = kk_take(z, 32)
     if dl.length() != 32 or zl.length() != 32 {
@@ -927,6 +933,9 @@ task kk_mlkem_keygen_derand(level: int, d: ByteBuffer, z: ByteBuffer, ek_out: By
     }
     pilot ek: List<int> = []
     pilot dk: List<int> = []
+    -- dk never grows after secret bytes go in (a move would leave them
+    -- behind unwiped).
+    dk.reserve(kk_mlkem_dk_bytes(level))
     kk_kpke_keygen(level, dl, ek, dk)
     -- dk = dk_pke || ek || H(ek) || z  (Algorithm 16 line 3)
     pilot mut ekb = ByteBuffer::with_capacity(ek.length())
@@ -955,6 +964,7 @@ task kk_mlkem_keygen_derand(level: int, d: ByteBuffer, z: ByteBuffer, ek_out: By
 task kk_mlkem_encaps_derand(level: int, ek_in: ByteBuffer, m_in: ByteBuffer, key_out: ByteBuffer, c_out: ByteBuffer) -> bool {
     pilot k = kk_mlkem_k(level)
     if k == 0 or key_out.status() != 0 or c_out.status() != 0 { give back false }
+    if kk_same_buffer(key_out, c_out) or not kk_room_for(key_out, 32) { give back false }
     pilot ek = kk_take(ek_in, 384 * k + 32)
     if not kk_mlkem_ek_ok(level, ek) { give back false }
     pilot m = kk_take(m_in, 32)
@@ -1010,7 +1020,7 @@ task kk_mlkem_encaps(level: int, ek: ByteBuffer, key_out: ByteBuffer, c_out: Byt
 -- time with no observable difference in the result's shape.
 task kk_mlkem_decaps(level: int, dk_in: ByteBuffer, c_in: ByteBuffer, key_out: ByteBuffer) -> bool {
     pilot k = kk_mlkem_k(level)
-    if k == 0 or key_out.status() != 0 { give back false }
+    if k == 0 or key_out.status() != 0 or not kk_room_for(key_out, 32) { give back false }
     pilot c = kk_take(c_in, kk_mlkem_ct_bytes(level))
     if c.length() == 0 { give back false }
     pilot dk = kk_take(dk_in, 768 * k + 96)
