@@ -126,6 +126,26 @@ task kk_secret_buffer(n: int) -> ByteBuffer {
     give back ByteBuffer::with_capacity(n)
 }
 
+-- True when a and b are the same buffer (copies of a ByteBuffer share one
+-- buffer). Both statuses must be 0: the probe sets a's status with an
+-- out-of-range seek (which moves nothing), looks at b's, and clears a's.
+-- False when either status isn't 0.
+task kk_same_buffer(a: ByteBuffer, b: ByteBuffer) -> bool {
+    if a.status() != 0 or b.status() != 0 { give back false }
+    pilot mut x = a
+    x.seek(x.length() + 1)
+    pilot same = b.status() != 0
+    x.clear_status()
+    give back same
+}
+
+-- True when out can take n more bytes without growing: a buffer that
+-- already holds secret bytes must never move them (the old storage would
+-- be freed unwiped). An empty buffer may still grow.
+task kk_room_for(out: ByteBuffer, n: int) -> bool {
+    give back out.length() == 0 or out.capacity() - out.length() >= n
+}
+
 -- A list of n zeros.
 task kk_zeros(n: int) -> List<int> {
     pilot xs: List<int> = []
