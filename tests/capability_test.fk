@@ -120,6 +120,25 @@ task main() {
     test_assert_int("write_byte appends even after seek", 9, b.length())
     test_assert_int("seek moved only the read position", 255, b.read_byte())
 
+    -- ---- read_int / write_int: 8 bytes, little-endian (the Keccak lane
+    -- order of FIPS 202 §B.1; kekkai::hash moves whole lanes with them) --
+    pilot le = ByteBuffer::new()
+    le.write_int(kk_u64(0x01234567, 0x89ABCDEF))
+    test_assert("write_int is little-endian", kk_hex(le) == "efcdab8967452301")
+    le.write_int(-2)
+    test_assert_int("write_int appends 8 bytes", 16, le.length())
+    le.seek(0)
+    test_assert_int("read_int low half", 0x89ABCDEF, le.read_int() & 0xFFFFFFFF)
+    test_assert_int("read_int all 64 bits", -2, le.read_int())
+    test_assert_int("read_int moved the position", 16, le.position())
+    test_assert_int("read_int past end gives 0", 0, le.read_int())
+    test_assert_int("read_int past end is OOB", 1, le.status())
+    le.clear_status()
+    le.seek(10)
+    test_assert_int("read_int needs 8 bytes left", 0, le.read_int())
+    test_assert_int("short read_int is OOB", 1, le.status())
+    le.release()
+
     -- ---- crypto_wipe (Freak-lang #468) -------------------------------
     test_assert("wipe", crypto_wipe(b))
     test_assert_int("wipe empties", 0, b.length())
