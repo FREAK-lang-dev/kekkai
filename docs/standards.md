@@ -25,9 +25,18 @@ on 2026-12-09.
   byte convention describes, so this has no effect.
 - **Planned update (2025-03-13):** NIST decided to update FIPS 202 (editorial,
   removes SHA-1/TDEA text) and revise SP 800-185 (adds streaming SHAKE
-  specifications). No draft had been published when this was frozen. Kekkai's
-  incremental SHAKE follows FIPS 202 §4 sponge semantics; when the SP 800-185
-  revision appears, its streaming interface must be checked against ours.
+  specifications).
+- **SP 800-185 Rev. 1, initial public draft (2026-10-08, comments closed
+  2026-12-07):** describes a streaming mode for the Keccak-derived
+  functions through three calls, INIT, ABSORB and SQUEEZE, whose results are
+  defined by the single-call interface; ABSORB(X1) then ABSORB(X2) equals
+  ABSORB(X1 || X2). Kekkai's incremental API has the same shape
+  (`kk_shake_init`, `kk_sponge_absorb*`, `kk_shake_squeeze*`), and
+  `tests/sha3_test.fk` checks both properties against the one-shot call:
+  absorbing in chunks of every size around the rate, and squeezing in
+  pieces that continue one stream. Kekkai has no cSHAKE, KMAC, TupleHash or
+  ParallelHash yet; when they come, they follow the final revision. Source:
+  <https://csrc.nist.gov/pubs/sp/800/185/r1/ipd>.
 
 ### FIPS 203 errata ("potential updates" sheet)
 
@@ -72,9 +81,13 @@ hash differs, and converts them to the line format in `vectors/`. Passing them
 is conformance evidence. It is **not** CAVP validation, which only NIST's
 program can grant.
 
-Bit-oriented inputs (SHA-3 messages and SHAKE outputs whose length isn't a
-whole number of bytes) are outside Kekkai's byte API and are skipped by the
-converter, which counts and reports them.
+The converted SHA-3/SHAKE vectors hold only the byte-oriented AFT
+(algorithm functional test) cases. The converter skips, counts and reports
+two kinds of case: bit-oriented inputs (SHA-3 messages and SHAKE outputs
+whose length isn't a whole number of bytes), which are outside Kekkai's
+byte API, and every MCT (Monte Carlo) and LDT (large data) group, byte
+oriented or not, which need ACVP's iterated procedures. The 828 cases are
+therefore AFT coverage only.
 
 ## Referenced, not yet implemented
 
