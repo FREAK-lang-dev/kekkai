@@ -11,7 +11,7 @@
 -- qual/ref/differential.py.
 use std::test::{test_assert, test_assert_int, test_assert_word}
 use self::core::{kk_hex, kk_unhex}
-use self::hash::{kk_sha3, kk_shake, kk_sha3_init, kk_shake_init, kk_sponge_absorb, kk_sponge_absorb_list, kk_sha3_final, kk_shake_squeeze, kk_shake_squeeze_list, kk_sponge_wipe, kk_sha3_256, kk_shake128}
+use self::hash::{kk_sha3, kk_shake, kk_sha3_init, kk_shake_init, kk_sponge_absorb, kk_sponge_absorb_range, kk_sponge_absorb_list, kk_sha3_final, kk_shake_squeeze, kk_shake_squeeze_list, kk_sponge_wipe, kk_sha3_256, kk_shake128}
 
 -- The test message pattern: byte i is (7i + 3) mod 256.
 task pattern(n: int) -> ByteBuffer {
@@ -170,6 +170,13 @@ task incremental_checks() -> void {
             pilot out = ByteBuffer::new()
             test_assert("final two-piece", kk_sha3_final(st, out))
             test_assert_word("two-piece", whole, kk_hex(out))
+            -- Two ranges of the same buffer equal one-shot too.
+            pilot rs = kk_sha3_init(bits)
+            test_assert("range first", kk_sponge_absorb_range(rs, data, 0, half))
+            test_assert("range second", kk_sponge_absorb_range(rs, data, half, len - half))
+            out.clear()
+            test_assert("final two ranges", kk_sha3_final(rs, out))
+            test_assert_word("two ranges", whole, kk_hex(out))
             out.release()
             first.release()
             second.release()
@@ -229,6 +236,21 @@ task refusal_checks() -> void {
     pilot want = shake_hex(128, two, 16)
     test_assert("squeeze", kk_shake_squeeze(sh, 16, out))
     test_assert_word("refusals left the state alone", want, kk_hex(out))
+    -- Ranges outside a buffer are refused and leave the state alone.
+    pilot rs = kk_sha3_init(256)
+    test_assert("range past end refused", not kk_sponge_absorb_range(rs, data, 6, 5))
+    test_assert("range start past end refused", not kk_sponge_absorb_range(rs, data, 11, 0))
+    test_assert("negative range start refused", not kk_sponge_absorb_range(rs, data, 0 - 1, 2))
+    test_assert("negative range count refused", not kk_sponge_absorb_range(rs, data, 2, 0 - 1))
+    test_assert("empty range at end", kk_sponge_absorb_range(rs, data, 10, 0))
+    out.clear()
+    test_assert("final after refused ranges", kk_sha3_final(rs, out))
+    pilot empty = ByteBuffer::new()
+    pilot erp = ByteBuffer::new()
+    test_assert("sha3 of nothing", kk_sha3_256(empty, erp))
+    test_assert_word("refused ranges left the state alone", kk_hex(erp), kk_hex(out))
+    empty.release()
+    erp.release()
     -- Failed buffers are refused, and so is a list that isn't a sponge.
     pilot mut broken = ByteBuffer::new()
     broken.seek(5)

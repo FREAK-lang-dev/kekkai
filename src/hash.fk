@@ -10,7 +10,8 @@
 --   kk_shake256(data, n, out) -> bool       appends n bytes to out
 -- Incremental (absorb any number of times, then finish or squeeze):
 --   pilot s = kk_sha3_init(256)             or kk_shake_init(128 / 256)
---   kk_sponge_absorb(s, chunk)              ByteBuffer, or
+--   kk_sponge_absorb(s, chunk)              ByteBuffer,
+--   kk_sponge_absorb_range(s, b, from, n)   part of a ByteBuffer, or
 --   kk_sponge_absorb_list(s, xs, from, n)   bytes held in a List<int>
 --   kk_sha3_final(s, out)                   SHA-3: once (or kk_sha3_final_list)
 --   kk_shake_squeeze(s, n, out)             SHAKE: as often as wanted;
@@ -103,14 +104,21 @@ task kk_sponge_is_xof(st: List<int>) -> bool {
 -- aligned lanes through one read_int each, the rest byte by byte; which
 -- path runs depends on lengths and the position only (public).
 task kk_sponge_absorb(st: List<int>, data: ByteBuffer) -> bool {
+    give back kk_sponge_absorb_range(st, data, 0, data.length())
+}
+
+-- Absorb data[from .. from + count). False (state untouched) as for
+-- kk_sponge_absorb, and for a range outside data.
+task kk_sponge_absorb_range(st: List<int>, data: ByteBuffer, from: int, count: int) -> bool {
     if not kk_sponge_live(st) { give back false }
     if st[KK_SPONGE_PHASE] != KK_PHASE_ABSORB { give back false }
     if data.status() != 0 { give back false }
     pilot mut d = data
-    pilot n = d.length()
+    if from < 0 or count < 0 or from > d.length() or count > d.length() - from { give back false }
+    pilot n = count
     pilot rate = st[KK_SPONGE_RATE]
     pilot mut pos = st[KK_SPONGE_POS]
-    d.seek(0)
+    d.seek(from)
     pilot mut i = 0
     repeat while i < n {
         if pos == 0 and n - i >= rate {
