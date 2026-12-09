@@ -493,8 +493,8 @@ task kk_byte_decode(b: List<int>, bo: int, d: int, f: List<int>, off: int) -> vo
 
 -- SampleNTT (Algorithm 7) from SHAKE128(rho || j || i) into the packed
 -- polynomial at a[off ..]. rho is public, so the rejection loop may branch
--- on it. Output blocks (168 bytes) go through a ByteBuffer: one runtime
--- call per byte instead of three.
+-- on it. Output blocks (168 bytes) go through a ByteBuffer, read a lane
+-- (8 bytes) per runtime call.
 task kk_sample_ntt(rho: List<int>, j: int, i: int, a: List<int>, off: int) -> void {
     pilot xof = kk_shake_init(128)
     kk_sponge_absorb_list(xof, rho, 0, 32)
@@ -505,33 +505,42 @@ task kk_sample_ntt(rho: List<int>, j: int, i: int, a: List<int>, off: int) -> vo
     pilot mut filled = 0
     pilot mut packed = 0
     repeat while filled < 256 {
-        if left < 3 {
+        -- A block of 168 bytes is 7 groups of 24 bytes = 3 lanes, each
+        -- group 16 candidates of 12 bits in little-endian bit order
+        -- (d1 = b0 + 256 (b1 mod 16), d2 = b1 / 16 + 16 b2 per 3 bytes).
+        if left == 0 {
             buf.clear()
             kk_shake_squeeze(xof, 168, buf)
             buf.seek(0)
-            left = 168
+            left = 7
         }
-        pilot c0 = buf.read_byte()
-        pilot c1 = buf.read_byte()
-        pilot c2 = buf.read_byte()
-        left -= 3
-        pilot d1 = c0 + 256 * (c1 & 15)
-        pilot d2 = (c1 >> 4) + 16 * c2
-        if d1 < KK_Q {
-            packed = packed | (d1 << (16 * (filled & 3)))
-            filled += 1
-            if (filled & 3) == 0 {
-                a[off + (filled >> 2) - 1] = packed
-                packed = 0
+        pilot w0 = buf.read_int()
+        pilot w1 = buf.read_int()
+        pilot w2 = buf.read_int()
+        left -= 1
+        pilot mut bit = 0
+        repeat while bit < 192 and filled < 256 {
+            pilot mut d = 0
+            if bit < 60 {
+                d = (w0 >> bit) & 0xFFF
+            } else if bit == 60 {
+                d = ((w0 >> 60) & 15) | ((w1 & 0xFF) << 4)
+            } else if bit < 120 {
+                d = (w1 >> (bit - 64)) & 0xFFF
+            } else if bit == 120 {
+                d = ((w1 >> 56) & 0xFF) | ((w2 & 15) << 8)
+            } else {
+                d = (w2 >> (bit - 128)) & 0xFFF
             }
-        }
-        if d2 < KK_Q and filled < 256 {
-            packed = packed | (d2 << (16 * (filled & 3)))
-            filled += 1
-            if (filled & 3) == 0 {
-                a[off + (filled >> 2) - 1] = packed
-                packed = 0
+            if d < KK_Q {
+                packed = packed | (d << (16 * (filled & 3)))
+                filled += 1
+                if (filled & 3) == 0 {
+                    a[off + (filled >> 2) - 1] = packed
+                    packed = 0
+                }
             }
+            bit += 12
         }
     }
     buf.release()
