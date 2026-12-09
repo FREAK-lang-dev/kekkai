@@ -1,0 +1,260 @@
+-- ===================================================================
+-- kekkai::hash: SHA-3 and SHAKE (FIPS 202), one-shot and incremental
+-- ===================================================================
+-- SHA3-224/256/384/512 (FIPS 202 §6.1) and SHAKE128/256 (§6.2) over the
+-- sponge construction (§4) with Keccak-f[1600] (kekkai::keccak). Byte
+-- oriented: messages and outputs are whole bytes (FIPS 202 §B.1 order).
+--
+-- One-shot:
+--   kk_sha3_256(data, out) -> bool          appends 32 bytes to out
+--   kk_shake256(data, n, out) -> bool       appends n bytes to out
+-- Incremental (absorb any number of times, then finish or squeeze):
+--   pilot s = kk_sha3_init(256)             or kk_shake_init(128 / 256)
+--   kk_sponge_absorb(s, chunk)              ByteBuffer, or
+--   kk_sponge_absorb_list(s, xs, from, n)   bytes held in a List<int>
+--   kk_sha3_final(s, out)                   SHA-3: once
+--   kk_shake_squeeze(s, n, out)             SHAKE: as often as wanted;
+--   kk_shake_squeeze_list(s, n, xs)         outputs continue the stream
+--   kk_sponge_wipe(s)                       when done (the state is secret
+--                                           whenever the input was)
+--
+-- Every call answers false (and leaves `out` untouched) for a bad argument:
+-- a buffer whose status isn't 0, a negative or too large length, a state
+-- that isn't a live sponge of the right kind, absorbing after squeezing, or
+-- finishing twice. A refused call leaves the sponge as it was. Input
+-- buffers are read from position 0 and left at position 0.
+--
+-- Timing depends only on lengths (public); never on byte values.
+-- ===================================================================
+
+use self::keccak::{kk_keccak_f1600, kk_keccak_round_constants}
+use self::core::{kk_wipe_list}
+
+-- Sponge state layout: one List<int> (V3.5 shapes can't hold lists).
+pilot KK_SPONGE_RATE = 25      -- rate r in bytes (FIPS 202 §6: 200 - 2*capacity/8)
+pilot KK_SPONGE_POS = 26       -- byte offset in the current block
+pilot KK_SPONGE_DS = 27        -- domain + first pad bit: 0x06 SHA-3, 0x1F SHAKE
+pilot KK_SPONGE_PHASE = 28     -- see the KK_PHASE_* values
+pilot KK_SPONGE_DIGEST = 29    -- SHA-3 digest bytes; 0 for SHAKE
+pilot KK_SPONGE_MAGIC = 30     -- KK_SPONGE_TAG while the state is live
+pilot KK_SPONGE_RC = 32        -- 24 round constants, KK_SPONGE_RC .. +23
+pilot KK_SPONGE_SIZE = 56
+pilot KK_SPONGE_TAG = 0x4B4B4543   -- "KKEC"
+pilot KK_PHASE_ABSORB = 0
+pilot KK_PHASE_SQUEEZE = 1
+pilot KK_PHASE_DONE = 2
+
+-- The most bytes one squeeze or one-shot SHAKE call hands out (16 MiB):
+-- a bound on what a single call can allocate, not a limit of SHAKE.
+pilot KK_SHAKE_MAX = 16777216
+
+-- FIPS 202 §6.1/6.2: SHA-3 appends the bits 01 then pads, SHAKE appends
+-- 1111 then pads. With pad10*1's first 1 bit and the byte order of §B.1,
+-- the first padding byte is 0x06 for SHA-3 and 0x1F for SHAKE; the last
+-- padding bit is 0x80 in the block's final byte.
+pilot KK_DS_SHA3 = 0x06
+pilot KK_DS_SHAKE = 0x1F
+
+task kk_sponge_new(rate: int, ds: int, digest: int) -> List<int> {
+    pilot st: List<int> = []
+    st.reserve(KK_SPONGE_SIZE)
+    repeat KK_SPONGE_SIZE times { st.push(0) }
+    st[KK_SPONGE_RATE] = rate
+    st[KK_SPONGE_DS] = ds
+    st[KK_SPONGE_DIGEST] = digest
+    st[KK_SPONGE_PHASE] = KK_PHASE_ABSORB
+    st[KK_SPONGE_MAGIC] = KK_SPONGE_TAG
+    pilot rc = kk_keccak_round_constants()
+    pilot mut i = 0
+    repeat while i < 24 {
+        st[KK_SPONGE_RC + i] = rc[i]
+        i += 1
+    }
+    give back st
+}
+
+-- A SHA3-bits sponge (bits = 224, 256, 384 or 512); an empty list for
+-- anything else, which every other call refuses.
+task kk_sha3_init(bits: int) -> List<int> {
+    if bits != 224 and bits != 256 and bits != 384 and bits != 512 {
+        pilot none: List<int> = []
+        give back none
+    }
+    -- capacity c = 2 * bits, rate = (1600 - c) / 8 bytes
+    give back kk_sponge_new(200 - bits / 4, KK_DS_SHA3, bits / 8)
+}
+
+-- A SHAKE128 or SHAKE256 sponge (level = 128 or 256); an empty list for
+-- anything else.
+task kk_shake_init(level: int) -> List<int> {
+    if level != 128 and level != 256 {
+        pilot none: List<int> = []
+        give back none
+    }
+    -- capacity c = 2 * level
+    give back kk_sponge_new(200 - level / 4, KK_DS_SHAKE, 0)
+}
+
+task kk_sponge_live(st: List<int>) -> bool {
+    if st.length() != KK_SPONGE_SIZE { give back false }
+    give back st[KK_SPONGE_MAGIC] == KK_SPONGE_TAG
+}
+
+task kk_sponge_is_xof(st: List<int>) -> bool {
+    give back st[KK_SPONGE_DIGEST] == 0
+}
+
+-- XOR one byte into the state at the current position, permuting when the
+-- block is full. The position is public; the byte only meets ^ and <<.
+task kk_sponge_absorb_byte(st: List<int>, b: int) -> void {
+    pilot pos = st[KK_SPONGE_POS]
+    pilot lane = pos >> 3
+    st[lane] = st[lane] ^ (b << ((pos & 7) << 3))
+    if pos + 1 == st[KK_SPONGE_RATE] {
+        kk_keccak_f1600(st, st, KK_SPONGE_RC)
+        st[KK_SPONGE_POS] = 0
+    } else {
+        st[KK_SPONGE_POS] = pos + 1
+    }
+}
+
+-- Absorb every byte of data. False (state untouched) if the sponge isn't
+-- live and absorbing, or data's status isn't 0.
+task kk_sponge_absorb(st: List<int>, data: ByteBuffer) -> bool {
+    if not kk_sponge_live(st) { give back false }
+    if st[KK_SPONGE_PHASE] != KK_PHASE_ABSORB { give back false }
+    if data.status() != 0 { give back false }
+    pilot mut d = data
+    pilot n = d.length()
+    d.seek(0)
+    pilot mut i = 0
+    repeat while i < n {
+        kk_sponge_absorb_byte(st, d.read_byte())
+        i += 1
+    }
+    d.seek(0)
+    give back true
+}
+
+-- Absorb xs[from .. from + count), each entry a byte 0..255. False (state
+-- untouched) for a range outside xs, an entry outside 0..255, or a sponge
+-- that isn't live and absorbing.
+task kk_sponge_absorb_list(st: List<int>, xs: List<int>, from: int, count: int) -> bool {
+    if not kk_sponge_live(st) { give back false }
+    if st[KK_SPONGE_PHASE] != KK_PHASE_ABSORB { give back false }
+    if from < 0 or count < 0 or from > xs.length() or count > xs.length() - from { give back false }
+    -- Range check first, so a bad entry can't leave a half-absorbed state.
+    -- The check ORs every entry together: no early exit on a byte value.
+    pilot mut bad = 0
+    pilot mut i = from
+    pilot stop = from + count
+    repeat while i < stop {
+        bad = bad | (xs[i] & ~255)
+        i += 1
+    }
+    if bad != 0 { give back false }
+    i = from
+    repeat while i < stop {
+        kk_sponge_absorb_byte(st, xs[i])
+        i += 1
+    }
+    give back true
+}
+
+-- pad10*1 with the domain bits, then the last permutation of absorbing.
+task kk_sponge_pad(st: List<int>) -> void {
+    pilot pos = st[KK_SPONGE_POS]
+    pilot last = st[KK_SPONGE_RATE] - 1
+    st[pos >> 3] = st[pos >> 3] ^ (st[KK_SPONGE_DS] << ((pos & 7) << 3))
+    st[last >> 3] = st[last >> 3] ^ (0x80 << ((last & 7) << 3))
+    kk_keccak_f1600(st, st, KK_SPONGE_RC)
+    st[KK_SPONGE_POS] = 0
+    st[KK_SPONGE_PHASE] = KK_PHASE_SQUEEZE
+}
+
+-- Next output byte, permuting when the block is used up.
+task kk_sponge_squeeze_byte(st: List<int>) -> int {
+    pilot mut pos = st[KK_SPONGE_POS]
+    if pos == st[KK_SPONGE_RATE] {
+        kk_keccak_f1600(st, st, KK_SPONGE_RC)
+        pos = 0
+    }
+    st[KK_SPONGE_POS] = pos + 1
+    -- & 255 drops the sign bits the arithmetic >> copies in.
+    give back (st[pos >> 3] >> ((pos & 7) << 3)) & 255
+}
+
+-- SHA-3: pad, squeeze the digest into out, and close the sponge (it is
+-- wiped; any later call on it is refused).
+task kk_sha3_final(st: List<int>, out: ByteBuffer) -> bool {
+    if not kk_sponge_live(st) { give back false }
+    if kk_sponge_is_xof(st) or st[KK_SPONGE_PHASE] != KK_PHASE_ABSORB { give back false }
+    if out.status() != 0 { give back false }
+    pilot mut o = out
+    kk_sponge_pad(st)
+    pilot n = st[KK_SPONGE_DIGEST]
+    o.reserve(o.length() + n)
+    repeat n times { o.write_byte(kk_sponge_squeeze_byte(st)) }
+    kk_sponge_wipe(st)
+    give back o.status() == 0
+}
+
+-- SHAKE: n more bytes of output appended to out (the first call ends
+-- absorbing). False for n outside 0..KK_SHAKE_MAX.
+task kk_shake_squeeze(st: List<int>, n: int, out: ByteBuffer) -> bool {
+    if not kk_sponge_live(st) or not kk_sponge_is_xof(st) { give back false }
+    if n < 0 or n > KK_SHAKE_MAX { give back false }
+    if st[KK_SPONGE_PHASE] == KK_PHASE_DONE { give back false }
+    if out.status() != 0 { give back false }
+    pilot mut o = out
+    if st[KK_SPONGE_PHASE] == KK_PHASE_ABSORB { kk_sponge_pad(st) }
+    o.reserve(o.length() + n)
+    repeat n times { o.write_byte(kk_sponge_squeeze_byte(st)) }
+    give back o.status() == 0
+}
+
+-- Like kk_shake_squeeze, appending the n bytes to the list xs.
+task kk_shake_squeeze_list(st: List<int>, n: int, xs: List<int>) -> bool {
+    if not kk_sponge_live(st) or not kk_sponge_is_xof(st) { give back false }
+    if n < 0 or n > KK_SHAKE_MAX { give back false }
+    if st[KK_SPONGE_PHASE] == KK_PHASE_DONE { give back false }
+    if st[KK_SPONGE_PHASE] == KK_PHASE_ABSORB { kk_sponge_pad(st) }
+    repeat n times { xs.push(kk_sponge_squeeze_byte(st)) }
+    give back true
+}
+
+-- Zero the whole state (lanes, position, constants) and mark it closed.
+task kk_sponge_wipe(st: List<int>) -> void {
+    kk_wipe_list(st)
+    if st.length() == KK_SPONGE_SIZE { st[KK_SPONGE_PHASE] = KK_PHASE_DONE }
+}
+
+-- One-shot SHA-3 of data, digest appended to out.
+task kk_sha3(bits: int, data: ByteBuffer, out: ByteBuffer) -> bool {
+    pilot st = kk_sha3_init(bits)
+    if not kk_sponge_live(st) { give back false }
+    if out.status() != 0 or not kk_sponge_absorb(st, data) {
+        kk_sponge_wipe(st)
+        give back false
+    }
+    give back kk_sha3_final(st, out)
+}
+
+task kk_sha3_224(data: ByteBuffer, out: ByteBuffer) -> bool { give back kk_sha3(224, data, out) }
+task kk_sha3_256(data: ByteBuffer, out: ByteBuffer) -> bool { give back kk_sha3(256, data, out) }
+task kk_sha3_384(data: ByteBuffer, out: ByteBuffer) -> bool { give back kk_sha3(384, data, out) }
+task kk_sha3_512(data: ByteBuffer, out: ByteBuffer) -> bool { give back kk_sha3(512, data, out) }
+
+-- One-shot SHAKE of data, n output bytes appended to out.
+task kk_shake(level: int, data: ByteBuffer, n: int, out: ByteBuffer) -> bool {
+    pilot st = kk_shake_init(level)
+    if not kk_sponge_live(st) { give back false }
+    pilot mut fine = out.status() == 0
+    if fine { fine = kk_sponge_absorb(st, data) }
+    if fine { fine = kk_shake_squeeze(st, n, out) }
+    kk_sponge_wipe(st)
+    give back fine
+}
+
+task kk_shake128(data: ByteBuffer, n: int, out: ByteBuffer) -> bool { give back kk_shake(128, data, n, out) }
+task kk_shake256(data: ByteBuffer, n: int, out: ByteBuffer) -> bool { give back kk_shake(256, data, n, out) }
