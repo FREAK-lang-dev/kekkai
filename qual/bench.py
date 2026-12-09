@@ -99,6 +99,8 @@ def main():
     ap.add_argument("--runs", type=int, default=5)
     ap.add_argument("--out")
     args = ap.parse_args()
+    if args.runs < 1:
+        ap.error("--runs must be at least 1")
     args.freak = str(Path(args.freak).resolve())
     stamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out_dir = Path(args.out) if args.out else ROOT / "qual" / "out" / stamp
