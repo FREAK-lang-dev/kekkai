@@ -1,0 +1,8 @@
+-- expect-stderr: index|bounds|range
+-- A negative index must stop the program (no wrap to the end).
+task main() {
+    pilot xs: List<int> = [1, 2, 3]
+    say "BEFORE"
+    say xs[0 - process::args_count()]
+    say "AFTER"
+}

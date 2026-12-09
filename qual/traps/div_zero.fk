@@ -1,0 +1,8 @@
+-- expect-stderr: division by zero|divide by zero|zero
+-- x / 0 must stop the program.
+task div(x: int, y: int) -> int { give back x / y }
+task main() {
+    say "BEFORE"
+    say div(7, process::args_count() - 1)
+    say "AFTER"
+}

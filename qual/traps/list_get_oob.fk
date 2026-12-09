@@ -1,0 +1,8 @@
+-- expect-stderr: index|bounds|range
+-- Reading past the end of a list must stop the program.
+task main() {
+    pilot xs: List<int> = [1, 2, 3]
+    say "BEFORE"
+    say xs[2 + process::args_count()]
+    say "AFTER"
+}

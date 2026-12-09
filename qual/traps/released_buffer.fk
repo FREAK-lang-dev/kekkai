@@ -1,0 +1,10 @@
+-- expect-stderr: stale ByteBuffer handle
+-- Using a ByteBuffer after release must stop the program.
+task main() {
+    pilot b = ByteBuffer::with_capacity(4)
+    b.write_byte(1)
+    b.release()
+    say "BEFORE"
+    say b.length()
+    say "AFTER"
+}

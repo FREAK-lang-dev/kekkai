@@ -1,0 +1,8 @@
+-- expect-stderr: integer overflow
+-- INT_MIN - 1 must stop the program, not wrap.
+task drop(x: int, y: int) -> int { give back x - y }
+task main() {
+    say "BEFORE"
+    say drop(-9223372036854775807 - 1, process::args_count())
+    say "AFTER"
+}
