@@ -71,6 +71,8 @@ TRAP_WINDOW = 8
 TRAP_HOPS = 3
 X86_CONTROL = re.compile(r"^\s*[0-9a-f]+:\s+(j[a-z]+|call|ret)\b")
 X86_JMP = re.compile(r"^\s*[0-9a-f]+:\s+jmp\s+([0-9a-f]+)\b")
+# Environment variables that put a test into differential mode.
+DIFFERENTIAL_ENV = ("KEKKAI_FIPS202_FILE", "KEKKAI_FIPS203_DIR")
 # Per-run limits: a hung program fails instead of stalling the run.
 BUILD_TIMEOUT_S = 600
 RUN_TIMEOUT_S = 1800
@@ -83,11 +85,14 @@ def run(cmd, cwd=None, env=None, timeout=RUN_TIMEOUT_S):
                            errors="replace", timeout=timeout)
         code, out, err = p.returncode, p.stdout, p.stderr
     except subprocess.TimeoutExpired as e:
-        code, out, err = None, e.stdout or "", (e.stderr or "") + "\n[timeout]"
+        # The captured streams may be bytes even with text=True: decode
+        # them before appending the marker.
+        out, err = e.stdout or "", e.stderr or ""
         if isinstance(out, bytes):
             out = out.decode("utf-8", "replace")
         if isinstance(err, bytes):
             err = err.decode("utf-8", "replace")
+        code, err = None, err + "\n[timeout]"
     return code, out, err, round((time.monotonic() - started) * 1000)
 
 
@@ -386,11 +391,14 @@ def check_ct_shape_group(cfg, results, binaries, module, test, helpers):
                           "overflow_trap_edges": len(traps), "other_branches": other}
         if other:
             failures.append(f"{helper}: {', '.join(other)}")
-    found = [h for h, r in report.items() if r.get("found")]
-    status = "fail" if failures else ("pass" if found else "not testable")
+    # A pass needs every listed helper inspected: one with no out-of-line
+    # body left (inlined everywhere) makes the group "not testable", never
+    # a pass by omission. Branches found still fail.
+    missing = [h for h, r in report.items() if not r.get("found")]
+    status = "fail" if failures else ("not testable" if missing else "pass")
     results.append({**entry, "status": status, "helpers": report,
                     "detail": "; ".join(failures) if failures else
-                    (None if found else "every helper was inlined")})
+                    (f"no out-of-line body for {', '.join(missing)}" if missing else None)})
 
 
 def main():
@@ -406,6 +414,11 @@ def main():
     ap.add_argument("--out", help="report directory (default qual/out/<stamp>)")
     args = ap.parse_args()
     args.freak = str(Path(args.freak).resolve())
+    # These switch the sha3 and mlkem tests into differential mode
+    # (qual/ref/differential.py sets them on purpose). Inherited here they
+    # would replace the pinned vectors with whatever the files hold.
+    for var in DIFFERENTIAL_ENV:
+        os.environ.pop(var, None)
 
     stamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out_dir = Path(args.out) if args.out else QUAL / "out" / stamp
@@ -425,7 +438,8 @@ def main():
                 check_tests(args, cfg, workdir, results, binaries)
                 if not args.skip_traps:
                     check_traps(args, cfg, workdir, results)
-                check_entropy(args, cfg, workdir, results, binaries, shims)
+                if not args.only or "entropy" in args.only:
+                    check_entropy(args, cfg, workdir, results, binaries, shims)
                 check_ct_canary(args, cfg, workdir, results)
                 check_ct_shape(args, cfg, results, binaries)
                 for r in results:
