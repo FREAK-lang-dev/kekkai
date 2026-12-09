@@ -216,102 +216,128 @@ task kk_gammas_packed(gammas: List<int>) -> List<int> {
 
 -- ---------------- NTT (Algorithms 9, 10, 11, 12) ----------------
 
+-- Slot-wise helpers on packed entries: z * x, x + y and x - y mod q in
+-- each of the four slots.
+task kk_p_mulz(x: int, z: int) -> int {
+    give back kk_pack4(kk_q_mul(z, x & KK_SLOT), kk_q_mul(z, (x >> 16) & KK_SLOT), kk_q_mul(z, (x >> 32) & KK_SLOT), kk_q_mul(z, x >> 48))
+}
+task kk_p_addw(x: int, y: int) -> int {
+    give back kk_pack4(kk_q_add(x & KK_SLOT, y & KK_SLOT), kk_q_add((x >> 16) & KK_SLOT, (y >> 16) & KK_SLOT), kk_q_add((x >> 32) & KK_SLOT, (y >> 32) & KK_SLOT), kk_q_add(x >> 48, y >> 48))
+}
+task kk_p_subw(x: int, y: int) -> int {
+    give back kk_pack4(kk_q_sub(x & KK_SLOT, y & KK_SLOT), kk_q_sub((x >> 16) & KK_SLOT, (y >> 16) & KK_SLOT), kk_q_sub((x >> 32) & KK_SLOT, (y >> 32) & KK_SLOT), kk_q_sub(x >> 48, y >> 48))
+}
+
 -- In-place NTT of the packed polynomial at f[off .. off + 63] (Algorithm 9).
--- Layers with len >= 4 pair whole entries (the four slots of an entry
--- share one zeta); the last layer (len = 2) pairs slots 0/2 and 1/3 of
--- each entry.
+-- The zeta of group g in the layer of length len is zetas[128 / len + g]
+-- (the running index i of Algorithm 9). Layers with len >= 4 pair whole
+-- entries and run two at a time (128+64, 32+16, 8+4), so each entry is
+-- read and written once per pair of layers; the last layer (len = 2)
+-- pairs slots 0/2 and 1/3 inside each entry.
 task kk_ntt(f: List<int>, off: int, zetas: List<int>) -> void {
-    pilot mut i = 1
-    pilot mut half = 32
-    repeat while half >= 1 {
-        pilot mut start = 0
-        repeat while start < 64 {
-            pilot zeta = zetas[i]
-            i += 1
-            pilot mut j = off + start
-            pilot stop = off + start + half
-            repeat while j < stop {
-                pilot wa = f[j]
-                pilot wb = f[j + half]
-                pilot t0 = kk_q_mul(zeta, wb & KK_SLOT)
-                pilot t1 = kk_q_mul(zeta, (wb >> 16) & KK_SLOT)
-                pilot t2 = kk_q_mul(zeta, (wb >> 32) & KK_SLOT)
-                pilot t3 = kk_q_mul(zeta, wb >> 48)
-                pilot a0 = wa & KK_SLOT
-                pilot a1 = (wa >> 16) & KK_SLOT
-                pilot a2 = (wa >> 32) & KK_SLOT
-                pilot a3 = wa >> 48
-                f[j + half] = kk_pack4(kk_q_sub(a0, t0), kk_q_sub(a1, t1), kk_q_sub(a2, t2), kk_q_sub(a3, t3))
-                f[j] = kk_pack4(kk_q_add(a0, t0), kk_q_add(a1, t1), kk_q_add(a2, t2), kk_q_add(a3, t3))
+    pilot mut big = 32
+    repeat while big >= 2 {
+        pilot small = big >> 1
+        -- outer layer len = 4 big, inner layer len = 2 big (coefficients)
+        pilot outer = 32 / big
+        pilot inner = 64 / big
+        pilot mut g = 0
+        pilot mut start = off
+        repeat while start < off + 64 {
+            pilot za = zetas[outer + g]
+            pilot zb0 = zetas[inner + 2 * g]
+            pilot zb1 = zetas[inner + 2 * g + 1]
+            pilot mut j = start
+            repeat while j < start + small {
+                pilot w0 = f[j]
+                pilot w1 = f[j + small]
+                pilot w2 = f[j + big]
+                pilot w3 = f[j + big + small]
+                pilot t2 = kk_p_mulz(w2, za)
+                pilot t3 = kk_p_mulz(w3, za)
+                pilot x0 = kk_p_addw(w0, t2)
+                pilot x2 = kk_p_subw(w0, t2)
+                pilot x1 = kk_p_addw(w1, t3)
+                pilot x3 = kk_p_subw(w1, t3)
+                pilot u1 = kk_p_mulz(x1, zb0)
+                pilot u3 = kk_p_mulz(x3, zb1)
+                f[j] = kk_p_addw(x0, u1)
+                f[j + small] = kk_p_subw(x0, u1)
+                f[j + big] = kk_p_addw(x2, u3)
+                f[j + big + small] = kk_p_subw(x2, u3)
                 j += 1
             }
-            start += 2 * half
+            start += 2 * big
+            g += 1
         }
-        half = half >> 1
+        big = big >> 2
     }
-    -- len = 2: groups of four coefficients, one entry each.
-    pilot mut w = off
-    repeat while w < off + 64 {
-        pilot zeta = zetas[i]
-        i += 1
-        pilot x = f[w]
+    -- len = 2: groups of four coefficients, one entry each (zetas 64..127).
+    pilot mut w = 0
+    repeat while w < 64 {
+        pilot zeta = zetas[64 + w]
+        pilot x = f[off + w]
         pilot c0 = x & KK_SLOT
         pilot c1 = (x >> 16) & KK_SLOT
         pilot t0 = kk_q_mul(zeta, (x >> 32) & KK_SLOT)
         pilot t1 = kk_q_mul(zeta, x >> 48)
-        f[w] = kk_pack4(kk_q_add(c0, t0), kk_q_add(c1, t1), kk_q_sub(c0, t0), kk_q_sub(c1, t1))
+        f[off + w] = kk_pack4(kk_q_add(c0, t0), kk_q_add(c1, t1), kk_q_sub(c0, t0), kk_q_sub(c1, t1))
         w += 1
     }
 }
 
--- In-place NTT^-1 (Algorithm 10), with the final 128^-1 scaling.
+-- In-place NTT^-1 (Algorithm 10), with the final 128^-1 scaling folded
+-- into the last pair of layers. The zeta of group g in the layer of length
+-- len is zetas[256 / len - 1 - g] (Algorithm 10's decreasing i).
 task kk_ntt_inverse(f: List<int>, off: int, zetas: List<int>) -> void {
-    pilot mut i = 127
-    -- len = 2 first: within each entry.
-    pilot mut w = off
-    repeat while w < off + 64 {
-        pilot zeta = zetas[i]
-        i -= 1
-        pilot x = f[w]
+    -- len = 2 first: within each entry (zetas 127 down to 64).
+    pilot mut w = 0
+    repeat while w < 64 {
+        pilot zeta = zetas[127 - w]
+        pilot x = f[off + w]
         pilot c0 = x & KK_SLOT
         pilot c1 = (x >> 16) & KK_SLOT
         pilot c2 = (x >> 32) & KK_SLOT
         pilot c3 = x >> 48
-        f[w] = kk_pack4(kk_q_add(c0, c2), kk_q_add(c1, c3), kk_q_mul(zeta, kk_q_sub(c2, c0)), kk_q_mul(zeta, kk_q_sub(c3, c1)))
+        f[off + w] = kk_pack4(kk_q_add(c0, c2), kk_q_add(c1, c3), kk_q_mul(zeta, kk_q_sub(c2, c0)), kk_q_mul(zeta, kk_q_sub(c3, c1)))
         w += 1
     }
-    pilot mut half = 1
-    repeat while half <= 32 {
-        pilot mut start = 0
-        repeat while start < 64 {
-            pilot zeta = zetas[i]
-            i -= 1
-            pilot mut j = off + start
-            pilot stop = off + start + half
-            repeat while j < stop {
-                pilot wa = f[j]
-                pilot wb = f[j + half]
-                pilot a0 = wa & KK_SLOT
-                pilot a1 = (wa >> 16) & KK_SLOT
-                pilot a2 = (wa >> 32) & KK_SLOT
-                pilot a3 = wa >> 48
-                pilot b0 = wb & KK_SLOT
-                pilot b1 = (wb >> 16) & KK_SLOT
-                pilot b2 = (wb >> 32) & KK_SLOT
-                pilot b3 = wb >> 48
-                f[j] = kk_pack4(kk_q_add(a0, b0), kk_q_add(a1, b1), kk_q_add(a2, b2), kk_q_add(a3, b3))
-                f[j + half] = kk_pack4(kk_q_mul(zeta, kk_q_sub(b0, a0)), kk_q_mul(zeta, kk_q_sub(b1, a1)), kk_q_mul(zeta, kk_q_sub(b2, a2)), kk_q_mul(zeta, kk_q_sub(b3, a3)))
+    pilot mut small = 1
+    repeat while small <= 16 {
+        pilot big = small << 1
+        -- inner layer len = 4 small, outer layer len = 4 big (coefficients)
+        pilot inner = 64 / small - 1
+        pilot outer = 64 / big - 1
+        -- After the last pair of layers every coefficient is scaled by
+        -- 128^-1 (Algorithm 10 line 14): fold it into that pass.
+        pilot mut scale = 1
+        if small == 16 { scale = KK_INV128 }
+        pilot mut g = 0
+        pilot mut start = off
+        repeat while start < off + 64 {
+            pilot zb0 = zetas[inner - 2 * g]
+            pilot zb1 = zetas[inner - 2 * g - 1]
+            pilot za = kk_q_mul(zetas[outer - g], scale)
+            pilot mut j = start
+            repeat while j < start + small {
+                pilot w0 = f[j]
+                pilot w1 = f[j + small]
+                pilot w2 = f[j + big]
+                pilot w3 = f[j + big + small]
+                pilot y0 = kk_p_addw(w0, w1)
+                pilot y1 = kk_p_mulz(kk_p_subw(w1, w0), zb0)
+                pilot y2 = kk_p_addw(w2, w3)
+                pilot y3 = kk_p_mulz(kk_p_subw(w3, w2), zb1)
+                f[j] = kk_p_mulz(kk_p_addw(y0, y2), scale)
+                f[j + small] = kk_p_mulz(kk_p_addw(y1, y3), scale)
+                f[j + big] = kk_p_mulz(kk_p_subw(y2, y0), za)
+                f[j + big + small] = kk_p_mulz(kk_p_subw(y3, y1), za)
                 j += 1
             }
-            start += 2 * half
+            start += 2 * big
+            g += 1
         }
-        half = half << 1
-    }
-    w = off
-    repeat while w < off + 64 {
-        pilot x = f[w]
-        f[w] = kk_pack4(kk_q_mul(x & KK_SLOT, KK_INV128), kk_q_mul((x >> 16) & KK_SLOT, KK_INV128), kk_q_mul((x >> 32) & KK_SLOT, KK_INV128), kk_q_mul(x >> 48, KK_INV128))
-        w += 1
+        small = small << 2
     }
 }
 
