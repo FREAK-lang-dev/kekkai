@@ -46,6 +46,8 @@ ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 # kekkai::core helpers that must compile to straight-line code. Their only
 # allowed conditional branch is the overflow trap of checked arithmetic.
+# [tests] entries that are not pass/fail tests (qual/bench.py runs them).
+NOT_TESTS = ("bench",)
 # module -> ([tests] binary that calls every helper, helpers). The mlkem
 # group is the straight-line arithmetic secrets go through (Barrett reduce
 # and divide, Compress_d); loops over public bounds are not listed.
@@ -175,6 +177,8 @@ def build(args, source, output, backend, opt, cwd):
 def check_tests(args, cfg, workdir, results, binaries):
     for name, rel in manifest_tests().items():
         if args.only and name not in args.only:
+            continue
+        if name in NOT_TESTS:
             continue
         exe = workdir / f"test_{name}"
         ok, bms, log = build(args, rel, exe, cfg["backend"], cfg["opt"], ROOT)
