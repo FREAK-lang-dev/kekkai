@@ -14,6 +14,8 @@ trusting for this):
   vectors/hmac-wycheproof.txt  <alg> <key> <msg> <tag> <1 valid / 0 invalid>
   vectors/pbkdf2.txt         <alg> <password> <salt> <iterations> <dk_len> <dk>
                              (ACVP PBKDF and Wycheproof PBKDF2 cases)
+  vectors/chacha20poly1305-wycheproof.txt
+                             <key> <nonce> <aad> <msg> <ct> <tag> <1 valid / 0 invalid>
                              (empty fields are -)
   vectors/fips203-keygen.txt <set> <d> <z> <ek> <dk>
   vectors/fips203-encap.txt  <set> <ek> <m> <c> <k>
@@ -73,6 +75,7 @@ WYCHEPROOF_PINS = {
     "pbkdf2_hmacsha256_test": "1bf37af2cefe40c829ee9ecebb3505bb6424be8824bc97aa3e1c2076e860d192",
     "pbkdf2_hmacsha384_test": "892613e78d38f1b81df77f1321a59a9fbf6d5c5d1c702126b9f709d7fd242483",
     "pbkdf2_hmacsha512_test": "6a764a448b7a283478340d58f5dc20455524e8589a935fb0d66fb851e997b1c8",
+    "chacha20_poly1305_test": "fe61d25f90e1bde4461d00eafe61049e5f29bd999f36b766df9cda90906ad53d",
 }
 HASH_NAMES = {"SHA3-224": "sha3-224", "SHA3-256": "sha3-256", "SHA3-384": "sha3-384",
               "SHA3-512": "sha3-512", "SHAKE-128": "shake128", "SHAKE-256": "shake256"}
@@ -176,14 +179,19 @@ def load_wycheproof(name, local):
 def wycheproof(local, report):
     def f(h):
         return h.lower() or "-"
-    hkdf, mac, pbkdf = [], [], []
+    hkdf, mac, pbkdf, aead = [], [], [], []
     for name in WYCHEPROOF_PINS:
         doc = load_wycheproof(name, local)
         alg = name.replace("_test", "").replace("_", "-")
         for g in doc["testGroups"]:
             for t in g["tests"]:
                 ok = {"valid": 1, "invalid": 0}[t["result"]]
-                if name.startswith("pbkdf2"):
+                if name.startswith("chacha20"):
+                    if ok and len(t["iv"]) != 24:
+                        sys.exit("a valid ChaCha20-Poly1305 case with a non-96-bit nonce")
+                    aead.append(f"{f(t['key'])} {f(t['iv'])} {f(t['aad'])} {f(t['msg'])} "
+                                f"{f(t['ct'])} {f(t['tag'])} {ok}")
+                elif name.startswith("pbkdf2"):
                     assert ok == 1, name
                     alg = "pbkdf2-sha" + name[len("pbkdf2_hmacsha"):].replace("_test", "")
                     pbkdf.append(f"{alg} {f(t['password'])} {f(t['salt'])} {t['iterationCount']} "
@@ -194,8 +202,9 @@ def wycheproof(local, report):
                     mac.append(f"{alg} {f(t['key'])} {f(t['msg'])} {f(t['tag'])} {ok}")
     (ROOT / "vectors" / "hkdf-wycheproof.txt").write_text("\n".join(hkdf) + "\n", encoding="ascii")
     (ROOT / "vectors" / "hmac-wycheproof.txt").write_text("\n".join(mac) + "\n", encoding="ascii")
+    (ROOT / "vectors" / "chacha20poly1305-wycheproof.txt").write_text("\n".join(aead) + "\n", encoding="ascii")
     report.append(f"Wycheproof: {len(hkdf)} HKDF cases, {len(mac)} HMAC cases, "
-                  f"{len(pbkdf)} PBKDF2 cases")
+                  f"{len(pbkdf)} PBKDF2 cases, {len(aead)} ChaCha20-Poly1305 cases")
     return pbkdf
 
 
