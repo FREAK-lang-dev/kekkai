@@ -290,7 +290,7 @@ task kk_argon2id(password: ByteBuffer, salt: ByteBuffer, secret: ByteBuffer, ad:
                     pilot mut ref_lane = j2 % lanes
                     if pass == 0 and s == 0 { ref_lane = lane }
                     pilot same = ref_lane == lane
-                    -- The reference area (§3.4.1.2) and the position in it.
+                    -- The reference area (§3.4.2) and the position in it.
                     pilot mut area = 0
                     pilot mut first = 0
                     if i == 0 { first = 1 }
