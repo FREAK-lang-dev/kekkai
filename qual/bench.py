@@ -81,6 +81,12 @@ def reference_numbers():
         sealed = ck.encrypt(cn, mib, ca)
         refs["chacha20-poly1305-seal/MiB"] = {"pyca/cryptography (C)": timed(lambda: ck.encrypt(cn, mib, ca), 8)}
         refs["chacha20-poly1305-open/MiB"] = {"pyca/cryptography (C)": timed(lambda: ck.decrypt(cn, sealed, ca), 8)}
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        gk = AESGCM(bytes((i * 131 + 5) & 255 for i in range(32)))
+        gsealed = gk.encrypt(cn, mib, ca)
+        # OpenSSL uses AES-NI and PCLMULQDQ here where the CPU has them.
+        refs["aes-256-gcm-seal/MiB"] = {"pyca/cryptography (C)": timed(lambda: gk.encrypt(cn, mib, ca), 8)}
+        refs["aes-256-gcm-open/MiB"] = {"pyca/cryptography (C)": timed(lambda: gk.decrypt(cn, gsealed, ca), 8)}
     except ImportError:
         pass
     try:
