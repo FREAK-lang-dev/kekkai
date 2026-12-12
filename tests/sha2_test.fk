@@ -1,0 +1,260 @@
+-- SHA-224/256/384/512 (FIPS 180-4), Slice 3 exit gate (implementation plan §5):
+--   * NIST ACVP AFT vectors (vectors/fips180-acvp.txt, pinned in
+--     docs/standards.md): every byte-oriented case for all four functions.
+--   * Literal digests for the empty message, "abc" and messages one byte
+--     either side of each padding and block boundary, taken from an
+--     independent implementation (CPython hashlib / OpenSSL), never from
+--     Kekkai.
+--   * Incremental absorption equals one-shot, for every chunk size around
+--     the block.
+--   * Every refusal: bad sizes, wrong phase, failed buffers, damaged states.
+-- The randomized comparison against independent implementations is
+-- qual/ref/differential.py.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::core::{kk_hex, kk_unhex}
+use self::sha2::{kk_sha2, kk_sha2_init, kk_sha2_absorb, kk_sha2_absorb_range, kk_sha2_final, kk_sha2_wipe, kk_sha256, kk_sha512}
+
+-- The test message pattern: byte i is (7i + 3) mod 256.
+task pattern(n: int) -> ByteBuffer {
+    pilot b = ByteBuffer::with_capacity(n + 1)
+    pilot mut i = 0
+    repeat while i < n {
+        b.write_byte((i * 7 + 3) & 255)
+        i += 1
+    }
+    give back b
+}
+
+task sha2_hex(bits: int, data: ByteBuffer) -> word {
+    pilot out = ByteBuffer::new()
+    test_assert("sha2 one-shot", kk_sha2(bits, data, out))
+    pilot h = kk_hex(out)
+    out.release()
+    give back h
+}
+
+task literal_checks() -> void {
+    pilot empty = ByteBuffer::new()
+    test_assert_word("sha224('')", "d14a028c2a3a2bc9476102bb288234c415a2b01f828ea62ac5b3e42f", sha2_hex(224, empty))
+    test_assert_word("sha256('')", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", sha2_hex(256, empty))
+    test_assert_word("sha384('')", "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b", sha2_hex(384, empty))
+    test_assert_word("sha512('')", "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e", sha2_hex(512, empty))
+    empty.release()
+    pilot abc = ByteBuffer::new()
+    abc.write_word("abc")
+    test_assert_word("sha224('abc')", "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7", sha2_hex(224, abc))
+    test_assert_word("sha256('abc')", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", sha2_hex(256, abc))
+    test_assert_word("sha384('abc')", "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7", sha2_hex(384, abc))
+    test_assert_word("sha512('abc')", "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f", sha2_hex(512, abc))
+    abc.release()
+
+    -- Padding needs one block or two: 55/56 bytes for SHA-256 (block 64,
+    -- length field 8), 111/112 for SHA-512 (block 128, field 16); then one
+    -- byte either side of the block.
+    pilot n256: List<int> = [55, 56, 63, 64, 65, 119]
+    pilot d256: List<word> = ["e7313d333c272e639f790978283f9eb392e843d0f29b7016828bb1daa4aac70b", "4324d65f3c103567f5589c710bc08f8523f929a9272e3af36fc968e52abc6c27", "81c80242132f230c3bd41b3e63bbcff16107339549214a99614ff26664625055", "39e3d7b6b5d075d37d053ad89b24b41bef4f3c29760c84447cab3f3be1882241", "aacca6ff74fdbb296d165a45cecfa04e5127bc008770fbbdd48006f2d2fae95e", "9ce7368e4daf32341631b492e80359dc9f594b48453cd0dd5bf0b19279cc177e"]
+    pilot mut i = 0
+    repeat while i < n256.length() {
+        pilot p = pattern(n256[i])
+        test_assert_word("sha256 " + n256[i].to_word(), d256[i], sha2_hex(256, p))
+        p.release()
+        i += 1
+    }
+    pilot n512: List<int> = [111, 112, 127, 128, 129, 239]
+    pilot d512: List<word> = ["68cffa6d0d76f309c9ce0d35280939f8e25990c43b7b086ccdf709be35b07d4ddba599541ff2b1c19d34ea49aeafb9659adb7ac3c0b078bb30a22d57fc6687ef", "d0865c524d1dddf7c23b799c413f5adcd7caefd3f66a9b49750ec81066012c25a8bcf94ddea6dc525691673097ca40e0101e897fc97218cfdb0704084e2bef4b", "e0b6a20f1c0c88970a9340152cd5a1c1ecf3d3b8de55102741879438079473540133b812706e5dbec322c8c9523b6fc8c6d16ee626e87ad5fe3d2916afedc369", "99b16f17aa0b969a5b8f08f367719d516e330ccd2660b6f0688ec031dbc783de50a1cd185a2568dba75070a2403d17d4741d163578515dfd2ff756ddfe4d47b1", "a1556e29185778aa5991e34b8884c840d589f0fbb4b8ed590e51e9ac4eb03a008125000db2671f8fe7f485b59a77b518670078ecb41a54b4cd02a7f1d2ca4c6d", "18ee83f30261c3c645d52aee6a209105b25bba39d33845ef48984cc238e4f21661fb7bd7dd4336f71c40fe87d95e5115d6c7be52e0d3e7e7877d24500b5b58df"]
+    i = 0
+    repeat while i < n512.length() {
+        pilot p = pattern(n512[i])
+        test_assert_word("sha512 " + n512[i].to_word(), d512[i], sha2_hex(512, p))
+        p.release()
+        i += 1
+    }
+    pilot p1000 = pattern(1000)
+    test_assert_word("sha224 1000", "23729dacbd480285c5c68439e2fe22ca5611a63cd6c14d2ec5ae2c85", sha2_hex(224, p1000))
+    test_assert_word("sha384 1000", "94c38db521ca733b8904c2d14b6e82d33dcfcc26e1318c579dbee1fc2f472019034e792263b9d46e90e700de2f6e7e91", sha2_hex(384, p1000))
+    p1000.release()
+}
+
+-- Every case in a vector file (format: docs/standards.md). Returns how many ran.
+task acvp_checks(path: word) -> int {
+    pilot text = fs::read(path)
+    test_assert("vector file read: " + path, text.byte_length() > 0)
+    pilot lines = text.split("\n")
+    pilot mut count = 0
+    for each line in lines {
+        if line == "" { continue }
+        pilot f = line.split(" ")
+        test_assert_int("vector fields", 3, f.length())
+        pilot alg = f[0]
+        pilot msg = ByteBuffer::new()
+        if f[1] != "-" { test_assert("vector msg hex", kk_unhex(f[1], msg)) }
+        pilot mut answer = ""
+        if alg == "sha224" { answer = sha2_hex(224, msg) }
+        else if alg == "sha256" { answer = sha2_hex(256, msg) }
+        else if alg == "sha384" { answer = sha2_hex(384, msg) }
+        else if alg == "sha512" { answer = sha2_hex(512, msg) }
+        else { test_assert("known algorithm " + alg, false) }
+        if answer != f[2] {
+            say "ACVP mismatch: " + alg + " len " + msg.length().to_word()
+            test_assert_word("acvp " + alg, f[2], answer)
+        }
+        msg.release()
+        count += 1
+    }
+    give back count
+}
+
+-- Absorb data in ranges of `chunk` bytes, then finish.
+task sha2_chunked_hex(bits: int, data: ByteBuffer, chunk: int) -> word {
+    pilot st = kk_sha2_init(bits)
+    pilot mut at = 0
+    repeat while at < data.length() {
+        pilot mut take = chunk
+        if take > data.length() - at { take = data.length() - at }
+        test_assert("absorb chunk", kk_sha2_absorb_range(st, data, at, take))
+        at += take
+    }
+    pilot out = ByteBuffer::new()
+    test_assert("final", kk_sha2_final(st, out))
+    pilot h = kk_hex(out)
+    out.release()
+    give back h
+}
+
+task incremental_checks() -> void {
+    pilot sizes: List<int> = [224, 256, 384, 512]
+    for each bits in sizes {
+        pilot mut block = 64
+        if bits > 256 { block = 128 }
+        pilot field = block >> 3
+        pilot lengths: List<int> = [0, 1, 9, block - field - 1, block - field, block - 1, block, block + 1, 2 * block + 3, 3 * block]
+        for each len in lengths {
+            pilot data = pattern(len)
+            pilot whole = sha2_hex(bits, data)
+            pilot chunks: List<int> = [1, 3, 8, 13, block - 1, block, block + 1]
+            for each c in chunks {
+                test_assert_word("sha" + bits.to_word() + " len " + len.to_word() + " chunk " + c.to_word(), whole, sha2_chunked_hex(bits, data, c))
+            }
+            -- ByteBuffer absorb in two pieces equals one-shot too.
+            pilot st = kk_sha2_init(bits)
+            pilot half = len / 2
+            pilot mut d = data
+            pilot first = d.slice(0, half)
+            pilot second = d.slice(half, len - half)
+            test_assert("absorb first", kk_sha2_absorb(st, first))
+            test_assert("absorb second", kk_sha2_absorb(st, second))
+            pilot out = ByteBuffer::new()
+            test_assert("final two-piece", kk_sha2_final(st, out))
+            test_assert_word("two-piece", whole, kk_hex(out))
+            test_assert_int("input left at position 0", 0, first.position())
+            out.release()
+            first.release()
+            second.release()
+            data.release()
+        }
+    }
+    -- The digest is appended after what out already holds.
+    pilot abc = ByteBuffer::new()
+    abc.write_word("abc")
+    pilot out = ByteBuffer::new()
+    out.write_byte(0xEE)
+    test_assert("append", kk_sha256(abc, out))
+    test_assert_word("appended after existing byte", "eeba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", kk_hex(out))
+    out.release()
+    abc.release()
+}
+
+task refusal_checks() -> void {
+    pilot data = pattern(10)
+    pilot out = ByteBuffer::new()
+    test_assert("sha2-255 refused", not kk_sha2(255, data, out))
+    test_assert("sha2-0 refused", not kk_sha2(0, data, out))
+    test_assert_int("refusals wrote nothing", 0, out.length())
+    pilot bad = kk_sha2_init(300)
+    test_assert_int("bad init is empty", 0, bad.length())
+    test_assert("absorb into bad init refused", not kk_sha2_absorb(bad, data))
+    test_assert("final of bad init refused", not kk_sha2_final(bad, out))
+    pilot st = kk_sha2_init(256)
+    test_assert("sha256 final", kk_sha2_final(st, out))
+    test_assert("final twice refused", not kk_sha2_final(st, out))
+    test_assert("absorb after final refused", not kk_sha2_absorb(st, data))
+    out.clear()
+    -- Ranges outside a buffer are refused and leave the state alone.
+    pilot rs = kk_sha2_init(512)
+    test_assert("range past end refused", not kk_sha2_absorb_range(rs, data, 6, 5))
+    test_assert("range start past end refused", not kk_sha2_absorb_range(rs, data, 11, 0))
+    test_assert("negative range start refused", not kk_sha2_absorb_range(rs, data, 0 - 1, 2))
+    test_assert("negative range count refused", not kk_sha2_absorb_range(rs, data, 2, 0 - 1))
+    test_assert("empty range at end", kk_sha2_absorb_range(rs, data, 10, 0))
+    test_assert("final after refused ranges", kk_sha2_final(rs, out))
+    pilot empty = ByteBuffer::new()
+    test_assert_word("refused ranges left the state alone", sha2_hex(512, empty), kk_hex(out))
+    out.clear()
+    -- Damaged metadata is refused instead of indexing out of range.
+    pilot dmg = kk_sha2_init(256)
+    dmg[24] = 0 - 1
+    test_assert("negative position refused", not kk_sha2_absorb(dmg, data))
+    dmg[24] = 64
+    test_assert("position = block refused", not kk_sha2_absorb(dmg, data))
+    dmg[24] = 0
+    dmg[26] = 257
+    test_assert("unknown size refused", not kk_sha2_absorb(dmg, data))
+    dmg[26] = 256
+    dmg[27] = 1
+    test_assert("unknown phase refused", not kk_sha2_absorb(dmg, data))
+    dmg[27] = 0
+    dmg[25] = 0 - 5
+    test_assert("negative length refused", not kk_sha2_absorb(dmg, data))
+    dmg[25] = 0
+    dmg[28] = 0
+    test_assert("missing tag refused", not kk_sha2_absorb(dmg, data))
+    dmg[28] = 0x4B4B5348
+    test_assert("repaired state absorbs", kk_sha2_absorb(dmg, data))
+    test_assert("repaired state finishes", kk_sha2_final(dmg, out))
+    test_assert_word("repaired state hashes", sha2_hex(256, data), kk_hex(out))
+    out.clear()
+    -- A message past 2^61 - 1 bytes is refused (the counter is close).
+    pilot big = kk_sha2_init(384)
+    big[25] = 0x1FFFFFFFFFFFFFFF - 4
+    test_assert("message past the limit refused", not kk_sha2_absorb(big, data))
+    test_assert("up to the limit fine", kk_sha2_absorb_range(big, data, 0, 4))
+    -- A list that isn't a SHA-2 state is refused.
+    pilot notstate: List<int> = [1, 2, 3]
+    test_assert("not a state refused", not kk_sha2_absorb(notstate, data))
+    -- Failed buffers are refused.
+    pilot mut broken = ByteBuffer::new()
+    broken.seek(5)
+    test_assert("failed input refused", not kk_sha256(broken, out))
+    test_assert("failed output refused", not kk_sha512(data, broken))
+    pilot fs2 = kk_sha2_init(224)
+    test_assert("failed output refused at final", not kk_sha2_final(fs2, broken))
+    test_assert("state still live after refused final", kk_sha2_final(fs2, out))
+    -- Wipe ends the state.
+    pilot w = kk_sha2_init(512)
+    test_assert("absorb", kk_sha2_absorb(w, data))
+    kk_sha2_wipe(w)
+    test_assert("absorb after wipe refused", not kk_sha2_absorb(w, data))
+    pilot mut nonzero = 0
+    for each v in w { if v != 0 and v != 2 { nonzero += 1 } }
+    test_assert_int("wipe zeroed the state", 0, nonzero)
+    data.release()
+    out.release()
+    empty.release()
+    broken.release()
+}
+
+task main() {
+    -- qual/ref/differential.py points this at its own randomized file.
+    pilot diff_file = process::env("KEKKAI_FIPS180_FILE")
+    if diff_file != "" {
+        pilot cases = acvp_checks(diff_file)
+        say "kekkai sha2 differential: " + cases.to_word() + " cases agree"
+        give back
+    }
+    literal_checks()
+    incremental_checks()
+    refusal_checks()
+    pilot n = acvp_checks("vectors/fips180-acvp.txt")
+    test_assert("all ACVP byte cases ran", n == 1747)
+    say "kekkai sha2: ok (" + n.to_word() + " ACVP cases)"
+}
