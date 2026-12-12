@@ -93,15 +93,16 @@ task kk_pbkdf2_copy(dst: List<int>, src: List<int>, from: int, n: int) -> void {
 
 -- F(P, S, c, i) of RFC 8018 §5.2 step 3, xored into the words of acc.
 -- hm is the HMAC state keyed with the password (inner hash value at 0..7,
--- outer at 32..39); U_1 comes from a copy of it, U_2 .. U_c from two
--- compressions each, straight from the keyed hash values.
-task kk_pbkdf2_block(bits: int, hm: List<int>, salt: ByteBuffer, iterations: int, index: int, acc: List<int>, buf: ByteBuffer) -> void {
+-- outer at 32..39) and hs the same state with the salt already absorbed;
+-- U_1 comes from a copy of hs (the salt is hashed once per call, not once
+-- per block), U_2 .. U_c from two compressions each, straight from the
+-- keyed hash values.
+task kk_pbkdf2_block(bits: int, hm: List<int>, hs: List<int>, iterations: int, index: int, acc: List<int>, buf: ByteBuffer) -> void {
     pilot nw = kk_pbkdf2_words(bits)
     -- U_1 = PRF(P, S || INT(i)).
     pilot st: List<int> = []
-    st.reserve(hm.length())
-    for each v in hm { st.push(v) }
-    kk_hmac_absorb(st, salt)
+    st.reserve(hs.length())
+    for each v in hs { st.push(v) }
     pilot mut ib = ByteBuffer::with_capacity(4)
     ib.write_byte((index >> 24) & 255)
     ib.write_byte((index >> 16) & 255)
@@ -182,12 +183,16 @@ task kk_pbkdf2(bits: int, password: ByteBuffer, salt: ByteBuffer, iterations: in
     pilot mut o = out
     if o.capacity() - o.length() < n { o.reserve(o.length() + n) }
     pilot hm = kk_hmac_init(bits, password)
+    pilot hs: List<int> = []
+    hs.reserve(hm.length())
+    for each v in hm { hs.push(v) }
+    kk_hmac_absorb(hs, salt)
     pilot acc: List<int> = [0, 0, 0, 0, 0, 0, 0, 0]
     pilot mut buf = kk_secret_buffer(128)
     pilot mut made = 0
     pilot mut index = 1
     repeat while made < n {
-        kk_pbkdf2_block(bits, hm, salt, iterations, index, acc, buf)
+        kk_pbkdf2_block(bits, hm, hs, iterations, index, acc, buf)
         pilot mut take = hl
         if take > n - made { take = n - made }
         -- T_i big-endian, cut to take bytes.
@@ -206,10 +211,11 @@ task kk_pbkdf2(bits: int, password: ByteBuffer, salt: ByteBuffer, iterations: in
         index += 1
     }
     kk_hmac_wipe(hm)
+    kk_hmac_wipe(hs)
     kk_wipe_list(acc)
     kk_wipe_bytes(buf)
     buf.release()
-    -- n == 0 never absorbs the salt; leave it at position 0 all the same.
+    -- Leave the salt at position 0 whatever happened above.
     pilot mut sa = salt
     sa.seek(0)
     give back o.status() == 0
