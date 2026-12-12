@@ -20,6 +20,9 @@ aead     Random keys, nonces, aad and messages (lengths around the 16- and
          64-byte blocks) sealed by pyca/cryptography (OpenSSL) and
          PyCryptodome; Kekkai opens and re-seals every case and refuses a
          changed tag for every case (tests/aead_test.fk, KEKKAI_AEAD_FILE).
+gcm      The same for AES-GCM: random 16-, 24- or 32-byte keys, 12-byte
+         nonces, against pyca/cryptography and PyCryptodome
+         (tests/gcm_test.fk, KEKKAI_GCM_FILE).
 mlkem    Random d, z, m per case for ML-KEM-512/768/1024. Expected answers
          come from kyber-py (pure Python, written from FIPS 203) and are
          cross-checked against pyca/cryptography (OpenSSL / AWS-LC) where it
@@ -38,6 +41,7 @@ The seed is printed and recorded so any run can be replayed:
     python3 -I qual/ref/differential.py mlkem --freak /path/to/freak --cases 300
     python3 -I qual/ref/differential.py sha2 --freak /path/to/freak --cases 1200
     python3 -I qual/ref/differential.py aead --freak /path/to/freak --cases 600
+    python3 -I qual/ref/differential.py gcm --freak /path/to/freak --cases 600
 """
 import argparse
 import hashlib
@@ -239,10 +243,10 @@ def sha2(args):
     return 0 if verdict == "PASS" else 1
 
 
-def aead(args):
+def aead(args, gcm=False):
     try:
-        from Crypto.Cipher import ChaCha20_Poly1305
-        from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+        from Crypto.Cipher import AES, ChaCha20_Poly1305
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM, ChaCha20Poly1305
     except ImportError:
         sys.exit("not testable: PyCryptodome and pyca/cryptography are needed")
     seed = args.seed if args.seed is not None else random.SystemRandom().randrange(2**32)
@@ -255,12 +259,16 @@ def aead(args):
 
     lines, bad = [], []
     for _ in range(args.cases):
-        key = bytes(rng.getrandbits(8) for _ in range(32))
+        key = bytes(rng.getrandbits(8) for _ in range(rng.choice((16, 24, 32)) if gcm else 32))
         nonce = bytes(rng.getrandbits(8) for _ in range(12))
         aad = bytes(rng.getrandbits(8) for _ in range(length(100)))
         msg = bytes(rng.getrandbits(8) for _ in range(length(2000)))
-        a = ChaCha20Poly1305(key).encrypt(nonce, msg, aad)
-        c = ChaCha20_Poly1305.new(key=key, nonce=nonce)
+        if gcm:
+            a = AESGCM(key).encrypt(nonce, msg, aad)
+            c = AES.new(key, AES.MODE_GCM, nonce=nonce)
+        else:
+            a = ChaCha20Poly1305(key).encrypt(nonce, msg, aad)
+            c = ChaCha20_Poly1305.new(key=key, nonce=nonce)
         c.update(aad)
         ct, tag = c.encrypt_and_digest(msg)
         if a != ct + tag:
@@ -275,15 +283,17 @@ def aead(args):
               "backend": args.backend, "opt": args.opt}
     if bad:
         print(json.dumps(report, indent=2))
-        sys.exit("the references disagree: investigate against RFC 8439 before anything else")
+        sys.exit("the references disagree: investigate against "
+                 + ("SP 800-38D" if gcm else "RFC 8439") + " before anything else")
+    name, env = ("gcm", "KEKKAI_GCM_FILE") if gcm else ("aead", "KEKKAI_AEAD_FILE")
     with tempfile.TemporaryDirectory(prefix="kekkai-diff-") as tmp:
-        vec = Path(tmp) / "aead-diff.txt"
+        vec = Path(tmp) / f"{name}-diff.txt"
         vec.write_text("\n".join(lines) + "\n", encoding="ascii")
-        exe = Path(tmp) / "aead_test"
-        build(args.freak, "tests/aead_test.fk", args.backend, args.opt, exe)
+        exe = Path(tmp) / f"{name}_test"
+        build(args.freak, f"tests/{name}_test.fk", args.backend, args.opt, exe)
         p = subprocess.run([str(exe)], cwd=ROOT, capture_output=True, text=True,
-                           env=dict(os.environ, KEKKAI_AEAD_FILE=str(vec)))
-    want = f"kekkai aead differential: {len(lines)} cases agree"
+                           env=dict(os.environ, **{env: str(vec)}))
+    want = f"kekkai {name} differential: {len(lines)} cases agree"
     report["kekkai_exit"] = p.returncode
     report["kekkai_output"] = (p.stdout + p.stderr)[-2000:]
     report["verdict"] = "PASS" if p.returncode == 0 and want in p.stdout else "FAIL"
@@ -391,9 +401,17 @@ def main():
     e.add_argument("--seed", type=int)
     e.add_argument("--backend", default="llvm", choices=("llvm", "c"))
     e.add_argument("--opt", type=int, default=2)
+    g = sub.add_parser("gcm", help="AES-GCM against pyca + PyCryptodome")
+    g.add_argument("--freak", required=True)
+    g.add_argument("--cases", type=int, default=600)
+    g.add_argument("--seed", type=int)
+    g.add_argument("--backend", default="llvm", choices=("llvm", "c"))
+    g.add_argument("--opt", type=int, default=2)
     args = ap.parse_args()
     if args.mode == "aead":
         return aead(args)
+    if args.mode == "gcm":
+        return aead(args, gcm=True)
     if args.mode == "sha2":
         return sha2(args)
     if args.mode == "fips202":
