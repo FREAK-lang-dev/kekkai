@@ -16,6 +16,10 @@ sha2     Random messages, keys, salts, infos and lengths for SHA-224/256/
          (KEKKAI_FIPS180_FILE, KEKKAI_FIPS198_FILE, KEKKAI_HKDF_FILE), and
          PBKDF2 from hashlib.pbkdf2_hmac and PyCryptodome through
          tests/pbkdf2_test.fk (KEKKAI_PBKDF2_FILE).
+aead     Random keys, nonces, aad and messages (lengths around the 16- and
+         64-byte blocks) sealed by pyca/cryptography (OpenSSL) and
+         PyCryptodome; Kekkai opens and re-seals every case and refuses a
+         changed tag for every case (tests/aead_test.fk, KEKKAI_AEAD_FILE).
 mlkem    Random d, z, m per case for ML-KEM-512/768/1024. Expected answers
          come from kyber-py (pure Python, written from FIPS 203) and are
          cross-checked against pyca/cryptography (OpenSSL / AWS-LC) where it
@@ -33,6 +37,7 @@ The seed is printed and recorded so any run can be replayed:
     python3 -I qual/ref/differential.py fips202 --freak ... --seed 1234 --backend c --opt 3
     python3 -I qual/ref/differential.py mlkem --freak /path/to/freak --cases 300
     python3 -I qual/ref/differential.py sha2 --freak /path/to/freak --cases 1200
+    python3 -I qual/ref/differential.py aead --freak /path/to/freak --cases 600
 """
 import argparse
 import hashlib
@@ -234,6 +239,58 @@ def sha2(args):
     return 0 if verdict == "PASS" else 1
 
 
+def aead(args):
+    try:
+        from Crypto.Cipher import ChaCha20_Poly1305
+        from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+    except ImportError:
+        sys.exit("not testable: PyCryptodome and pyca/cryptography are needed")
+    seed = args.seed if args.seed is not None else random.SystemRandom().randrange(2**32)
+    rng = random.Random(seed)
+
+    def length(top):
+        if rng.random() < 0.6:
+            return max(0, rng.choice((16, 64)) * rng.randint(0, 4) + rng.randint(-2, 2))
+        return rng.randint(0, top)
+
+    lines, bad = [], []
+    for _ in range(args.cases):
+        key = bytes(rng.getrandbits(8) for _ in range(32))
+        nonce = bytes(rng.getrandbits(8) for _ in range(12))
+        aad = bytes(rng.getrandbits(8) for _ in range(length(100)))
+        msg = bytes(rng.getrandbits(8) for _ in range(length(2000)))
+        a = ChaCha20Poly1305(key).encrypt(nonce, msg, aad)
+        c = ChaCha20_Poly1305.new(key=key, nonce=nonce)
+        c.update(aad)
+        ct, tag = c.encrypt_and_digest(msg)
+        if a != ct + tag:
+            bad.append({"key": key.hex(), "nonce": nonce.hex(), "aad": aad.hex(), "msg": msg.hex()})
+            continue
+        f = lambda b: b.hex() or "-"
+        lines.append(f"{f(key)} {f(nonce)} {f(aad)} {f(msg)} {f(ct)} {tag.hex()} 1")
+        flip = bytearray(tag)
+        flip[rng.randrange(16)] ^= 1 << rng.randrange(8)
+        lines.append(f"{f(key)} {f(nonce)} {f(aad)} {f(msg)} {f(ct)} {bytes(flip).hex()} 0")
+    report = {"seed": seed, "cases": len(lines), "reference_disagreements": bad,
+              "backend": args.backend, "opt": args.opt}
+    if bad:
+        print(json.dumps(report, indent=2))
+        sys.exit("the references disagree: investigate against RFC 8439 before anything else")
+    with tempfile.TemporaryDirectory(prefix="kekkai-diff-") as tmp:
+        vec = Path(tmp) / "aead-diff.txt"
+        vec.write_text("\n".join(lines) + "\n", encoding="ascii")
+        exe = Path(tmp) / "aead_test"
+        build(args.freak, "tests/aead_test.fk", args.backend, args.opt, exe)
+        p = subprocess.run([str(exe)], cwd=ROOT, capture_output=True, text=True,
+                           env=dict(os.environ, KEKKAI_AEAD_FILE=str(vec)))
+    want = f"kekkai aead differential: {len(lines)} cases agree"
+    report["kekkai_exit"] = p.returncode
+    report["kekkai_output"] = (p.stdout + p.stderr)[-2000:]
+    report["verdict"] = "PASS" if p.returncode == 0 and want in p.stdout else "FAIL"
+    print(json.dumps(report, indent=2))
+    return 0 if report["verdict"] == "PASS" else 1
+
+
 def mlkem_reference(level, d, z, m, flip_at):
     """One case's expected values, plus which references vouched for them."""
     from kyber_py import ml_kem
@@ -328,7 +385,15 @@ def main():
     h.add_argument("--seed", type=int)
     h.add_argument("--backend", default="llvm", choices=("llvm", "c"))
     h.add_argument("--opt", type=int, default=2)
+    e = sub.add_parser("aead", help="ChaCha20-Poly1305 against pyca + PyCryptodome")
+    e.add_argument("--freak", required=True)
+    e.add_argument("--cases", type=int, default=600)
+    e.add_argument("--seed", type=int)
+    e.add_argument("--backend", default="llvm", choices=("llvm", "c"))
+    e.add_argument("--opt", type=int, default=2)
     args = ap.parse_args()
+    if args.mode == "aead":
+        return aead(args)
     if args.mode == "sha2":
         return sha2(args)
     if args.mode == "fips202":
