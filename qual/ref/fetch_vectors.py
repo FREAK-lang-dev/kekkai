@@ -10,6 +10,9 @@ trusting for this):
   vectors/fips202-acvp.txt   <alg> <out_bytes> <msg_hex or -> <digest_hex>
   vectors/fips180-acvp.txt   <alg> <msg_hex or -> <digest_hex>
   vectors/fips198-acvp.txt   <alg> <key_hex> <msg_hex or -> <mac_hex (may be truncated)>
+  vectors/hkdf-wycheproof.txt  <alg> <ikm> <salt> <info> <size> <okm> <1 valid / 0 invalid>
+  vectors/hmac-wycheproof.txt  <alg> <key> <msg> <tag> <1 valid / 0 invalid>
+                             (empty fields are -)
   vectors/fips203-keygen.txt <set> <d> <z> <ek> <dk>
   vectors/fips203-encap.txt  <set> <ek> <m> <c> <k>
   vectors/fips203-decap.txt  <set> <dk> <c> <k>
@@ -50,6 +53,19 @@ PINS = {
     "HMAC-SHA2-512-1.0": "7ec25d51a11b12531c92e8b8e21bc5317546e1ce931e2a670db2573bd5664fbf",
     "ML-KEM-keyGen-FIPS203": "1708c2d54d17a53577cd56694c002ef7a6687baaf05d567a077fee770a56d713",
     "ML-KEM-encapDecap-FIPS203": "42d4cf0816c9998fd43259ffd28773944be096a94dff2140346fa3f6de75f055",
+}
+# Wycheproof (C2SP/wycheproof) for HKDF, whose NIST KDA sets need the SP
+# 800-56C fixed-info builder, and for HMAC verification (invalid tags).
+WYCHEPROOF_COMMIT = "c0cfeee0654850a5f407628a00381e6e685227cd"
+WYCHEPROOF_BASE = f"https://raw.githubusercontent.com/C2SP/wycheproof/{WYCHEPROOF_COMMIT}/testvectors_v1"
+WYCHEPROOF_PINS = {
+    "hkdf_sha256_test": "bb2b462a38b251cb52a2aede706d6d4b62b26864f4e80c95497507ddb07c5f1e",
+    "hkdf_sha384_test": "69ff6ea3657bb9c1b8cdffbbb4e7832353d08fd15c0d9997b03f7a6b180e3678",
+    "hkdf_sha512_test": "bb9a21f4e86041caf5d7792b030349f8ff289087f195b2fbc0fc0afc39deca6f",
+    "hmac_sha224_test": "9b3a2470fe5bc8aa2d3e55f19772dc1f88fda897863ed4eaa4d8536c244c320b",
+    "hmac_sha256_test": "2d201cfa61d1bf95e6f5d07d96634b4a348b31e8eaa277ad7c8d09677b7a743f",
+    "hmac_sha384_test": "28b9776e979dd755d852ca471043ea6cedce8b15f7a28abdf6ea9efd982b43c0",
+    "hmac_sha512_test": "b6c90477bdb4a6fc8ee3d1f7b2c0b69a8dfffab34718abaa6cabd71cc2ba1207",
 }
 HASH_NAMES = {"SHA3-224": "sha3-224", "SHA3-256": "sha3-256", "SHA3-384": "sha3-384",
               "SHA3-512": "sha3-512", "SHAKE-128": "shake128", "SHAKE-256": "shake256"}
@@ -138,6 +154,37 @@ def fips198(local, report):
     (ROOT / "vectors" / "fips198-acvp.txt").write_text("\n".join(lines) + "\n", encoding="ascii")
 
 
+def load_wycheproof(name, local):
+    if local:
+        data = (Path(local) / f"{name}.json").read_bytes()
+    else:
+        with urllib.request.urlopen(f"{WYCHEPROOF_BASE}/{name}.json", timeout=120) as r:
+            data = r.read()
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != WYCHEPROOF_PINS[name]:
+        sys.exit(f"{name}: SHA-256 {digest} does not match the pin {WYCHEPROOF_PINS[name]}; refusing it")
+    return json.loads(data)
+
+
+def wycheproof(local, report):
+    def f(h):
+        return h.lower() or "-"
+    hkdf, mac = [], []
+    for name in WYCHEPROOF_PINS:
+        doc = load_wycheproof(name, local)
+        alg = name.replace("_test", "").replace("_", "-")
+        for g in doc["testGroups"]:
+            for t in g["tests"]:
+                ok = {"valid": 1, "invalid": 0}[t["result"]]
+                if name.startswith("hkdf"):
+                    hkdf.append(f"{alg} {f(t['ikm'])} {f(t['salt'])} {f(t['info'])} {t['size']} {f(t['okm'])} {ok}")
+                else:
+                    mac.append(f"{alg} {f(t['key'])} {f(t['msg'])} {f(t['tag'])} {ok}")
+    (ROOT / "vectors" / "hkdf-wycheproof.txt").write_text("\n".join(hkdf) + "\n", encoding="ascii")
+    (ROOT / "vectors" / "hmac-wycheproof.txt").write_text("\n".join(mac) + "\n", encoding="ascii")
+    report.append(f"Wycheproof: {len(hkdf)} HKDF cases, {len(mac)} HMAC cases")
+
+
 def fips203(local, report):
     keygen = [f"{g['parameterSet']} {t['d']} {t['z']} {t['ek']} {t['dk']}".lower().replace("ml-kem-", "")
               for g in load("ML-KEM-keyGen-FIPS203", local)["testGroups"] for t in g["tests"]]
@@ -165,12 +212,14 @@ def fips203(local, report):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--from", dest="local", help="local gen-val/json-files directory")
+    ap.add_argument("--wycheproof", help="local wycheproof testvectors_v1 directory")
     args = ap.parse_args()
     (ROOT / "vectors").mkdir(exist_ok=True)
     report = []
     fips202(args.local, report)
     fips180(args.local, report)
     fips198(args.local, report)
+    wycheproof(args.wycheproof, report)
     fips203(args.local, report)
     print("\n".join(report))
 
