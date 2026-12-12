@@ -1,6 +1,8 @@
 -- HMAC-SHA-2 (FIPS 198-1), Slice 3 exit gate (implementation plan §5):
 --   * NIST ACVP AFT vectors (vectors/fips198-acvp.txt, pinned in
 --     docs/standards.md): all 3900 cases, truncated tags included.
+--   * Wycheproof HMAC-SHA-2 (vectors/hmac-wycheproof.txt): valid tags
+--     verify, all modified tags are refused.
 --   * RFC 4231 test cases 1-7 for all four sizes (tags from CPython's
 --     hmac module, which match the RFC's printed values).
 --   * Incremental absorption equals one-shot; verify takes the right tag
@@ -80,13 +82,48 @@ task acvp_checks(path: word) -> int {
             say "ACVP mismatch: " + alg + " key " + key.length().to_word() + " msg " + msg.length().to_word()
             test_assert_word("acvp " + alg, want, computed)
         }
-        if want.byte_length() >= 32 {
+        if want.byte_length() >= 28 {
             pilot tag = unhex(want)
             test_assert("acvp verify " + alg, kk_hmac_verify(bits, key, msg, tag))
             tag.release()
         }
         key.release()
         msg.release()
+        count += 1
+    }
+    give back count
+}
+
+-- Wycheproof MAC cases: <alg> <key> <msg> <tag> <valid>. Valid tags verify
+-- (and equal the computed tag's prefix); every invalid one is refused.
+task wycheproof_checks(path: word) -> int {
+    pilot text = fs::read(path)
+    test_assert("vector file read: " + path, text.byte_length() > 0)
+    pilot lines = text.split("\n")
+    pilot mut count = 0
+    for each line in lines {
+        if line == "" { continue }
+        pilot f = line.split(" ")
+        test_assert_int("vector fields", 5, f.length())
+        pilot mut bits = 0
+        if f[0] == "hmac-sha224" { bits = 224 }
+        else if f[0] == "hmac-sha256" { bits = 256 }
+        else if f[0] == "hmac-sha384" { bits = 384 }
+        else if f[0] == "hmac-sha512" { bits = 512 }
+        else { test_assert("known algorithm " + f[0], false) }
+        pilot key = unhex(f[1])
+        pilot msg = unhex(f[2])
+        pilot tag = unhex(f[3])
+        pilot fine = kk_hmac_verify(bits, key, msg, tag)
+        if f[4] == "1" {
+            test_assert("wycheproof valid tag verifies: " + f[0] + " " + count.to_word(), fine)
+            test_assert_word("wycheproof tag", f[3], hmac_hex(bits, key, msg).substring(0, f[3].byte_length()))
+        } else {
+            test_assert("wycheproof invalid tag refused: " + f[0] + " " + count.to_word(), not fine)
+        }
+        key.release()
+        msg.release()
+        tag.release()
         count += 1
     }
     give back count
@@ -177,12 +214,12 @@ task tamper_checks() -> void {
         bad.release()
         i += 1
     }
-    -- Truncations: 16 .. 32 bytes verify, shorter are refused, longer too.
+    -- Truncations: 14 .. 32 bytes verify, shorter are refused, longer too.
     pilot mut t = tag
     pilot mut n = 0
     repeat while n <= 32 {
         pilot head = t.slice(0, n)
-        if n >= 16 {
+        if n >= 14 {
             test_assert("truncation " + n.to_word() + " verifies", kk_hmac_verify(256, key, msg, head))
         } else {
             test_assert("truncation " + n.to_word() + " refused", not kk_hmac_verify(256, key, msg, head))
@@ -276,5 +313,7 @@ task main() {
     refusal_checks()
     pilot n = acvp_checks("vectors/fips198-acvp.txt")
     test_assert("all ACVP cases ran", n == 3900)
-    say "kekkai hmac: ok (" + n.to_word() + " ACVP cases)"
+    pilot w = wycheproof_checks("vectors/hmac-wycheproof.txt")
+    test_assert("all Wycheproof cases ran", w == 694)
+    say "kekkai hmac: ok (" + n.to_word() + " ACVP, " + w.to_word() + " Wycheproof cases)"
 }
