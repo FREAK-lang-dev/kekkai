@@ -576,6 +576,8 @@ HEADER = """\
 -- Expanded keys are List<int>: (Nr + 1) round keys of eight words each.
 -- ===================================================================
 
+use self::core::{kk_secret_buffer, kk_wipe_bytes}
+
 shape KkPair {
     hi: int,
     lo: int,
@@ -628,23 +630,21 @@ def gen_ctr():
     ortho(E, q)
 
     def rk(B, r):
-        if r == "last":
-            base = "kl"
-        elif r == 0:
-            base = "kb"
-        else:
-            base = "kr"
-        return [f"sk[{base} + {i}]" for i in range(8)]
+        # Round keys come from a buffer copy, in order: one read_int each,
+        # one per statement (ark), where a list element would be three
+        # runtime calls (docs/audit L5).
+        return ["kbuf.read_int()"] * 8
 
     def loop(body):
-        E.lines.append(f"{ind}kr = kb + 8")
-        E.lines.append(f"{ind}repeat while kr < kl {{")
+        E.lines.append(f"{ind}kr = 1")
+        E.lines.append(f"{ind}repeat while kr < rounds {{")
         saved = E.indent
         E.indent = ind + "    "
         body(None)
-        E.lines.append(f"{E.indent}kr += 8")
+        E.lines.append(f"{E.indent}kr += 1")
         E.indent = saved
         E.lines.append(f"{ind}}}")
+    E.lines.append(f"{ind}kbuf.seek(0)")
     encrypt4(E, q, rk, loop)
     ortho(E, q)
     ks = []
@@ -662,8 +662,13 @@ def gen_ctr():
            "    pilot mut s = src",
            "    pilot mut o = dst",
            "    pilot ones = 0 - 1",
-           "    pilot kl = kb + 8 * rounds",
            "    pilot mut kr = 0",
+           "    -- The round keys, copied to a secret buffer for sequential reads.",
+           "    pilot kbuf = kk_secret_buffer(64 * (rounds + 1))",
+           "    repeat while kr < 8 * (rounds + 1) {",
+           "        kbuf.write_int(sk[kb + kr])",
+           "        kr += 1",
+           "    }",
            "    pilot mut cb = 0",
            "    pilot mut ctr = counter",
            "    pilot mut moved = 0"]
@@ -692,7 +697,7 @@ def gen_ctr():
             "    }",
             "    -- Don't leave keystream or state in the locals."]
     out += [f"    {n} = 0" for n in names]
-    out += ["    s.seek(0)", "}"]
+    out += ["    kk_wipe_bytes(kbuf)", "    kbuf.release()", "    s.seek(0)", "}"]
     return out
 
 
