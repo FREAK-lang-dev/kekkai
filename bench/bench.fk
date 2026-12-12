@@ -4,6 +4,9 @@
 -- them into per-operation figures. Inputs are fixed so runs compare.
 use self::core::{kk_secret_buffer, kk_wipe_bytes}
 use self::hash::{kk_sha3_256, kk_shake128}
+use self::sha2::{kk_sha256, kk_sha512}
+use self::hmac::{kk_hmac_sha256}
+use self::hkdf::{kk_hkdf}
 use self::mlkem::{kk_mlkem_keygen_derand, kk_mlkem_encaps_derand, kk_mlkem_decaps, kk_mlkem_dk_bytes}
 
 task filled(n: int, seed: int) -> ByteBuffer {
@@ -36,7 +39,46 @@ task bench_hash() -> void {
         out.release()
     }
     report("shake128/MiB", 8, t)
+    t = time::monotonic_ns()
+    repeat 8 times {
+        pilot out = ByteBuffer::new()
+        kk_sha256(data, out)
+        out.release()
+    }
+    report("sha256/MiB", 8, t)
+    t = time::monotonic_ns()
+    repeat 8 times {
+        pilot out = ByteBuffer::new()
+        kk_sha512(data, out)
+        out.release()
+    }
+    report("sha512/MiB", 8, t)
     data.release()
+}
+
+-- Short-message costs, where the per-call setup dominates.
+task bench_mac() -> void {
+    pilot key = filled(32, 3)
+    pilot msg = filled(64, 4)
+    pilot info = filled(16, 5)
+    pilot mut t = time::monotonic_ns()
+    repeat 2000 times {
+        pilot out = ByteBuffer::new()
+        kk_hmac_sha256(key, msg, out)
+        out.release()
+    }
+    report("hmac-sha256/64B", 2000, t)
+    t = time::monotonic_ns()
+    repeat 2000 times {
+        pilot out = kk_secret_buffer(32)
+        kk_hkdf(256, msg, key, info, 32, out)
+        kk_wipe_bytes(out)
+        out.release()
+    }
+    report("hkdf-sha256/32B", 2000, t)
+    key.release()
+    msg.release()
+    info.release()
 }
 
 task bench_mlkem(level: int, iterations: int) -> void {
@@ -86,6 +128,7 @@ task bench_mlkem(level: int, iterations: int) -> void {
 
 task main() {
     bench_hash()
+    bench_mac()
     bench_mlkem(512, 200)
     bench_mlkem(768, 200)
     bench_mlkem(1024, 200)
