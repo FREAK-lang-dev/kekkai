@@ -13,6 +13,12 @@
 - Vectors: ACVP AES-ECB and AES-GCM, Wycheproof AES-GCM, pinned in
   docs/standards.md. `qual/ref/differential.py gcm`; the ct-shape gate
   now covers the AES S-box circuit, round keys and the GHASH multiply.
+- `blake2block` / `argon2`: Argon2id (RFC 9106, version 0x13) with secret
+  and associated data, and unkeyed BLAKE2b (RFC 7693). The generator
+  `tools/gen_blake2.py` splits 64-bit adds so nothing traps and checks a
+  model of V3.5 arithmetic against hashlib, RFC 9106 §5.3 and
+  pyca/cryptography first. `qual/ref/differential.py argon2` checks
+  against pyca and argon2-cffi.
 
 ## Unreleased (Slice 3, part 1)
 

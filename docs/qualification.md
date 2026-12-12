@@ -38,6 +38,7 @@ needs a new run.
 | `test:pbkdf2` | all 50 ACVP PBKDF and 234 Wycheproof PBKDF2 cases, shorter outputs are prefixes, iteration/length/aliasing/no-room refusals | `tests/pbkdf2_test.fk` |
 | `test:aead` | RFC 8439 §2.4.2 and §2.5.2, keystream prefixes for every length 0..80, all 325 Wycheproof ChaCha20-Poly1305 cases (invalid ones refused with no plaintext written), every single-bit change of ciphertext, tag, aad, nonce and key refused, sealer nonces unique/counting/used-up/refused-seal-doesn't-spend, aliasing and no-room refusals | `tests/aead_test.fk` |
 | `test:gcm` | FIPS 197 C.1-C.3 and all 2138 ACVP AES-ECB cases through the CTR core, GCM test cases 1-2 and PyCryptodome known answers for AES-192/256, all 30 ACVP and 197 Wycheproof AES-GCM cases with 96-bit nonces (invalid ones refused with no plaintext written), every single-bit change of ciphertext, tag, aad, nonce and key refused, sealer nonces for every key size, key/nonce size, aliasing and no-room refusals | `tests/gcm_test.fk` |
+| `test:argon2` | RFC 7693 Appendix A and hashlib BLAKE2b answers (empty, one block, multi-block, 1- to 64-byte digests), RFC 9106 §5.3, pyca Argon2id known answers (smallest parameters, a 100-byte tag over two lanes with secret and ad, 1 MiB), each input and parameter changes the tag, refusals for every bound, short salts, aliasing, failed buffers and no room | `tests/argon2_test.fk` |
 | `test:readme` | the README's ML-KEM and HMAC/HKDF examples compile and give the printed answers | `tests/readme_example.fk` |
 | `test:entropy` | the OS randomness path fills and refuses bad sizes | `tests/entropy_test.fk` |
 | `trap:*` (11) | overflow on `+ - *` and negation, division and remainder by zero, `INT_MIN / -1`, list index out of bounds (get, set, negative) and use of a released buffer each stop the program before it goes on | `qual/traps/*.fk` |
@@ -77,6 +78,11 @@ every case:
 - `gcm`: the same for AES-GCM with random 16-, 24- and 32-byte keys
   (pyca/cryptography and PyCryptodome).
 
+- `argon2`: random Argon2id parameters against pyca/cryptography; the
+  cases without secret or associated data also against argon2-cffi (the
+  reference C implementation), whose API can't take them. The report
+  counts the pyca-only cases.
+
 A disagreement between the references stops the run: it is investigated
 against the standard, never settled by majority vote.
 
@@ -87,7 +93,7 @@ operation's best of several runs, and times hashlib, kyber-py and
 pyca/cryptography on the same machine for context. The numbers are
 evidence of where Kekkai stands, not targets.
 
-## Side-channel assessment: SHA-2, HMAC, HKDF, PBKDF2, ChaCha20-Poly1305, AES-GCM
+## Side-channel assessment: SHA-2, HMAC, HKDF, PBKDF2, ChaCha20-Poly1305, AES-GCM, Argon2id
 
 What the code does with secret data, read from the source (the plan's
 Slice 3 exit item; not a measurement):
@@ -135,6 +141,17 @@ Slice 3 exit item; not a measurement):
   ct-shape gate checks it. Round keys and H live in a list (no wipe
   guarantee, Freak-lang #463) and a wiped buffer copy during CTR.
   **`kk_aes_gcm_open`** checks the tag in constant time before it decrypts.
+
+- **Argon2id** (`blake2block` generated, `argon2`): BLAKE2b and the
+  permutation are split 64-bit adds, one bounded multiply, xors and
+  rotations on locals, with no data-dependent branch or index; the Python
+  model in the generator raises on any add or multiply that would trap.
+  By design (RFC 9106 §3.4.1.3), only the first half of the first pass
+  chooses reference blocks independently of the password; after that the
+  memory index depends on memory contents, which a cache-timing observer
+  can learn from. This is Argon2id's documented trade-off, not a Kekkai
+  choice. Memory is a list (no wipe guarantee, Freak-lang #463), zeroed
+  at the end.
 
 Not covered: the shape check doesn't inspect the SHA-2, ChaCha20 or AES-CTR loop functions (their
 loop branch is public, but the check can't tell public branches from
