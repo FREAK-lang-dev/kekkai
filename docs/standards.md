@@ -16,6 +16,8 @@ Frozen on 2026-12-09; Slice 3 rows added 2026-12-12.
 | SHA-224/256/384/512 | [FIPS 180-4](https://doi.org/10.6028/NIST.FIPS.180-4) | August 2015 | `0455b406d89648d20cbde375561e19c245b9815e894164c2670772e3d54deb82` |
 | HMAC | [FIPS 198-1](https://doi.org/10.6028/NIST.FIPS.198-1) | July 2008 | `67661ba1407b391c799ff407471de18f36697af51d78a777e817c067ac30da23` |
 | PBKDF2 (guidance) | [SP 800-132](https://doi.org/10.6028/NIST.SP.800-132) | December 2010 | `ddeb9007f37f952744f3ce177f1c8cd09f6ad7600786c1713d2bbfc0f2ed6a89` |
+| AES-128/192/256 | [FIPS 197](https://doi.org/10.6028/NIST.FIPS.197-upd1) | November 2001, updated May 9, 2023 (editorial) | `62c86eb567f13edb8f71826e985da870b04ef6381634f303cdb16e84d47becd1` |
+| GCM | [SP 800-38D](https://doi.org/10.6028/NIST.SP.800-38D) | November 2007 | `d99f3921ccebca049e7522426553aba071dae14ec3d5b6041e8c111a6cb57bba` |
 
 PDFs as served by `https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.<n>.pdf`
 on 2026-12-09 (202, 203) and 2026-12-12 (180-4, 198-1); SP 800-132 from
@@ -60,6 +62,15 @@ on 2026-12-12.
   counter is state word 12 (§2.3.2's vector agrees). Rejected 5675 and
   6989 change nothing. Kekkai implements the 96-bit nonce, 32-bit counter
   variant (§2.3) only; no XChaCha20.
+- **FIPS 197** (2023 update): editorial and formatting changes; the
+  algorithm is unchanged. Kekkai's model is checked
+  against Appendix C.1-C.3.
+- **SP 800-38D:** NIST decided (2024) to revise it: drop tags shorter than
+  96 bits, approve TLS 1.3's IV construction, clarify the IV rules. Two
+  pre-draft calls followed (2025-01-06; 2026-06-01, which proposes wGCM for
+  256-bit-block Rijndael). No draft yet on 2026-12-12. Kekkai already
+  matches the planned direction: 16-byte tags only, 96-bit IVs only, and
+  sealers that use the §8.2.1 deterministic construction.
 - **SP 800-132:** NIST decided (2023-05-11) to revise it: add a memory-hard
   password KDF and more PBKDF2 guidance. No draft found on 2026-12-12.
   Kekkai doesn't enforce its parameter floors (16-byte salt, 1000
@@ -132,6 +143,8 @@ set (prompts plus expected answers):
 | HMAC-SHA2-256-1.0 | `6823ea87534e3d1317acaebb29110a0535fcc3a6d2621ca5ec6e14563bbbdbd4` |
 | HMAC-SHA2-384-1.0 | `47a2937d640dd0bc06770c6f42ccf34b5c66d3ee14de788166e5858992c2ff11` |
 | HMAC-SHA2-512-1.0 | `7ec25d51a11b12531c92e8b8e21bc5317546e1ce931e2a670db2573bd5664fbf` |
+| ACVP-AES-ECB-1.0 | `a804bbe1b4efbb775ec5a365245739ffaedad50f43d91b07ede26733e0f3b256` |
+| ACVP-AES-GCM-1.0 | `0703118c1f751f32cdb8d32b8e54d5f80eb9bbe7bb99b83a6b0221cb40b34f0e` |
 
 `qual/ref/fetch_vectors.py` downloads exactly these files, refuses any whose
 hash differs, and converts them to the line format in `vectors/`. Passing them
@@ -170,6 +183,7 @@ that must be refused:
 | pbkdf2_hmacsha384_test.json | `892613e78d38f1b81df77f1321a59a9fbf6d5c5d1c702126b9f709d7fd242483` |
 | pbkdf2_hmacsha512_test.json | `6a764a448b7a283478340d58f5dc20455524e8589a935fb0d66fb851e997b1c8` |
 | chacha20_poly1305_test.json | `fe61d25f90e1bde4461d00eafe61049e5f29bd999f36b766df9cda90906ad53d` |
+| aes_gcm_test.json | `985e5ecc172e181eaf49e89508b9470dcf478002eb7e8559c707eb42dc97dfe7` |
 
 252 HKDF cases (243 valid, 9 asking for more than 255 × HashLen bytes,
 which must be refused), 694 HMAC cases (264 valid, 430 modified tags) and
@@ -180,6 +194,14 @@ which Kekkai refuses by size). NIST has no ChaCha20-Poly1305 ACVP set. The 50 AC
 cases (one group, HMAC-SHA2-224, up to 10000 iterations) give their
 passwords as text; the converter writes their UTF-8 bytes.
 
+AES: all 2138 ACVP AES-ECB AFT cases (both directions; a decrypt case is
+also an encryption check); the 6 MCT cases are counted and left out. AES-GCM keeps
+the cases Kekkai's API takes, 96-bit IVs and 128-bit tags: 30 ACVP cases
+(27 valid, 3 failing decrypts) and 197 Wycheproof cases (116 valid, 81
+invalid: changed tags and ciphertexts). The other 30 ACVP
+cases (120-bit IVs, 32-bit tags) and 119 Wycheproof cases (other IV sizes)
+are counted and reported by the converter.
+
 ## Referenced, not yet implemented
 
 Named as the authorities for later slices (as listed in the implementation
@@ -189,7 +211,6 @@ when work on the slice starts; nothing below has been checked yet.
 | Slice | Algorithm / protocol | Authority |
 |---|---|---|
 | 3 | Argon2id | RFC 9106 |
-| 3 | AES-GCM | FIPS 197 (2023 update), SP 800-38D |
 | 4 | X25519 | RFC 7748 |
 | 4 | Ed25519 | RFC 8032 |
 | 4 | P-256, P-384, ECDSA | FIPS 186-5, SP 800-186 |
