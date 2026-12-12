@@ -12,6 +12,8 @@ trusting for this):
   vectors/fips198-acvp.txt   <alg> <key_hex> <msg_hex or -> <mac_hex (may be truncated)>
   vectors/hkdf-wycheproof.txt  <alg> <ikm> <salt> <info> <size> <okm> <1 valid / 0 invalid>
   vectors/hmac-wycheproof.txt  <alg> <key> <msg> <tag> <1 valid / 0 invalid>
+  vectors/pbkdf2.txt         <alg> <password> <salt> <iterations> <dk_len> <dk>
+                             (ACVP PBKDF and Wycheproof PBKDF2 cases)
                              (empty fields are -)
   vectors/fips203-keygen.txt <set> <d> <z> <ek> <dk>
   vectors/fips203-encap.txt  <set> <ek> <m> <c> <k>
@@ -51,6 +53,7 @@ PINS = {
     "HMAC-SHA2-256-1.0": "6823ea87534e3d1317acaebb29110a0535fcc3a6d2621ca5ec6e14563bbbdbd4",
     "HMAC-SHA2-384-1.0": "47a2937d640dd0bc06770c6f42ccf34b5c66d3ee14de788166e5858992c2ff11",
     "HMAC-SHA2-512-1.0": "7ec25d51a11b12531c92e8b8e21bc5317546e1ce931e2a670db2573bd5664fbf",
+    "PBKDF-1.0": "09d0742e01e1ddfa484eeb1cbae3d2061620ebd6dc85fdabdbb2679713a6269f",
     "ML-KEM-keyGen-FIPS203": "1708c2d54d17a53577cd56694c002ef7a6687baaf05d567a077fee770a56d713",
     "ML-KEM-encapDecap-FIPS203": "42d4cf0816c9998fd43259ffd28773944be096a94dff2140346fa3f6de75f055",
 }
@@ -66,6 +69,10 @@ WYCHEPROOF_PINS = {
     "hmac_sha256_test": "2d201cfa61d1bf95e6f5d07d96634b4a348b31e8eaa277ad7c8d09677b7a743f",
     "hmac_sha384_test": "28b9776e979dd755d852ca471043ea6cedce8b15f7a28abdf6ea9efd982b43c0",
     "hmac_sha512_test": "b6c90477bdb4a6fc8ee3d1f7b2c0b69a8dfffab34718abaa6cabd71cc2ba1207",
+    "pbkdf2_hmacsha224_test": "e6c835600fe798c5da9ee33cf4f17ca9ceff520d492529b2e190a2c774f2fe9b",
+    "pbkdf2_hmacsha256_test": "1bf37af2cefe40c829ee9ecebb3505bb6424be8824bc97aa3e1c2076e860d192",
+    "pbkdf2_hmacsha384_test": "892613e78d38f1b81df77f1321a59a9fbf6d5c5d1c702126b9f709d7fd242483",
+    "pbkdf2_hmacsha512_test": "6a764a448b7a283478340d58f5dc20455524e8589a935fb0d66fb851e997b1c8",
 }
 HASH_NAMES = {"SHA3-224": "sha3-224", "SHA3-256": "sha3-256", "SHA3-384": "sha3-384",
               "SHA3-512": "sha3-512", "SHAKE-128": "shake128", "SHAKE-256": "shake256"}
@@ -169,20 +176,43 @@ def load_wycheproof(name, local):
 def wycheproof(local, report):
     def f(h):
         return h.lower() or "-"
-    hkdf, mac = [], []
+    hkdf, mac, pbkdf = [], [], []
     for name in WYCHEPROOF_PINS:
         doc = load_wycheproof(name, local)
         alg = name.replace("_test", "").replace("_", "-")
         for g in doc["testGroups"]:
             for t in g["tests"]:
                 ok = {"valid": 1, "invalid": 0}[t["result"]]
-                if name.startswith("hkdf"):
+                if name.startswith("pbkdf2"):
+                    assert ok == 1, name
+                    alg = "pbkdf2-sha" + name[len("pbkdf2_hmacsha"):].replace("_test", "")
+                    pbkdf.append(f"{alg} {f(t['password'])} {f(t['salt'])} {t['iterationCount']} "
+                                 f"{t['dkLen']} {f(t['dk'])}")
+                elif name.startswith("hkdf"):
                     hkdf.append(f"{alg} {f(t['ikm'])} {f(t['salt'])} {f(t['info'])} {t['size']} {f(t['okm'])} {ok}")
                 else:
                     mac.append(f"{alg} {f(t['key'])} {f(t['msg'])} {f(t['tag'])} {ok}")
     (ROOT / "vectors" / "hkdf-wycheproof.txt").write_text("\n".join(hkdf) + "\n", encoding="ascii")
     (ROOT / "vectors" / "hmac-wycheproof.txt").write_text("\n".join(mac) + "\n", encoding="ascii")
-    report.append(f"Wycheproof: {len(hkdf)} HKDF cases, {len(mac)} HMAC cases")
+    report.append(f"Wycheproof: {len(hkdf)} HKDF cases, {len(mac)} HMAC cases, "
+                  f"{len(pbkdf)} PBKDF2 cases")
+    return pbkdf
+
+
+def pbkdf(local, report, wycheproof_rows):
+    rows = []
+    doc = load("PBKDF-1.0", local)
+    for g in doc["testGroups"]:
+        alg = g["hmacAlg"].replace("SHA2-", "pbkdf2-sha")
+        for t in g["tests"]:
+            if t["keyLen"] % 8:
+                sys.exit("PBKDF: a bit-oriented key length; teach the converter first")
+            # ACVP passwords are text; Kekkai takes bytes (their UTF-8).
+            pw = t["password"].encode("utf-8").hex() or "-"
+            rows.append(f"{alg} {pw} {t['salt'].lower() or '-'} {t['iterationCount']} "
+                        f"{t['keyLen'] // 8} {t['derivedKey'].lower()}")
+    report.append(f"PBKDF-1.0: {len(rows)} AFT cases")
+    (ROOT / "vectors" / "pbkdf2.txt").write_text("\n".join(rows + wycheproof_rows) + "\n", encoding="ascii")
 
 
 def fips203(local, report):
@@ -219,7 +249,7 @@ def main():
     fips202(args.local, report)
     fips180(args.local, report)
     fips198(args.local, report)
-    wycheproof(args.wycheproof, report)
+    pbkdf(args.local, report, wycheproof(args.wycheproof, report))
     fips203(args.local, report)
     print("\n".join(report))
 
