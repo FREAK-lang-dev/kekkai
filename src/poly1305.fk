@@ -16,7 +16,7 @@
 -- selects with a mask.
 -- ===================================================================
 
-use self::core::{kk_wipe_list}
+use self::core::{kk_wipe_list, kk_same_buffer}
 
 pilot KK_M26 = 0x3FFFFFF
 pilot KK_M32 = 0xFFFFFFFF
@@ -274,11 +274,14 @@ task kk_poly1305_finish(st: List<int>, out: ByteBuffer) -> void {
 }
 
 -- The 16-byte Poly1305 tag of msg under the 32-byte one-time key,
--- appended to out. False (nothing appended) for a key that isn't 32 bytes
--- or a buffer whose status isn't 0.
+-- appended to out. False (nothing appended) for a key that isn't 32 bytes,
+-- an out that is the key buffer, or a buffer whose status isn't 0.
 task kk_poly1305(key: ByteBuffer, msg: ByteBuffer, out: ByteBuffer) -> bool {
     if key.status() != 0 or msg.status() != 0 or out.status() != 0 { give back false }
     if key.length() != 32 { give back false }
+    -- out must not be the key: the appended tag could grow and move it,
+    -- leaving an unwiped copy of the one-time key behind.
+    if kk_same_buffer(out, key) { give back false }
     pilot st = kk_poly1305_init(key, 0)
     kk_poly1305_update(st, msg, 0, msg.length(), false)
     kk_poly1305_finish(st, out)
