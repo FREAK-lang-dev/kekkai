@@ -87,6 +87,9 @@ task kk_hkdf_expand(bits: int, prk: ByteBuffer, info: ByteBuffer, n: int, out: B
     kk_wipe_bytes(t)
     t.release()
     counter.release()
+    -- n == 0 never absorbs info; leave it at position 0 all the same.
+    pilot mut inf = info
+    inf.seek(0)
     give back o.status() == 0
 }
 

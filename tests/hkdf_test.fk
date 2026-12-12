@@ -142,6 +142,14 @@ task refusal_checks() -> void {
     test_assert("short prk refused", not kk_hkdf_expand(256, short, info, 32, out))
     pilot p32 = pattern(32)
     test_assert("32-byte prk fine", kk_hkdf_expand(256, p32, info, 0, out))
+    -- A zero-length expansion still leaves info at position 0.
+    pilot mut moved = info
+    moved.seek(1)
+    test_assert("zero-length expand", kk_hkdf_expand(256, p32, info, 0, out))
+    test_assert_int("info rewound after zero-length expand", 0, info.position())
+    moved.seek(1)
+    test_assert("zero-length hkdf", kk_hkdf(256, salt, ikm, info, 0, out))
+    test_assert_int("info rewound after zero-length hkdf", 0, info.position())
     p32.release()
     test_assert_int("refusals wrote nothing", 0, out.length())
     -- out must not be the prk or the info buffer.
