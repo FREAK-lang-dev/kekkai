@@ -23,6 +23,13 @@ aead     Random keys, nonces, aad and messages (lengths around the 16- and
 gcm      The same for AES-GCM: random 16-, 24- or 32-byte keys, 12-byte
          nonces, against pyca/cryptography and PyCryptodome
          (tests/gcm_test.fk, KEKKAI_GCM_FILE).
+argon2   Random Argon2id parameters (1-3 passes, 1-4 lanes, up to about
+         1.2 MiB, tags of 4..300 bytes around the 64-byte H' boundary).
+         pyca/cryptography (OpenSSL) for every case; argon2-cffi (the
+         reference C implementation) too for the half without secret and
+         associated data, which its API can't take: the report counts
+         those single-reference cases (tests/argon2_test.fk,
+         KEKKAI_ARGON2_FILE).
 mlkem    Random d, z, m per case for ML-KEM-512/768/1024. Expected answers
          come from kyber-py (pure Python, written from FIPS 203) and are
          cross-checked against pyca/cryptography (OpenSSL / AWS-LC) where it
@@ -42,6 +49,7 @@ The seed is printed and recorded so any run can be replayed:
     python3 -I qual/ref/differential.py sha2 --freak /path/to/freak --cases 1200
     python3 -I qual/ref/differential.py aead --freak /path/to/freak --cases 600
     python3 -I qual/ref/differential.py gcm --freak /path/to/freak --cases 600
+    python3 -I qual/ref/differential.py argon2 --freak /path/to/freak --cases 200
 """
 import argparse
 import hashlib
@@ -301,6 +309,63 @@ def aead(args, gcm=False):
     return 0 if report["verdict"] == "PASS" else 1
 
 
+def argon2(args):
+    try:
+        from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
+        import argon2.low_level as a2
+    except ImportError:
+        sys.exit("not testable: pyca/cryptography and argon2-cffi are needed")
+    seed = args.seed if args.seed is not None else random.SystemRandom().randrange(2**32)
+    rng = random.Random(seed)
+
+    def blob(top):
+        return bytes(rng.getrandbits(8) for _ in range(rng.randint(0, top)))
+
+    lines, bad, single = [], [], 0
+    for _ in range(args.cases):
+        lanes = rng.choice((1, 1, 2, 3, 4))
+        m = rng.randint(8 * lanes, 8 * lanes + 300)
+        t = rng.randint(1, 3)
+        n = rng.choice((4, 16, 32, 63, 64, 65, 96, 128, rng.randint(4, 300)))
+        pw = blob(40)
+        salt = bytes(rng.getrandbits(8) for _ in range(rng.randint(8, 40)))
+        # Half the cases carry a secret and associated data, which only
+        # pyca's API takes; the rest are also checked by argon2-cffi (the
+        # reference C implementation).
+        keyed = rng.random() < 0.5
+        secret = blob(32) if keyed else b""
+        ad = blob(32) if keyed else b""
+        want = Argon2id(salt=salt, length=n, iterations=t, lanes=lanes, memory_cost=m,
+                        secret=secret or None, ad=ad or None).derive(pw)
+        if keyed:
+            single += 1
+        else:
+            other = a2.hash_secret_raw(pw, salt, t, m, lanes, n, a2.Type.ID, version=0x13)
+            if other != want:
+                bad.append({"t": t, "m": m, "lanes": lanes, "n": n, "pw": pw.hex(), "salt": salt.hex()})
+                continue
+        f = lambda b: b.hex() or "-"
+        lines.append(f"{t} {m} {lanes} {n} {f(pw)} {f(salt)} {f(secret)} {f(ad)} {want.hex()}")
+    report = {"seed": seed, "cases": len(lines), "pyca_only_cases": single,
+              "reference_disagreements": bad, "backend": args.backend, "opt": args.opt}
+    if bad:
+        print(json.dumps(report, indent=2))
+        sys.exit("the references disagree: investigate against RFC 9106 before anything else")
+    with tempfile.TemporaryDirectory(prefix="kekkai-diff-") as tmp:
+        vec = Path(tmp) / "argon2-diff.txt"
+        vec.write_text("\n".join(lines) + "\n", encoding="ascii")
+        exe = Path(tmp) / "argon2_test"
+        build(args.freak, "tests/argon2_test.fk", args.backend, args.opt, exe)
+        p = subprocess.run([str(exe)], cwd=ROOT, capture_output=True, text=True,
+                           env=dict(os.environ, KEKKAI_ARGON2_FILE=str(vec)))
+    want = f"kekkai argon2 differential: {len(lines)} cases agree"
+    report["kekkai_exit"] = p.returncode
+    report["kekkai_output"] = (p.stdout + p.stderr)[-2000:]
+    report["verdict"] = "PASS" if p.returncode == 0 and want in p.stdout else "FAIL"
+    print(json.dumps(report, indent=2))
+    return 0 if report["verdict"] == "PASS" else 1
+
+
 def mlkem_reference(level, d, z, m, flip_at):
     """One case's expected values, plus which references vouched for them."""
     from kyber_py import ml_kem
@@ -407,7 +472,15 @@ def main():
     g.add_argument("--seed", type=int)
     g.add_argument("--backend", default="llvm", choices=("llvm", "c"))
     g.add_argument("--opt", type=int, default=2)
+    a = sub.add_parser("argon2", help="Argon2id against pyca + argon2-cffi")
+    a.add_argument("--freak", required=True)
+    a.add_argument("--cases", type=int, default=200)
+    a.add_argument("--seed", type=int)
+    a.add_argument("--backend", default="llvm", choices=("llvm", "c"))
+    a.add_argument("--opt", type=int, default=2)
     args = ap.parse_args()
+    if args.mode == "argon2":
+        return argon2(args)
     if args.mode == "aead":
         return aead(args)
     if args.mode == "gcm":
