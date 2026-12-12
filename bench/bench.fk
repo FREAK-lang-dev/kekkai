@@ -8,6 +8,7 @@ use self::sha2::{kk_sha256, kk_sha512}
 use self::hmac::{kk_hmac_sha256}
 use self::hkdf::{kk_hkdf}
 use self::pbkdf2::{kk_pbkdf2}
+use self::aead::{kk_chacha20_poly1305_seal, kk_chacha20_poly1305_open}
 use self::mlkem::{kk_mlkem_keygen_derand, kk_mlkem_encaps_derand, kk_mlkem_decaps, kk_mlkem_dk_bytes}
 
 task filled(n: int, seed: int) -> ByteBuffer {
@@ -54,6 +55,28 @@ task bench_hash() -> void {
         out.release()
     }
     report("sha512/MiB", 8, t)
+    pilot key = filled(32, 5)
+    pilot nonce = filled(12, 6)
+    pilot aad = filled(13, 7)
+    pilot sealed = ByteBuffer::new()
+    t = time::monotonic_ns()
+    repeat 8 times {
+        sealed.clear()
+        kk_chacha20_poly1305_seal(key, nonce, aad, data, sealed)
+    }
+    report("chacha20-poly1305-seal/MiB", 8, t)
+    t = time::monotonic_ns()
+    repeat 8 times {
+        pilot plain = kk_secret_buffer(1048576)
+        kk_chacha20_poly1305_open(key, nonce, aad, sealed, plain)
+        kk_wipe_bytes(plain)
+        plain.release()
+    }
+    report("chacha20-poly1305-open/MiB", 8, t)
+    sealed.release()
+    key.release()
+    nonce.release()
+    aad.release()
     data.release()
 }
 

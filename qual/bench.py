@@ -5,7 +5,7 @@ Builds bench/bench.fk per backend and opt level, runs it --runs times and
 keeps each operation's best run (least disturbed by the machine). For
 context it times the same operations in reference implementations on the
 same machine: CPython hashlib / hmac (OpenSSL C) for SHA-3/SHAKE, SHA-2
-and HMAC, pyca/cryptography for HKDF
+and HMAC, pyca/cryptography for HKDF and ChaCha20-Poly1305
 and ML-KEM-768/1024 (OpenSSL / AWS-LC C) and kyber-py (pure Python).
 These are context, not targets: Kekkai is a portable FREAK implementation
 without vector code.
@@ -73,6 +73,16 @@ def reference_numbers():
     refs["hmac-sha256/64B"] = {"hmac (OpenSSL)": timed(lambda: hmac.digest(key, msg, "sha256"), 2000)}
     refs["pbkdf2-sha256/iteration"] = {"hashlib (OpenSSL)": timed(
         lambda: hashlib.pbkdf2_hmac("sha256", key, msg, 100000, 32), 1) / 100000}
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+        ck = ChaCha20Poly1305(bytes((i * 131 + 5) & 255 for i in range(32)))
+        cn = bytes((i * 131 + 6) & 255 for i in range(12))
+        ca = bytes((i * 131 + 7) & 255 for i in range(13))
+        sealed = ck.encrypt(cn, mib, ca)
+        refs["chacha20-poly1305-seal/MiB"] = {"pyca/cryptography (C)": timed(lambda: ck.encrypt(cn, mib, ca), 8)}
+        refs["chacha20-poly1305-open/MiB"] = {"pyca/cryptography (C)": timed(lambda: ck.decrypt(cn, sealed, ca), 8)}
+    except ImportError:
+        pass
     try:
         from cryptography.hazmat.primitives import hashes
         from cryptography.hazmat.primitives.kdf.hkdf import HKDF
