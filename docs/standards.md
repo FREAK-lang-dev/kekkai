@@ -15,15 +15,20 @@ Frozen on 2026-12-09; Slice 3 rows added 2026-12-12.
 | ML-KEM-512/768/1024 | [FIPS 203](https://doi.org/10.6028/NIST.FIPS.203) | August 13, 2024 (final) | `fe1f12f32a7e44ec9fdebbf400cda843a40b506dee676725234dc6f7923b6cac` |
 | SHA-224/256/384/512 | [FIPS 180-4](https://doi.org/10.6028/NIST.FIPS.180-4) | August 2015 | `0455b406d89648d20cbde375561e19c245b9815e894164c2670772e3d54deb82` |
 | HMAC | [FIPS 198-1](https://doi.org/10.6028/NIST.FIPS.198-1) | July 2008 | `67661ba1407b391c799ff407471de18f36697af51d78a777e817c067ac30da23` |
+| PBKDF2 (guidance) | [SP 800-132](https://doi.org/10.6028/NIST.SP.800-132) | December 2010 | `ddeb9007f37f952744f3ce177f1c8cd09f6ad7600786c1713d2bbfc0f2ed6a89` |
 
 PDFs as served by `https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.<n>.pdf`
-on 2026-12-09 (202, 203) and 2026-12-12 (180-4, 198-1).
+on 2026-12-09 (202, 203) and 2026-12-12 (180-4, 198-1); SP 800-132 from
+`https://nvlpubs.nist.gov/nistpubs/Legacy/SP/nistspecialpublication800-132.pdf`
+on 2026-12-12.
 
 | Algorithm | Document | Text SHA-256 (rfc-editor.org .txt) |
 |---|---|---|
 | HMAC (original) | [RFC 2104](https://www.rfc-editor.org/rfc/rfc2104) | `64d5245a9101929025336e470e3737f118704001249d503c85a86e19fe9fbb01` |
 | HMAC-SHA-2 test cases | [RFC 4231](https://www.rfc-editor.org/rfc/rfc4231) | `72178527ce93500e730bc8eb182b857e583096d652b64ece0879c52ba1df973b` |
 | HKDF | [RFC 5869](https://www.rfc-editor.org/rfc/rfc5869) | `7a40eb3835b35fc947eb12a2ed614db079d43b26e50dbc537c31fba16397089c` |
+| PBKDF2 | [RFC 8018](https://www.rfc-editor.org/rfc/rfc8018) §5.2 | `cf96b02e68216f618ea33b20b49d476edba9d70f2333597ec516629d22971cda` |
+| PBKDF2-HMAC-SHA256 vector | [RFC 7914](https://www.rfc-editor.org/rfc/rfc7914) §11 | `df55932f8b6a5d271f36a634d91a25903724e189ba6c120bf7257cd47f10b197` |
 
 ### FIPS 180-4, FIPS 198-1 and the RFCs: errata and status (checked 2026-12-12)
 
@@ -42,6 +47,13 @@ on 2026-12-09 (202, 203) and 2026-12-12 (180-4, 198-1).
 - **RFC 4231:** erratum 3853 (editorial, held): a missing `=` in §4.4.
   No effect.
 - **RFC 2104:** no errata that change HMAC.
+- **RFC 8018:** four verified errata, all in the ASN.1 modules or naming
+  (5808, 5809, 6156, 8318). None touch §5.2's computation. Kekkai has no
+  ASN.1 parameter encoding.
+- **SP 800-132:** NIST decided (2023-05-11) to revise it: add a memory-hard
+  password KDF and more PBKDF2 guidance. No draft found on 2026-12-12.
+  Kekkai doesn't enforce its parameter floors (16-byte salt, 1000
+  iterations) so published vectors still run; the API doc says so.
 
 ### FIPS 202 errata and status
 
@@ -101,6 +113,7 @@ set (prompts plus expected answers):
 | SHAKE-256-FIPS202 | `a9348d17e009cad62a2baa70160353f5bca936a27116f60dd5811f39b91c6991` |
 | ML-KEM-keyGen-FIPS203 | `1708c2d54d17a53577cd56694c002ef7a6687baaf05d567a077fee770a56d713` |
 | ML-KEM-encapDecap-FIPS203 | `42d4cf0816c9998fd43259ffd28773944be096a94dff2140346fa3f6de75f055` |
+| PBKDF-1.0 | `09d0742e01e1ddfa484eeb1cbae3d2061620ebd6dc85fdabdbb2679713a6269f` |
 | SHA2-224-1.0 | `288d0a4dbec49759c63462ca9e4bd82b794e27f50605c8fca7fad0a415649ca9` |
 | SHA2-256-1.0 | `a7e0bf4f5c661f1787b343bf3ae1a809b1e62f8fb2c8a627791510d03a570a6c` |
 | SHA2-384-1.0 | `b22d80da99444af78feecaaae49493ee6189f1e6675e49db8764fb77bf16e847` |
@@ -142,9 +155,16 @@ that must be refused:
 | hmac_sha256_test.json | `2d201cfa61d1bf95e6f5d07d96634b4a348b31e8eaa277ad7c8d09677b7a743f` |
 | hmac_sha384_test.json | `28b9776e979dd755d852ca471043ea6cedce8b15f7a28abdf6ea9efd982b43c0` |
 | hmac_sha512_test.json | `b6c90477bdb4a6fc8ee3d1f7b2c0b69a8dfffab34718abaa6cabd71cc2ba1207` |
+| pbkdf2_hmacsha224_test.json | `e6c835600fe798c5da9ee33cf4f17ca9ceff520d492529b2e190a2c774f2fe9b` |
+| pbkdf2_hmacsha256_test.json | `1bf37af2cefe40c829ee9ecebb3505bb6424be8824bc97aa3e1c2076e860d192` |
+| pbkdf2_hmacsha384_test.json | `892613e78d38f1b81df77f1321a59a9fbf6d5c5d1c702126b9f709d7fd242483` |
+| pbkdf2_hmacsha512_test.json | `6a764a448b7a283478340d58f5dc20455524e8589a935fb0d66fb851e997b1c8` |
 
 252 HKDF cases (243 valid, 9 asking for more than 255 × HashLen bytes,
-which must be refused) and 694 HMAC cases (264 valid, 430 modified tags).
+which must be refused), 694 HMAC cases (264 valid, 430 modified tags) and
+234 PBKDF2 cases (all valid; RFC 7914 §11 among them). The 50 ACVP PBKDF
+cases (one group, HMAC-SHA2-224, up to 10000 iterations) give their
+passwords as text; the converter writes their UTF-8 bytes.
 
 ## Referenced, not yet implemented
 
@@ -154,7 +174,6 @@ when work on the slice starts; nothing below has been checked yet.
 
 | Slice | Algorithm / protocol | Authority |
 |---|---|---|
-| 3 | PBKDF2 | RFC 8018 |
 | 3 | Argon2id | RFC 9106 |
 | 3 | AES-GCM | FIPS 197 (2023 update), SP 800-38D |
 | 3 | ChaCha20-Poly1305 | RFC 8439 |
