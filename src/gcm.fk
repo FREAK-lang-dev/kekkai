@@ -25,12 +25,11 @@
 -- than SP 800-38D allows (2^36 - 32 bytes), also answer false with nothing
 -- appended. Inputs are left at read position 0.
 --
--- Constant time: AES is bitsliced (see kekkai::aesblock) and GHASH
--- multiplies bit by bit with masks, no table (SP 800-38D §6.3 Algorithm 1
--- with the branch turned into a mask). Only lengths are public.
+-- Constant time: AES is bitsliced and GHASH multiplies bit by bit with
+-- masks, no table (both in kekkai::aesblock). Only lengths are public.
 -- ===================================================================
 
-use self::aesblock::{kk_aes_sub_word, kk_aes_push_round_key, kk_aes_ctr_xor}
+use self::aesblock::{KkPair, KkRoundKey, kk_aes_sub_word, kk_aes_round_key, kk_aes_ctr_xor, kk_ghash_mul}
 use self::aead::{kk_aead_nonce_word, kk_aead_room}
 use self::random::{kk_random_fill}
 use self::core::{kk_wipe_list, kk_wipe_bytes, kk_secret_buffer, kk_same_buffer, kk_ct_bytes_equal}
@@ -39,10 +38,6 @@ use self::core::{kk_wipe_list, kk_wipe_bytes, kk_secret_buffer, kk_same_buffer, 
 pilot KK_GCM_MAX = 68719476704
 pilot KK_GCM_TAG_BYTES = 16
 pilot KK_GCM_NONCE = 12
--- GHASH's reduction constant R = 11100001 || 0^120 (§6.3): its top word,
--- 0xE100000000000000, as a V3.5 literal.
-pilot KK_GCM_R = 0 - 0x1F00000000000000
-pilot KK_GCM_M63 = 0x7FFFFFFFFFFFFFFF
 
 -- ---- AES key expansion ---------------------------------------------------
 
@@ -92,7 +87,15 @@ task kk_aes_expand(key: ByteBuffer, sk: List<int>) -> int {
     }
     i = 0
     repeat while i < total {
-        kk_aes_push_round_key(sk, w[i], w[i + 1], w[i + 2], w[i + 3])
+        pilot rk = kk_aes_round_key(w[i], w[i + 1], w[i + 2], w[i + 3])
+        sk.push(rk.k0)
+        sk.push(rk.k1)
+        sk.push(rk.k2)
+        sk.push(rk.k3)
+        sk.push(rk.k4)
+        sk.push(rk.k5)
+        sk.push(rk.k6)
+        sk.push(rk.k7)
         i += 4
     }
     kk_wipe_list(w)
@@ -104,85 +107,49 @@ task kk_aes_expand(key: ByteBuffer, sk: List<int>) -> int {
 
 -- st: 0..1 the running value Y (big-endian halves), 2..3 the hash key H.
 -- Y = (Y xor X) * H for each 16-byte block X of data[from .. from + n);
--- a final partial block is padded with zeros (SP 800-38D §6.4, §7.1 step 5).
--- The product is §6.3 Algorithm 1 with "if x_i = 1" and "if LSB(V) = 1"
--- turned into all-ones / all-zero masks: the same instructions run for
--- every key and data bit.
+-- a final partial block is padded with zeros (SP 800-38D §6.4, §7.1 step
+-- 5). The multiply is kk_ghash_mul (kekkai::aesblock): unrolled, masks
+-- for both branches of §6.3 Algorithm 1.
 task kk_ghash_update(st: List<int>, data: ByteBuffer, from: int, n: int) -> void {
     pilot mut d = data
     pilot hh = st[2]
     pilot hl = st[3]
-    pilot r = KK_GCM_R
-    pilot m63 = KK_GCM_M63
     pilot mut yh = st[0]
     pilot mut yl = st[1]
-    pilot mut xh = 0
-    pilot mut xl = 0
-    pilot mut zh = 0
-    pilot mut zl = 0
-    pilot mut vh = 0
-    pilot mut vl = 0
-    pilot mut m = 0
-    pilot mut c = 0
     pilot mut left = n
     d.seek(from)
-    repeat while left > 0 {
-        if left >= 16 {
-            xh = d.read_int_be()
-            xl = d.read_int_be()
-            left -= 16
-        } else {
-            xh = 0
-            xl = 0
-            pilot mut i = 0
-            repeat while i < left {
-                pilot b = d.read_byte()
-                if i < 8 {
-                    xh = xh | (b << (56 - (i << 3)))
-                } else {
-                    xl = xl | (b << (120 - (i << 3)))
-                }
-                i += 1
+    repeat while left >= 16 {
+        -- Two statements: the reads must happen in this order.
+        pilot bh = d.read_int_be()
+        pilot bl = d.read_int_be()
+        pilot z = kk_ghash_mul(yh ^ bh, yl ^ bl, hh, hl)
+        yh = z.hi
+        yl = z.lo
+        left -= 16
+    }
+    if left > 0 {
+        pilot mut xh = 0
+        pilot mut xl = 0
+        pilot mut i = 0
+        repeat while i < left {
+            pilot b = d.read_byte()
+            if i < 8 {
+                xh = xh | (b << (56 - (i << 3)))
+            } else {
+                xl = xl | (b << (120 - (i << 3)))
             }
-            left = 0
+            i += 1
         }
-        xh = xh ^ yh
-        xl = xl ^ yl
-        zh = 0
-        zl = 0
-        vh = hh
-        vl = hl
-        repeat 64 times {
-            m = xh >> 63
-            zh = zh ^ (vh & m)
-            zl = zl ^ (vl & m)
-            xh = xh << 1
-            c = (vl << 63) >> 63
-            vl = ((vl >> 1) & m63) | (vh << 63)
-            vh = ((vh >> 1) & m63) ^ (r & c)
-        }
-        repeat 64 times {
-            m = xl >> 63
-            zh = zh ^ (vh & m)
-            zl = zl ^ (vl & m)
-            xl = xl << 1
-            c = (vl << 63) >> 63
-            vl = ((vl >> 1) & m63) | (vh << 63)
-            vh = ((vh >> 1) & m63) ^ (r & c)
-        }
-        yh = zh
-        yl = zl
+        pilot z = kk_ghash_mul(yh ^ xh, yl ^ xl, hh, hl)
+        yh = z.hi
+        yl = z.lo
+        xh = 0
+        xl = 0
     }
     st[0] = yh
     st[1] = yl
     yh = 0
     yl = 0
-    zh = 0
-    zl = 0
-    vh = 0
-    vl = 0
-    m = 0
-    c = 0
     d.seek(0)
 }
 
