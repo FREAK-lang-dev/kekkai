@@ -32,8 +32,10 @@ on 2026-12-12.
 | PBKDF2 | [RFC 8018](https://www.rfc-editor.org/rfc/rfc8018) §5.2 | `cf96b02e68216f618ea33b20b49d476edba9d70f2333597ec516629d22971cda` |
 | ChaCha20, Poly1305, ChaCha20-Poly1305 | [RFC 8439](https://www.rfc-editor.org/rfc/rfc8439) | `25bef70fbf7a07ff45c2fe4cb7c6ce954eac687413d8610603268b4e4415324c` |
 | PBKDF2-HMAC-SHA256 vector | [RFC 7914](https://www.rfc-editor.org/rfc/rfc7914) §11 | `df55932f8b6a5d271f36a634d91a25903724e189ba6c120bf7257cd47f10b197` |
+| Argon2id | [RFC 9106](https://www.rfc-editor.org/rfc/rfc9106) | `855c06f060379e34285e83a217e9069b5c72e161a1e54df9af5cd88dbb231f31` |
+| BLAKE2b (inside Argon2) | [RFC 7693](https://www.rfc-editor.org/rfc/rfc7693) | `c943754888364fe29bbd0bb3c71c6658ef392371497eaa4a9d9dde015b0721e5` |
 
-### FIPS 180-4, FIPS 198-1 and the RFCs: errata and status (checked 2026-12-12)
+### FIPS 180-4, FIPS 197, FIPS 198-1, SP 800-38D and the RFCs: errata and status (checked 2026-12-12)
 
 - **FIPS 180-4:** NIST decided (2023) to revise it as FIPS 180-5, removing
   SHA-1; the CSRC page (updated 2025-02-03) says drafting hasn't begun.
@@ -71,6 +73,9 @@ on 2026-12-12.
   256-bit-block Rijndael). No draft yet on 2026-12-12. Kekkai already
   matches the planned direction: 16-byte tags only, 96-bit IVs only, and
   sealers that use the §8.2.1 deterministic construction.
+- **RFC 9106:** one verified erratum, 7721 (editorial, §3.2: "raging" for
+  "ranging"). No effect.
+- **RFC 7693:** no errata found on 2026-12-12.
 - **SP 800-132:** NIST decided (2023-05-11) to revise it: add a memory-hard
   password KDF and more PBKDF2 guidance. No draft found on 2026-12-12.
   Kekkai doesn't enforce its parameter floors (16-byte salt, 1000
@@ -202,6 +207,11 @@ invalid: changed tags and ciphertexts). The other 30 ACVP
 cases (120-bit IVs, 32-bit tags) and 119 Wycheproof cases (other IV sizes)
 are counted and reported by the converter.
 
+Argon2id has no NIST ACVP set, and the pinned Wycheproof commit has no
+Argon2 vectors. Its evidence is RFC 9106 §5.3, RFC 7693 Appendix A for
+BLAKE2b, known answers from pyca/cryptography, and the `argon2`
+differential (pyca and argon2-cffi, the reference C implementation).
+
 ## Referenced, not yet implemented
 
 Named as the authorities for later slices (as listed in the implementation
@@ -210,7 +220,6 @@ when work on the slice starts; nothing below has been checked yet.
 
 | Slice | Algorithm / protocol | Authority |
 |---|---|---|
-| 3 | Argon2id | RFC 9106 |
 | 4 | X25519 | RFC 7748 |
 | 4 | Ed25519 | RFC 8032 |
 | 4 | P-256, P-384, ECDSA | FIPS 186-5, SP 800-186 |
