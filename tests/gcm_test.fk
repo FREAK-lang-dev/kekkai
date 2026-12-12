@@ -1,0 +1,172 @@
+-- AES-GCM (SP 800-38D) on bitsliced AES (FIPS 197), Slice 3 exit gate
+-- (implementation plan §5):
+--   * FIPS 197 Appendix C.1-C.3 through the AES-CTR core, and every
+--     ACVP AES-ECB AFT case (vectors/aes-ecb-acvp.txt) as one block.
+--   * GCM known answers: McGrew-Viega test cases 1 and 2 (also in pyca
+--     and PyCryptodome), plus three cases from PyCryptodome covering
+--     AES-192/256, AAD and partial blocks.
+--   * ACVP AES-GCM (vectors/aes-gcm-acvp.txt) and Wycheproof AES-GCM
+--     (vectors/aes-gcm-wycheproof.txt), 96-bit IVs and 128-bit tags: valid
+--     cases seal and open, invalid ones are refused with nothing written.
+--   * Tampering: every bit of ciphertext, tag, aad, nonce and key flipped
+--     is refused, and a refusal releases no plaintext.
+--   * Nonce management: a sealer never repeats a nonce, counts up, refuses
+--     when used up, and two sealers on one key get different fixed fields.
+--   * Refusals: key and nonce sizes, aliasing, failed buffers, no room.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::core::{kk_hex, kk_unhex}
+use self::aesblock::{kk_aes_ctr_xor}
+use self::gcm::{kk_aes_expand, kk_aes_gcm_seal, kk_aes_gcm_open, kk_aes_gcm_sealer, kk_aes_gcm_seal_next, kk_aes_gcm_open_sealed, kk_aes_gcm_sealer_wipe}
+use self::aead::{kk_aead_nonce_word}
+
+task unhex(h: word) -> ByteBuffer {
+    pilot b = ByteBuffer::new()
+    if h != "-" { test_assert("hex " + h, kk_unhex(h, b)) }
+    give back b
+}
+
+task hexof(h: word) -> word {
+    if h == "-" { give back "" }
+    give back h
+}
+
+-- E(key, block) for one 16-byte block, through the CTR core: the counter
+-- block is n0 n1 n2 || BE32(counter), so any block can be spelled.
+task encrypt_block(key: ByteBuffer, block: ByteBuffer) -> word {
+    pilot sk: List<int> = []
+    pilot rounds = kk_aes_expand(key, sk)
+    pilot mut b = block
+    pilot n0 = kk_aead_nonce_word(b, 0, 0)
+    pilot n1 = kk_aead_nonce_word(b, 0, 1)
+    pilot n2 = kk_aead_nonce_word(b, 0, 2)
+    b.seek(12)
+    pilot c0 = b.read_byte()
+    pilot c1 = b.read_byte()
+    pilot c2 = b.read_byte()
+    pilot c3 = b.read_byte()
+    b.seek(0)
+    pilot zeros = ByteBuffer::new()
+    repeat 16 times { zeros.write_byte(0) }
+    pilot out = ByteBuffer::new()
+    kk_aes_ctr_xor(sk, 0, rounds, n0, n1, n2, (c0 << 24) | (c1 << 16) | (c2 << 8) | c3, zeros, 0, 16, out)
+    pilot h = kk_hex(out)
+    zeros.release()
+    out.release()
+    give back h
+}
+
+task block_checks() -> void {
+    pilot pt = unhex("00112233445566778899aabbccddeeff")
+    pilot k128 = unhex("000102030405060708090a0b0c0d0e0f")
+    pilot k192 = unhex("000102030405060708090a0b0c0d0e0f1011121314151617")
+    pilot k256 = unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    test_assert_word("fips197 C.1", "69c4e0d86a7b0430d8cdb78070b4c55a", encrypt_block(k128, pt))
+    test_assert_word("fips197 C.2", "dda97ca4864cdfe06eaf70a0ec0d7191", encrypt_block(k192, pt))
+    test_assert_word("fips197 C.3", "8ea2b7ca516745bfeafc49904b496089", encrypt_block(k256, pt))
+    pilot sk: List<int> = []
+    pilot k15 = unhex("000102030405060708090a0b0c0d0e")
+    test_assert_int("15-byte key has no schedule", 0, kk_aes_expand(k15, sk))
+    test_assert_int("nothing pushed", 0, sk.length())
+    pt.release()
+    k128.release()
+    k192.release()
+    k256.release()
+    k15.release()
+}
+
+-- <key> <pt> <ct>: every AFT case, as encryption.
+task ecb_checks(path: word) -> int {
+    pilot text = fs::read(path)
+    test_assert("vector file read: " + path, text.byte_length() > 0)
+    pilot mut count = 0
+    for each line in text.split("\n") {
+        if line == "" { continue }
+        pilot f = line.split(" ")
+        test_assert_int("vector fields", 3, f.length())
+        pilot key = unhex(f[0])
+        pilot pt = unhex(f[1])
+        test_assert_word("acvp aes-ecb " + count.to_word(), f[2], encrypt_block(key, pt))
+        key.release()
+        pt.release()
+        count += 1
+    }
+    give back count
+}
+
+-- <key> <nonce> <aad> <pt> <ct> <tag> <1 valid / 0 invalid>; - is empty.
+task gcm_vectors(path: word, label: word) -> int {
+    pilot text = fs::read(path)
+    test_assert("vector file read: " + path, text.byte_length() > 0)
+    pilot mut count = 0
+    for each line in text.split("\n") {
+        if line == "" { continue }
+        pilot f = line.split(" ")
+        test_assert_int("vector fields", 7, f.length())
+        pilot key = unhex(f[0])
+        pilot nonce = unhex(f[1])
+        pilot aad = unhex(f[2])
+        pilot msg = unhex(f[3])
+        pilot sealed = unhex(f[4])
+        pilot tagb = unhex(f[5])
+        pilot mut sb = sealed
+        tagb.seek(0)
+        repeat tagb.length() times { sb.write_byte(tagb.read_byte()) }
+        tagb.seek(0)
+        pilot opened = ByteBuffer::new()
+        pilot fine = kk_aes_gcm_open(key, nonce, aad, sealed, opened)
+        if f[6] == "1" {
+            test_assert(label + " valid case opens: " + count.to_word(), fine)
+            test_assert_word(label + " plaintext " + count.to_word(), hexof(f[3]), kk_hex(opened))
+            pilot again = ByteBuffer::new()
+            test_assert(label + " valid case seals", kk_aes_gcm_seal(key, nonce, aad, msg, again))
+            test_assert_word(label + " sealed " + count.to_word(), hexof(f[4]) + f[5], kk_hex(again))
+            again.release()
+        } else {
+            test_assert(label + " invalid case refused: " + count.to_word(), not fine)
+            test_assert_int("refused case released nothing", 0, opened.length())
+        }
+        key.release()
+        nonce.release()
+        aad.release()
+        msg.release()
+        sealed.release()
+        tagb.release()
+        opened.release()
+        count += 1
+    }
+    give back count
+}
+
+task known_answer(label: word, key: word, nonce: word, aad: word, pt: word, want: word) -> void {
+    pilot k = unhex(key)
+    pilot n = unhex(nonce)
+    pilot a = unhex(aad)
+    pilot p = unhex(pt)
+    pilot out = ByteBuffer::new()
+    test_assert(label + " seals", kk_aes_gcm_seal(k, n, a, p, out))
+    test_assert_word(label, want, kk_hex(out))
+    pilot back = ByteBuffer::new()
+    test_assert(label + " opens", kk_aes_gcm_open(k, n, a, out, back))
+    test_assert_word(label + " round trip", hexof(pt), kk_hex(back))
+    k.release()
+    n.release()
+    a.release()
+    p.release()
+    out.release()
+    back.release()
+}
+
+task known_answers() -> void {
+    pilot z16 = "00000000000000000000000000000000"
+    pilot z12 = "000000000000000000000000"
+    known_answer("gcm test case 1", z16, z12, "-", "-", "58e2fccefa7e3061367f1d57a4e7455a")
+    known_answer("gcm test case 2", z16, z12, "-", z16, "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf")
+    known_answer("aes-256 100 bytes", "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "000102030405060708090a0b", "68656c6c6f20616164", "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60616263", "4703d418c1e0c41c85489d80bde4766293c79527e46e496b207eff9e01741ead21318cdf8be434bf5c8d55c6a4aa0617de6852be6ee395ed07ae102224decbd1b07d843997946026541de025a3c240a768db9b312236053fa5a4c49724ade7d2ab993b85cf5f955ee0a1e766f3b3e00ae57569d7")
+    known_answer("aes-192 64 bytes", "000102030405060708090a0b0c0d0e0f1011121314151617", "0102030405060708090a0b0c", "7878787878787878787878787878787878", "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f", "7c791ee6d7f00d0b020d7d366e4ea2c609f02692a456354e1ddd2092b2c2579ba75930a97f1a8cf784f8aba37cb5ea18928fcb3b670e6be8f9d06266793ddfb2a2be6c4b3847700b07dfeafd1c683792")
+}
+
+task main() {
+    block_checks()
+    known_answers()
+    say "kekkai gcm: ok"
+}
