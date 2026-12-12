@@ -1,0 +1,208 @@
+-- Argon2id (RFC 9106) and BLAKE2b (RFC 7693), Slice 3 exit gate
+-- (implementation plan §5):
+--   * RFC 7693 Appendix A (BLAKE2b-512 of "abc"); BLAKE2b of the empty
+--     string, 256 and 128 bytes at other sizes (hashlib), the padding paths.
+--   * RFC 9106 §5.3 (Argon2id with secret and associated data, 4 lanes).
+--   * Argon2id known answers from pyca/cryptography (OpenSSL): the smallest
+--     parameters (4-byte tag, 8 KiB), H' for tags over 64 bytes with two
+--     lanes, secret and ad, and 1 MiB.
+--   * Every parameter and input changes the tag; refusals for parameters
+--     out of range, short salts, aliasing, failed buffers and no room.
+-- NIST has no Argon2 ACVP set and Wycheproof none in its pinned release;
+-- qual/ref/differential.py argon2 checks random cases against pyca and
+-- argon2-cffi (the reference C implementation).
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::core::{kk_hex, kk_unhex}
+use self::argon2::{kk_argon2id, kk_blake2b}
+
+task unhex(h: word) -> ByteBuffer {
+    pilot b = ByteBuffer::new()
+    if h != "-" { test_assert("hex " + h, kk_unhex(h, b)) }
+    give back b
+}
+
+task filled(n: int, v: int) -> ByteBuffer {
+    pilot b = ByteBuffer::with_capacity(n + 1)
+    repeat n times { b.write_byte(v) }
+    give back b
+}
+
+task counting(n: int) -> ByteBuffer {
+    pilot b = ByteBuffer::with_capacity(n + 1)
+    pilot mut i = 0
+    repeat n times {
+        b.write_byte(i & 255)
+        i += 1
+    }
+    give back b
+}
+
+task blake(label: word, n: int, data: ByteBuffer, want: word) -> void {
+    pilot out = ByteBuffer::new()
+    test_assert(label + " runs", kk_blake2b(n, data, out))
+    test_assert_word(label, want, kk_hex(out))
+    out.release()
+}
+
+task blake2b_checks() -> void {
+    pilot abc = ByteBuffer::new()
+    abc.write_word("abc")
+    blake("rfc7693 A", 64, abc, "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923")
+    pilot empty = ByteBuffer::new()
+    blake("empty", 64, empty, "786a02f742015903c6c6fd852552d272912f4740e15847618a86e217f71f5419d25e1031afee585313896444934eb04b903a685b1448b755d56f701afe9be2ce")
+    pilot b256 = counting(256)
+    blake("256 bytes, 32-byte digest", 32, b256, "39a7eb9fedc19aabc83425c6755dd90e6f9d0c804964a1f4aaeea3b9fb599835")
+    pilot b128 = counting(128)
+    blake("one full block, 1-byte digest", 1, b128, "f4")
+    pilot out = ByteBuffer::new()
+    test_assert("size 0 refused", not kk_blake2b(0, abc, out))
+    test_assert("size 65 refused", not kk_blake2b(65, abc, out))
+    test_assert("out = data refused", not kk_blake2b(32, abc, abc))
+    test_assert_int("refusals wrote nothing", 0, out.length())
+    abc.release()
+    empty.release()
+    b256.release()
+    b128.release()
+    out.release()
+}
+
+task tag(password: ByteBuffer, salt: ByteBuffer, secret: ByteBuffer, ad: ByteBuffer, t: int, m: int, p: int, n: int) -> word {
+    pilot out = ByteBuffer::new()
+    test_assert("argon2id runs", kk_argon2id(password, salt, secret, ad, t, m, p, n, out))
+    test_assert_int("tag length", n, out.length())
+    pilot h = kk_hex(out)
+    out.release()
+    give back h
+}
+
+task known_answers() -> void {
+    -- RFC 9106 §5.3.
+    pilot pw = filled(32, 1)
+    pilot salt = filled(16, 2)
+    pilot secret = filled(8, 3)
+    pilot ad = filled(12, 4)
+    test_assert_word("rfc9106 5.3", "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659", tag(pw, salt, secret, ad, 3, 32, 4, 32))
+    pilot none = ByteBuffer::new()
+    pilot s8 = ByteBuffer::new()
+    s8.write_word("saltsalt")
+    test_assert_word("smallest", "477bbdbc", tag(none, s8, none, none, 1, 8, 1, 4))
+    pilot word_pw = ByteBuffer::new()
+    word_pw.write_word("password")
+    pilot s16 = counting(16)
+    pilot k = ByteBuffer::new()
+    k.write_word("k")
+    pilot x = ByteBuffer::new()
+    x.write_word("x")
+    test_assert_word("100-byte tag, 2 lanes, K and X", "bfc1710490fff162d3c77a90917cdbf8f01f6facbb96417fae2ddde882d14dd7d42aee1333a800090a04570c6291f11b8471939ee120c6e273df0b9af4861e40c0171701a918a1254c2e47befcab32e1cdc2c036dabedf49cf5e30852ae8a2c437876d1d", tag(word_pw, s16, k, x, 2, 64, 2, 100))
+    test_assert_word("1 MiB", "fc224b9e25174c45b138824474630e16132cfffb6712bc641ca36dd6f8f99086", tag(word_pw, s16, none, none, 1, 1024, 1, 32))
+    -- Every input and parameter is bound into the tag.
+    pilot base = tag(word_pw, s16, k, x, 1, 16, 1, 32)
+    pilot pw2 = ByteBuffer::new()
+    pw2.write_word("passworD")
+    pilot salt2 = counting(17)
+    pilot k2 = ByteBuffer::new()
+    k2.write_word("K")
+    pilot x2 = ByteBuffer::new()
+    x2.write_word("X")
+    test_assert("password bound", base != tag(pw2, s16, k, x, 1, 16, 1, 32))
+    test_assert("salt bound", base != tag(word_pw, salt2, k, x, 1, 16, 1, 32))
+    test_assert("secret bound", base != tag(word_pw, s16, k2, x, 1, 16, 1, 32))
+    test_assert("ad bound", base != tag(word_pw, s16, k, x2, 1, 16, 1, 32))
+    test_assert("passes bound", base != tag(word_pw, s16, k, x, 2, 16, 1, 32))
+    test_assert("memory bound", base != tag(word_pw, s16, k, x, 1, 20, 1, 32))
+    test_assert("lanes bound", base != tag(word_pw, s16, k, x, 1, 16, 2, 32))
+    test_assert("length bound", base.substring(0, 32) != tag(word_pw, s16, k, x, 1, 16, 1, 16))
+    test_assert_word("deterministic", base, tag(word_pw, s16, k, x, 1, 16, 1, 32))
+    pw.release()
+    salt.release()
+    secret.release()
+    ad.release()
+    none.release()
+    s8.release()
+    word_pw.release()
+    s16.release()
+    k.release()
+    x.release()
+    pw2.release()
+    salt2.release()
+    k2.release()
+    x2.release()
+}
+
+task refusal_checks() -> void {
+    pilot pw = filled(8, 1)
+    pilot salt = filled(16, 2)
+    pilot none = ByteBuffer::new()
+    pilot out = ByteBuffer::new()
+    test_assert("0 passes refused", not kk_argon2id(pw, salt, none, none, 0, 64, 1, 32, out))
+    test_assert("memory under 8 per lane refused", not kk_argon2id(pw, salt, none, none, 1, 15, 2, 32, out))
+    test_assert("memory over the ceiling refused", not kk_argon2id(pw, salt, none, none, 1, 4194305, 1, 32, out))
+    test_assert("0 lanes refused", not kk_argon2id(pw, salt, none, none, 1, 64, 0, 32, out))
+    test_assert("256 lanes refused", not kk_argon2id(pw, salt, none, none, 1, 4096, 256, 32, out))
+    test_assert("3-byte tag refused", not kk_argon2id(pw, salt, none, none, 1, 64, 1, 3, out))
+    test_assert("huge tag refused", not kk_argon2id(pw, salt, none, none, 1, 64, 1, 1048577, out))
+    pilot short = filled(7, 2)
+    test_assert("7-byte salt refused", not kk_argon2id(pw, short, none, none, 1, 64, 1, 32, out))
+    test_assert("out = password refused", not kk_argon2id(pw, salt, none, none, 1, 64, 1, 32, pw))
+    test_assert("out = salt refused", not kk_argon2id(pw, salt, none, none, 1, 64, 1, 32, salt))
+    test_assert("out = secret refused", not kk_argon2id(pw, salt, out, none, 1, 64, 1, 32, out))
+    test_assert("out = ad refused", not kk_argon2id(pw, salt, none, out, 1, 64, 1, 32, out))
+    pilot mut broken = ByteBuffer::new()
+    broken.seek(5)
+    test_assert("failed password refused", not kk_argon2id(broken, salt, none, none, 1, 64, 1, 32, out))
+    test_assert("failed salt refused", not kk_argon2id(pw, broken, none, none, 1, 64, 1, 32, out))
+    test_assert("failed secret refused", not kk_argon2id(pw, salt, broken, none, 1, 64, 1, 32, out))
+    test_assert("failed ad refused", not kk_argon2id(pw, salt, none, broken, 1, 64, 1, 32, out))
+    test_assert("failed out refused", not kk_argon2id(pw, salt, none, none, 1, 64, 1, 32, broken))
+    test_assert_int("refusals wrote nothing", 0, out.length())
+    -- The tag is secret: a non-empty out without room is refused.
+    pilot mut tight = ByteBuffer::with_capacity(4)
+    tight.write_byte(1)
+    test_assert("no room refused", not kk_argon2id(pw, salt, none, none, 1, 64, 1, 32, tight))
+    test_assert_int("no room wrote nothing", 1, tight.length())
+    test_assert_int("inputs at 0", 0, pw.position() + salt.position())
+    pw.release()
+    salt.release()
+    none.release()
+    out.release()
+    short.release()
+    broken.release()
+    tight.release()
+}
+
+-- <t> <m> <lanes> <n> <password> <salt> <secret> <ad> <tag>; - is empty.
+task vector_checks(path: word) -> int {
+    pilot text = fs::read(path)
+    test_assert("vector file read: " + path, text.byte_length() > 0)
+    pilot mut count = 0
+    for each line in text.split("\n") {
+        if line == "" { continue }
+        pilot f = line.split(" ")
+        test_assert_int("vector fields", 9, f.length())
+        pilot pw = unhex(f[4])
+        pilot salt = unhex(f[5])
+        pilot secret = unhex(f[6])
+        pilot ad = unhex(f[7])
+        test_assert_word("argon2id case " + count.to_word(), f[8], tag(pw, salt, secret, ad, f[0].to_int(), f[1].to_int(), f[2].to_int(), f[3].to_int()))
+        pw.release()
+        salt.release()
+        secret.release()
+        ad.release()
+        count += 1
+    }
+    give back count
+}
+
+task main() {
+    -- qual/ref/differential.py points this at its own randomized file.
+    pilot diff_file = process::env("KEKKAI_ARGON2_FILE")
+    if diff_file != "" {
+        pilot cases = vector_checks(diff_file)
+        say "kekkai argon2 differential: " + cases.to_word() + " cases agree"
+        give back
+    }
+    blake2b_checks()
+    known_answers()
+    refusal_checks()
+    say "kekkai argon2: ok"
+}
