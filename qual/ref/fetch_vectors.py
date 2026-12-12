@@ -17,6 +17,10 @@ trusting for this):
   vectors/chacha20poly1305-wycheproof.txt
                              <key> <nonce> <aad> <msg> <ct> <tag> <1 valid / 0 invalid>
                              (empty fields are -)
+  vectors/aes-ecb-acvp.txt   <key> <pt> <ct>  (AFT cases of both directions)
+  vectors/aes-gcm-acvp.txt, vectors/aes-gcm-wycheproof.txt
+                             <key> <nonce> <aad> <pt> <ct> <tag> <1 valid / 0 invalid>
+                             (96-bit nonces and 128-bit tags only)
   vectors/fips203-keygen.txt <set> <d> <z> <ek> <dk>
   vectors/fips203-encap.txt  <set> <ek> <m> <c> <k>
   vectors/fips203-decap.txt  <set> <dk> <c> <k>
@@ -55,6 +59,8 @@ PINS = {
     "HMAC-SHA2-256-1.0": "6823ea87534e3d1317acaebb29110a0535fcc3a6d2621ca5ec6e14563bbbdbd4",
     "HMAC-SHA2-384-1.0": "47a2937d640dd0bc06770c6f42ccf34b5c66d3ee14de788166e5858992c2ff11",
     "HMAC-SHA2-512-1.0": "7ec25d51a11b12531c92e8b8e21bc5317546e1ce931e2a670db2573bd5664fbf",
+    "ACVP-AES-ECB-1.0": "a804bbe1b4efbb775ec5a365245739ffaedad50f43d91b07ede26733e0f3b256",
+    "ACVP-AES-GCM-1.0": "0703118c1f751f32cdb8d32b8e54d5f80eb9bbe7bb99b83a6b0221cb40b34f0e",
     "PBKDF-1.0": "09d0742e01e1ddfa484eeb1cbae3d2061620ebd6dc85fdabdbb2679713a6269f",
     "ML-KEM-keyGen-FIPS203": "1708c2d54d17a53577cd56694c002ef7a6687baaf05d567a077fee770a56d713",
     "ML-KEM-encapDecap-FIPS203": "42d4cf0816c9998fd43259ffd28773944be096a94dff2140346fa3f6de75f055",
@@ -76,6 +82,7 @@ WYCHEPROOF_PINS = {
     "pbkdf2_hmacsha384_test": "892613e78d38f1b81df77f1321a59a9fbf6d5c5d1c702126b9f709d7fd242483",
     "pbkdf2_hmacsha512_test": "6a764a448b7a283478340d58f5dc20455524e8589a935fb0d66fb851e997b1c8",
     "chacha20_poly1305_test": "fe61d25f90e1bde4461d00eafe61049e5f29bd999f36b766df9cda90906ad53d",
+    "aes_gcm_test": "985e5ecc172e181eaf49e89508b9470dcf478002eb7e8559c707eb42dc97dfe7",
 }
 HASH_NAMES = {"SHA3-224": "sha3-224", "SHA3-256": "sha3-256", "SHA3-384": "sha3-384",
               "SHA3-512": "sha3-512", "SHAKE-128": "shake128", "SHAKE-256": "shake256"}
@@ -179,14 +186,22 @@ def load_wycheproof(name, local):
 def wycheproof(local, report):
     def f(h):
         return h.lower() or "-"
-    hkdf, mac, pbkdf, aead = [], [], [], []
+    hkdf, mac, pbkdf, aead, gcm = [], [], [], [], []
+    gcm_other = 0
     for name in WYCHEPROOF_PINS:
         doc = load_wycheproof(name, local)
         alg = name.replace("_test", "").replace("_", "-")
         for g in doc["testGroups"]:
             for t in g["tests"]:
                 ok = {"valid": 1, "invalid": 0}[t["result"]]
-                if name.startswith("chacha20"):
+                if name.startswith("aes_gcm"):
+                    # Kekkai's AES-GCM takes 96-bit nonces and 128-bit tags only.
+                    if g["ivSize"] != 96 or g["tagSize"] != 128:
+                        gcm_other += 1
+                        continue
+                    gcm.append(f"{f(t['key'])} {f(t['iv'])} {f(t['aad'])} {f(t['msg'])} "
+                               f"{f(t['ct'])} {f(t['tag'])} {ok}")
+                elif name.startswith("chacha20"):
                     if ok and len(t["iv"]) != 24:
                         sys.exit("a valid ChaCha20-Poly1305 case with a non-96-bit nonce")
                     aead.append(f"{f(t['key'])} {f(t['iv'])} {f(t['aad'])} {f(t['msg'])} "
@@ -203,8 +218,10 @@ def wycheproof(local, report):
     (ROOT / "vectors" / "hkdf-wycheproof.txt").write_text("\n".join(hkdf) + "\n", encoding="ascii")
     (ROOT / "vectors" / "hmac-wycheproof.txt").write_text("\n".join(mac) + "\n", encoding="ascii")
     (ROOT / "vectors" / "chacha20poly1305-wycheproof.txt").write_text("\n".join(aead) + "\n", encoding="ascii")
+    (ROOT / "vectors" / "aes-gcm-wycheproof.txt").write_text("\n".join(gcm) + "\n", encoding="ascii")
     report.append(f"Wycheproof: {len(hkdf)} HKDF cases, {len(mac)} HMAC cases, "
-                  f"{len(pbkdf)} PBKDF2 cases, {len(aead)} ChaCha20-Poly1305 cases")
+                  f"{len(pbkdf)} PBKDF2 cases, {len(aead)} ChaCha20-Poly1305 cases, "
+                  f"{len(gcm)} AES-GCM cases ({gcm_other} with other nonce or tag sizes not in the file)")
     return pbkdf
 
 
@@ -222,6 +239,37 @@ def pbkdf(local, report, wycheproof_rows):
                         f"{t['keyLen'] // 8} {t['derivedKey'].lower()}")
     report.append(f"PBKDF-1.0: {len(rows)} AFT cases")
     (ROOT / "vectors" / "pbkdf2.txt").write_text("\n".join(rows + wycheproof_rows) + "\n", encoding="ascii")
+
+
+def aes(local, report):
+    """AES-ECB AFT cases (either direction is an encryption check) and
+    AES-GCM cases with 96-bit IVs and 128-bit tags."""
+    rows, other = [], 0
+    for g in load("ACVP-AES-ECB-1.0", local)["testGroups"]:
+        if g["testType"] != "AFT":
+            # MCT needs the 1000-iteration chains; see qual/ref/differential.py.
+            other += len(g["tests"])
+            continue
+        for t in g["tests"]:
+            rows.append(f"{t['key']} {t['pt']} {t['ct']}".lower())
+    (ROOT / "vectors" / "aes-ecb-acvp.txt").write_text("\n".join(rows) + "\n", encoding="ascii")
+    report.append(f"ACVP-AES-ECB-1.0: {len(rows)} AFT cases, {other} MCT cases not in this file")
+
+    def f(h):
+        return h.lower() or "-"
+    gcm, other = [], 0
+    for g in load("ACVP-AES-GCM-1.0", local)["testGroups"]:
+        if g["ivLen"] != 96 or g["tagLen"] != 128 or g["payloadLen"] % 8 or g["aadLen"] % 8:
+            other += len(g["tests"])
+            continue
+        for t in g["tests"]:
+            ok = 1 if t["testPassed"] is True else 0
+            # Failing decrypt cases carry no plaintext.
+            gcm.append(f"{f(t['key'])} {f(t['iv'])} {f(t['aad'])} {f(t.get('pt', ''))} "
+                       f"{f(t['ct'])} {f(t['tag'])} {ok}")
+    (ROOT / "vectors" / "aes-gcm-acvp.txt").write_text("\n".join(gcm) + "\n", encoding="ascii")
+    report.append(f"ACVP-AES-GCM-1.0: {len(gcm)} cases with 96-bit IVs and 128-bit tags, "
+                  f"{other} with other sizes not in this file")
 
 
 def fips203(local, report):
@@ -259,6 +307,7 @@ def main():
     fips180(args.local, report)
     fips198(args.local, report)
     pbkdf(args.local, report, wycheproof(args.wycheproof, report))
+    aes(args.local, report)
     fips203(args.local, report)
     print("\n".join(report))
 
