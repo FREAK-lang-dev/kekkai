@@ -1,7 +1,7 @@
 # 結界 Kekkai
 
 FREAK-native cryptography: SHA-3/SHAKE (FIPS 202), SHA-2 (FIPS 180-4),
-HMAC (FIPS 198-1), HKDF (RFC 5869) and ML-KEM-512/768/1024 (FIPS 203),
+HMAC (FIPS 198-1), HKDF (RFC 5869), PBKDF2 (RFC 8018) and ML-KEM-512/768/1024 (FIPS 203),
 written in FREAK with no C crypto underneath, on the LLVM and C
 backends of FREAK V3.5.
 
@@ -25,6 +25,7 @@ backends of FREAK V3.5.
 | `sha2` | SHA-224/256/384/512, one-shot and incremental | FIPS 180-4 |
 | `hmac` | HMAC-SHA-224/256/384/512, incremental, constant-time verify (tags down to 112 bits) | FIPS 198-1, RFC 2104 |
 | `hkdf` | HKDF extract / expand / one-shot over HMAC-SHA-2 | RFC 5869 |
+| `pbkdf2` | PBKDF2-HMAC-SHA-2 | RFC 8018 §5.2, SP 800-132 |
 | `mlkem` | ML-KEM-512/768/1024 keygen, encaps, decaps, key checks | FIPS 203 |
 
 ## Using it
@@ -122,11 +123,12 @@ buffer or one that already has room (they never make a buffer move).
 | NIST ACVP ML-KEM keyGen/encap/decap/key checks (240 cases) | `tests/mlkem_test.fk` | all pass, LLVM + C, `-O0/-O2/-O3` |
 | NIST ACVP SHA-2 (1747 byte-oriented AFT cases) | `tests/sha2_test.fk` | all pass, LLVM + C, `-O0/-O2/-O3` |
 | NIST ACVP HMAC-SHA2 (3900 cases), RFC 4231, Wycheproof HMAC (694, 430 bad tags refused), tamper + truncation tests | `tests/hmac_test.fk` | all pass, LLVM + C, `-O0/-O2/-O3` |
+| ACVP PBKDF (50) + Wycheproof PBKDF2 (234) | `tests/pbkdf2_test.fk` | all pass, LLVM + C, `-O0/-O2/-O3` |
 | RFC 5869 A.1-A.3, Wycheproof HKDF (252 cases, oversize requests refused) | `tests/hkdf_test.fk` | all pass, LLVM + C, `-O0/-O2/-O3` |
 | FIPS 203 Appendix A tables; mod-q reduce and divide on every input below 2^20, sampled (stride 65537) above | `tests/mlkem_test.fk` | pass |
 | Differential vs hashlib + PyCryptodome (3000 cases/run) | `qual/ref/differential.py fips202` | pass |
 | Differential vs kyber-py + pyca/cryptography (1200 checks/run) | `qual/ref/differential.py mlkem` | pass |
-| Differential SHA-2 / HMAC / HKDF vs hashlib + PyCryptodome + pyca (1200 + 1200 + 900 cases/run) | `qual/ref/differential.py sha2` | pass |
+| Differential SHA-2 / HMAC / HKDF / PBKDF2 vs hashlib + PyCryptodome + pyca (1200 + 1200 + 900 + 600 cases/run) | `qual/ref/differential.py sha2` | pass |
 | Compiler qualification (overflow traps, bounds, entropy fail-closed, conditional branches in selected `core` and ML-KEM arithmetic helpers; overflow-trap edges allowed) | `qual/run_qual.py` | pass |
 
 How the gate works, what each check proves and what it doesn't:

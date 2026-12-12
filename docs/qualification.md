@@ -35,6 +35,7 @@ needs a new run.
 | `test:sha2` | all 1747 byte-oriented NIST ACVP SHA-2 cases, padding/block boundary literals, incremental = one-shot for every chunk size around the block, damaged-state and limit refusals | `tests/sha2_test.fk` |
 | `test:hmac` | all 3900 NIST ACVP HMAC-SHA2 cases (truncated tags by prefix), RFC 4231, Wycheproof (valid tags verify, all 430 modified tags refused), every single-bit flip of tag, message and key refused, truncation bounds, refusals | `tests/hmac_test.fk` |
 | `test:hkdf` | RFC 5869 A.1-A.3 (PRK and OKM), Wycheproof (243 derive, 9 oversize requests refused), shorter outputs are prefixes of the longest, aliasing and no-room refusals | `tests/hkdf_test.fk` |
+| `test:pbkdf2` | all 50 ACVP PBKDF and 234 Wycheproof PBKDF2 cases, shorter outputs are prefixes, iteration/length/aliasing/no-room refusals | `tests/pbkdf2_test.fk` |
 | `test:readme` | the README's ML-KEM and HMAC/HKDF examples compile and give the printed answers | `tests/readme_example.fk` |
 | `test:entropy` | the OS randomness path fills and refuses bad sizes | `tests/entropy_test.fk` |
 | `trap:*` (11) | overflow on `+ - *` and negation, division and remainder by zero, `INT_MIN / -1`, list index out of bounds (get, set, negative) and use of a released buffer each stop the program before it goes on | `qual/traps/*.fk` |
@@ -64,7 +65,8 @@ every case:
   outputs, which pyca refuses, are the empty string by RFC 5869). Message
   lengths cluster around the 64- and 128-byte blocks; keys run past the
   block (hashed first); HKDF lengths include 1, HashLen ± 1 and
-  255 × HashLen.
+  255 × HashLen. PBKDF2 from hashlib.pbkdf2_hmac and PyCryptodome, up
+  to 1000 iterations.
 
 A disagreement between the references stops the run: it is investigated
 against the standard, never settled by majority vote.
@@ -93,7 +95,8 @@ Slice 3 exit item; not a measurement):
   assumption, as in every HMAC implementation); `kk_hmac_verify` compares
   with `kk_ct_bytes_equal`, which reads every byte and has no early exit,
   and checks the tag length (public) first.
-- **HKDF** branches on the requested length only.
+- **HKDF** branches on the requested length only; **PBKDF2** on the
+  length and the iteration count (both public).
 - **Copies:** key pads go straight into the state lanes (no padded-key
   buffer); scratch buffers are `crypto_wipe`d; states are zeroed by
   `kk_sha2_final`, `kk_hmac_final` and the `*_wipe` calls. List storage has

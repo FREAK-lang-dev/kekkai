@@ -13,8 +13,11 @@
 - `hkdf`: HKDF extract, expand and one-shot (RFC 5869) over HMAC-SHA-2.
   Outputs longer than 255 × HashLen, PRKs shorter than HashLen and output
   buffers that would have to move are refused.
-- Vectors: NIST ACVP SHA2 and HMAC-SHA2 sets, Project Wycheproof HKDF and
-  HMAC sets, all pinned by hash in docs/standards.md. Differential runs
+- `pbkdf2`: PBKDF2-HMAC-SHA-2 (RFC 8018 §5.2). Iterations run as two bare
+  compressions from the keyed hash values. SP 800-132's salt and iteration
+  floors are documented, not enforced.
+- Vectors: NIST ACVP SHA2, HMAC-SHA2 and PBKDF sets, Project Wycheproof
+  HKDF, HMAC and PBKDF2 sets, all pinned by hash in docs/standards.md. Differential runs
   against hashlib, PyCryptodome and pyca/cryptography
   (`qual/ref/differential.py sha2`).
 - `kk_sponge_absorb_range` is now exported.
