@@ -71,6 +71,13 @@ def reference_numbers():
     msg = bytes((i * 131 + 4) & 255 for i in range(64))
     info = bytes((i * 131 + 5) & 255 for i in range(16))
     refs["hmac-sha256/64B"] = {"hmac (OpenSSL)": timed(lambda: hmac.digest(key, msg, "sha256"), 2000)}
+    try:
+        from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
+        # OpenSSL runs the four lanes on threads where it can.
+        refs["argon2id/t3-m64MiB-p4"] = {"pyca/cryptography (C)": timed(
+            lambda: Argon2id(salt=msg, length=32, iterations=3, lanes=4, memory_cost=65536).derive(key), 1)}
+    except ImportError:
+        pass
     refs["pbkdf2-sha256/iteration"] = {"hashlib (OpenSSL)": timed(
         lambda: hashlib.pbkdf2_hmac("sha256", key, msg, 100000, 32), 1) / 100000}
     try:
