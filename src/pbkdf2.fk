@@ -1,0 +1,202 @@
+-- ===================================================================
+-- kekkai::pbkdf2: PBKDF2 with HMAC-SHA-224/256/384/512 (RFC 8018 §5.2,
+-- SP 800-132)
+-- ===================================================================
+--   kk_pbkdf2(bits, password, salt, iterations, n, out) -> bool
+-- appends n bytes of derived key to out. bits = 224, 256, 384 or 512
+-- picks the PRF. iterations from 1 to KK_PBKDF2_MAX_ITERATIONS, n from 0
+-- to KK_PBKDF2_MAX_BYTES.
+--
+-- Choosing the parameters is the caller's job: SP 800-132 asks for a salt
+-- of at least 16 random bytes and as many iterations as the deployment can
+-- afford (at least 1000; current guidance for HMAC-SHA-256 is far higher).
+-- Kekkai doesn't enforce them so the published test vectors still run.
+-- For new password storage prefer Argon2id (memory-hard) once Kekkai has
+-- it.
+--
+-- The output is secret: it goes only into an empty buffer or one that
+-- already has room for it (it never makes the buffer move), and out must
+-- not be the password or salt buffer. Every call answers false and appends
+-- nothing for a bad argument. Input buffers are left at read position 0.
+-- Timing depends only on lengths and the iteration count.
+-- ===================================================================
+
+use self::sha2block::{kk_sha256_blocks, kk_sha512_blocks}
+use self::hmac::{kk_hmac_init, kk_hmac_absorb, kk_hmac_final, kk_hmac_wipe}
+use self::core::{kk_wipe_list, kk_wipe_bytes, kk_secret_buffer, kk_same_buffer, kk_room_for}
+
+-- 2^24 iterations (16.7 million) and 1 MiB of output: far past any sane
+-- setting, low enough that a mistaken argument can't hang a program for
+-- days. RFC 8018's own limit on n is (2^32 - 1) * hLen.
+pilot KK_PBKDF2_MAX_ITERATIONS = 16777216
+pilot KK_PBKDF2_MAX_BYTES = 1048576
+-- The 0x80 padding bit as the top of a 32-bit word / 64-bit lane.
+pilot KK_PBKDF2_PAD32 = 0x80000000
+
+-- One padded SHA-2 block holding a digest (U, or the inner hash) as the
+-- end of a message that started with one keyed block (FIPS 180-4 §5.1):
+-- the digest words, the 1 bit, zeros, the length in bits. SHA-224/256
+-- words are 32 bits and go two per lane; SHA-384/512 words are lanes.
+task kk_pbkdf2_feed(buf: ByteBuffer, u: List<int>, bits: int) -> void {
+    pilot mut b = buf
+    b.clear()
+    if bits <= 256 {
+        pilot nw = bits >> 5
+        -- 64-byte key block + the digest, in bits.
+        pilot len = (64 + (nw << 2)) << 3
+        pilot mut k = 0
+        repeat while k < 16 {
+            b.write_int_be((kk_pbkdf2_word32(u, nw, k, len) << 32) | kk_pbkdf2_word32(u, nw, k + 1, len))
+            k += 2
+        }
+    } else {
+        pilot nw = bits >> 6
+        pilot len = (128 + (nw << 3)) << 3
+        pilot mut k = 0
+        repeat while k < 16 {
+            if k < nw {
+                b.write_int_be(u[k])
+            } else if k == nw {
+                b.write_int_be(1 << 63)
+            } else if k == 15 {
+                b.write_int_be(len)
+            } else {
+                b.write_int_be(0)
+            }
+            k += 1
+        }
+    }
+    b.seek(0)
+}
+
+-- Word k of the 16-word SHA-224/256 block built by kk_pbkdf2_feed.
+task kk_pbkdf2_word32(u: List<int>, nw: int, k: int, len: int) -> int {
+    if k < nw { give back u[k] }
+    if k == nw { give back KK_PBKDF2_PAD32 }
+    if k == 15 { give back len }
+    give back 0
+}
+
+-- The digest words of a finished hash value h[0 .. nw) (copied out).
+task kk_pbkdf2_copy(dst: List<int>, src: List<int>, from: int, n: int) -> void {
+    pilot mut i = 0
+    repeat while i < n {
+        dst[i] = src[from + i]
+        i += 1
+    }
+}
+
+-- F(P, S, c, i) of RFC 8018 §5.2 step 3, xored into the words of acc.
+-- hm is the HMAC state keyed with the password (inner hash value at 0..7,
+-- outer at 32..39); U_1 comes from a copy of it, U_2 .. U_c from two
+-- compressions each, straight from the keyed hash values.
+task kk_pbkdf2_block(bits: int, hm: List<int>, salt: ByteBuffer, iterations: int, index: int, acc: List<int>, buf: ByteBuffer) -> void {
+    pilot nw = kk_pbkdf2_words(bits)
+    -- U_1 = PRF(P, S || INT(i)).
+    pilot st: List<int> = []
+    st.reserve(hm.length())
+    for each v in hm { st.push(v) }
+    kk_hmac_absorb(st, salt)
+    pilot mut ib = ByteBuffer::with_capacity(4)
+    ib.write_byte((index >> 24) & 255)
+    ib.write_byte((index >> 16) & 255)
+    ib.write_byte((index >> 8) & 255)
+    ib.write_byte(index & 255)
+    kk_hmac_absorb(st, ib)
+    ib.release()
+    pilot mut ub = kk_secret_buffer(64)
+    kk_hmac_final(st, ub)
+    pilot u: List<int> = []
+    u.reserve(8)
+    ub.seek(0)
+    pilot mut k = 0
+    repeat while k < nw {
+        if bits <= 256 {
+            u.push((ub.read_byte() << 24) | (ub.read_byte() << 16) | (ub.read_byte() << 8) | ub.read_byte())
+        } else {
+            u.push(ub.read_int_be())
+        }
+        k += 1
+    }
+    kk_wipe_bytes(ub)
+    ub.release()
+    k = 0
+    repeat while k < nw {
+        acc[k] = u[k]
+        k += 1
+    }
+    -- U_j = PRF(P, U_{j-1}) for j = 2 .. c.
+    pilot work: List<int> = [0, 0, 0, 0, 0, 0, 0, 0]
+    pilot mut j = 1
+    repeat while j < iterations {
+        kk_pbkdf2_copy(work, hm, 0, 8)
+        kk_pbkdf2_feed(buf, u, bits)
+        if bits <= 256 { kk_sha256_blocks(work, 0, buf, 1) } else { kk_sha512_blocks(work, 0, buf, 1) }
+        kk_pbkdf2_copy(u, work, 0, nw)
+        kk_pbkdf2_copy(work, hm, 32, 8)
+        kk_pbkdf2_feed(buf, u, bits)
+        if bits <= 256 { kk_sha256_blocks(work, 0, buf, 1) } else { kk_sha512_blocks(work, 0, buf, 1) }
+        k = 0
+        repeat while k < nw {
+            u[k] = work[k]
+            acc[k] = acc[k] ^ work[k]
+            k += 1
+        }
+        j += 1
+    }
+    kk_wipe_list(u)
+    kk_wipe_list(work)
+}
+
+-- Digest words: 7 / 8 32-bit words for SHA-224/256, 6 / 8 64-bit words
+-- for SHA-384/512; 0 for an unknown size.
+task kk_pbkdf2_words(bits: int) -> int {
+    if bits == 224 { give back 7 }
+    if bits == 256 { give back 8 }
+    if bits == 384 { give back 6 }
+    if bits == 512 { give back 8 }
+    give back 0
+}
+
+-- DK = the first n bytes of T_1 || T_2 || ... (RFC 8018 §5.2), appended to
+-- out.
+task kk_pbkdf2(bits: int, password: ByteBuffer, salt: ByteBuffer, iterations: int, n: int, out: ByteBuffer) -> bool {
+    pilot nw = kk_pbkdf2_words(bits)
+    if nw == 0 or iterations < 1 or iterations > KK_PBKDF2_MAX_ITERATIONS { give back false }
+    if n < 0 or n > KK_PBKDF2_MAX_BYTES { give back false }
+    if password.status() != 0 or salt.status() != 0 or out.status() != 0 { give back false }
+    if kk_same_buffer(out, password) or kk_same_buffer(out, salt) { give back false }
+    if not kk_room_for(out, n) { give back false }
+    pilot mut o = out
+    if o.capacity() - o.length() < n { o.reserve(o.length() + n) }
+    pilot hl = bits >> 3
+    pilot hm = kk_hmac_init(bits, password)
+    pilot acc: List<int> = [0, 0, 0, 0, 0, 0, 0, 0]
+    pilot mut buf = kk_secret_buffer(128)
+    pilot mut made = 0
+    pilot mut index = 1
+    repeat while made < n {
+        kk_pbkdf2_block(bits, hm, salt, iterations, index, acc, buf)
+        pilot mut take = hl
+        if take > n - made { take = n - made }
+        -- T_i big-endian, cut to take bytes.
+        pilot mut t = 0
+        repeat while t < take {
+            pilot mut byte = 0
+            if bits <= 256 {
+                byte = (acc[t >> 2] >> (24 - ((t & 3) << 3))) & 255
+            } else {
+                byte = (acc[t >> 3] >> (56 - ((t & 7) << 3))) & 255
+            }
+            o.write_byte(byte)
+            t += 1
+        }
+        made += take
+        index += 1
+    }
+    kk_hmac_wipe(hm)
+    kk_wipe_list(acc)
+    kk_wipe_bytes(buf)
+    buf.release()
+    give back o.status() == 0
+}
