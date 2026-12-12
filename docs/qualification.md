@@ -36,6 +36,7 @@ needs a new run.
 | `test:hmac` | all 3900 NIST ACVP HMAC-SHA2 cases (truncated tags by prefix), RFC 4231, Wycheproof (valid tags verify, all 430 modified tags refused), every single-bit flip of tag, message and key refused, truncation bounds, refusals | `tests/hmac_test.fk` |
 | `test:hkdf` | RFC 5869 A.1-A.3 (PRK and OKM), Wycheproof (243 derive, 9 oversize requests refused), shorter outputs are prefixes of the longest, aliasing and no-room refusals | `tests/hkdf_test.fk` |
 | `test:pbkdf2` | all 50 ACVP PBKDF and 234 Wycheproof PBKDF2 cases, shorter outputs are prefixes, iteration/length/aliasing/no-room refusals | `tests/pbkdf2_test.fk` |
+| `test:aead` | RFC 8439 §2.4.2 and §2.5.2, keystream prefixes for every length 0..80, all 325 Wycheproof ChaCha20-Poly1305 cases (invalid ones refused with no plaintext written), every single-bit change of ciphertext, tag, aad, nonce and key refused, sealer nonces unique/counting/used-up/refused-seal-doesn't-spend, aliasing and no-room refusals | `tests/aead_test.fk` |
 | `test:readme` | the README's ML-KEM and HMAC/HKDF examples compile and give the printed answers | `tests/readme_example.fk` |
 | `test:entropy` | the OS randomness path fills and refuses bad sizes | `tests/entropy_test.fk` |
 | `trap:*` (11) | overflow on `+ - *` and negation, division and remainder by zero, `INT_MIN / -1`, list index out of bounds (get, set, negative) and use of a released buffer each stop the program before it goes on | `qual/traps/*.fk` |
@@ -68,6 +69,10 @@ every case:
   255 × HashLen. PBKDF2 from hashlib.pbkdf2_hmac and PyCryptodome, up
   to 1000 iterations.
 
+- `aead`: ChaCha20-Poly1305 sealed by pyca/cryptography and PyCryptodome;
+  Kekkai opens and re-seals each case, and refuses the same case with one
+  tag bit changed.
+
 A disagreement between the references stops the run: it is investigated
 against the standard, never settled by majority vote.
 
@@ -78,7 +83,7 @@ operation's best of several runs, and times hashlib, kyber-py and
 pyca/cryptography on the same machine for context. The numbers are
 evidence of where Kekkai stands, not targets.
 
-## Side-channel assessment: SHA-2, HMAC, HKDF
+## Side-channel assessment: SHA-2, HMAC, HKDF, PBKDF2, ChaCha20-Poly1305
 
 What the code does with secret data, read from the source (the plan's
 Slice 3 exit item; not a measurement):
@@ -103,7 +108,15 @@ Slice 3 exit item; not a measurement):
   no wipe guarantee in V3.5 (Freak-lang #463), so zeroing a state is best
   effort.
 
-Not covered: the shape check doesn't inspect the SHA-2 functions (their
+- **ChaCha20** (`chachablock`, generated) is additions, xors and
+  rotations on locals; the keystream position depends on lengths only.
+  **Poly1305** uses 26-bit limbs whose products and sums can't overflow,
+  and the final `h mod p` is a masked select, not a branch.
+  **`kk_chacha20_poly1305_open`** computes the tag over the ciphertext,
+  compares with `kk_ct_bytes_equal`, and only then decrypts: a forged
+  message costs the same up to the comparison and releases nothing.
+
+Not covered: the shape check doesn't inspect the SHA-2 or ChaCha20 functions (their
 loop branch is public, but the check can't tell public branches from
 secret ones), and no statistical timing test has run (plan §6 layer D).
 
