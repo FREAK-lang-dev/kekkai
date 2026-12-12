@@ -32,7 +32,10 @@ needs a new run.
 | `test:capability` | the integer, list, ByteBuffer and wipe semantics Kekkai relies on, as literal expectations | `tests/capability_test.fk`, [audit](audit/v35-integers-and-bytebuffers.md) |
 | `test:sha3` | all 828 byte-oriented NIST ACVP SHA-3/SHAKE cases, boundary literals, incremental = one-shot, refusals | `tests/sha3_test.fk` |
 | `test:mlkem` | FIPS 203 Appendix A tables, mod-q reduce/divide on every input below 2^20 and sampled above, all 240 ACVP ML-KEM cases, round trips, implicit rejection, refusals | `tests/mlkem_test.fk` |
-| `test:readme` | the README's ML-KEM example compiles and both sides agree | `tests/readme_example.fk` |
+| `test:sha2` | all 1747 byte-oriented NIST ACVP SHA-2 cases, padding/block boundary literals, incremental = one-shot for every chunk size around the block, damaged-state and limit refusals | `tests/sha2_test.fk` |
+| `test:hmac` | all 3900 NIST ACVP HMAC-SHA2 cases (truncated tags by prefix), RFC 4231, Wycheproof (valid tags verify, all 430 modified tags refused), every single-bit flip of tag, message and key refused, truncation bounds, refusals | `tests/hmac_test.fk` |
+| `test:hkdf` | RFC 5869 A.1-A.3 (PRK and OKM), Wycheproof (243 derive, 9 oversize requests refused), shorter outputs are prefixes of the longest, aliasing and no-room refusals | `tests/hkdf_test.fk` |
+| `test:readme` | the README's ML-KEM and HMAC/HKDF examples compile and give the printed answers | `tests/readme_example.fk` |
 | `test:entropy` | the OS randomness path fills and refuses bad sizes | `tests/entropy_test.fk` |
 | `trap:*` (11) | overflow on `+ - *` and negation, division and remainder by zero, `INT_MIN / -1`, list index out of bounds (get, set, negative) and use of a released buffer each stop the program before it goes on | `qual/traps/*.fk` |
 | `entropy:*` (2) | with the OS generator failing (getrandom EIO; no source at all), the program stops between BEFORE and AFTER: nothing random is handed out | `qual/entropy/*.c` (LD_PRELOAD) |
@@ -56,6 +59,13 @@ every case:
   report counts those cases. (The dk bytes are also fixed by the ACVP
   keyGen vectors.)
 
+- `sha2`: SHA-2 and HMAC from CPython hashlib/hmac (OpenSSL) and
+  PyCryptodome; HKDF from pyca/cryptography and PyCryptodome (zero-length
+  outputs, which pyca refuses, are the empty string by RFC 5869). Message
+  lengths cluster around the 64- and 128-byte blocks; keys run past the
+  block (hashed first); HKDF lengths include 1, HashLen ± 1 and
+  255 × HashLen.
+
 A disagreement between the references stops the run: it is investigated
 against the standard, never settled by majority vote.
 
@@ -65,6 +75,34 @@ against the standard, never settled by majority vote.
 operation's best of several runs, and times hashlib, kyber-py and
 pyca/cryptography on the same machine for context. The numbers are
 evidence of where Kekkai stands, not targets.
+
+## Side-channel assessment: SHA-2, HMAC, HKDF
+
+What the code does with secret data, read from the source (the plan's
+Slice 3 exit item; not a measurement):
+
+- **Compression** (`sha2block`, generated): every round is the same
+  sequence of additions, `&`, `|`, `^`, shifts and rotations on locals. The
+  round constants are literals in the code, never a table indexed by data;
+  there is no data-dependent branch, index or trap (sums are bounded so the
+  overflow checks never fire). The only branch is the loop over a public
+  block count.
+- **Absorbing and padding** branch on lengths and the pending count only;
+  the message bytes are moved, never inspected.
+- **HMAC** key handling branches on the key's length (public by
+  assumption, as in every HMAC implementation); `kk_hmac_verify` compares
+  with `kk_ct_bytes_equal`, which reads every byte and has no early exit,
+  and checks the tag length (public) first.
+- **HKDF** branches on the requested length only.
+- **Copies:** key pads go straight into the state lanes (no padded-key
+  buffer); scratch buffers are `crypto_wipe`d; states are zeroed by
+  `kk_sha2_final`, `kk_hmac_final` and the `*_wipe` calls. List storage has
+  no wipe guarantee in V3.5 (Freak-lang #463), so zeroing a state is best
+  effort.
+
+Not covered: the shape check doesn't inspect the SHA-2 functions (their
+loop branch is public, but the check can't tell public branches from
+secret ones), and no statistical timing test has run (plan §6 layer D).
 
 ## What the gate does not show
 
