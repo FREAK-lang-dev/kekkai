@@ -1,0 +1,192 @@
+-- HKDF (RFC 5869), Slice 3 exit gate (implementation plan §5):
+--   * RFC 5869 Appendix A.1-A.3, PRK and OKM.
+--   * Wycheproof HKDF-SHA-256/384/512 (vectors/hkdf-wycheproof.txt, pinned
+--     in docs/standards.md): every valid case equal, every invalid case
+--     (output longer than 255 * HashLen) refused.
+--   * Expand in one call equals expand cut at every block boundary;
+--     extract + expand equals the one-shot.
+--   * Every refusal: sizes, short PRK, aliasing, outputs that would move.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::core::{kk_hex, kk_unhex}
+use self::hkdf::{kk_hkdf, kk_hkdf_extract, kk_hkdf_expand}
+
+task unhex(h: word) -> ByteBuffer {
+    pilot b = ByteBuffer::new()
+    if h != "-" { test_assert("hex " + h, kk_unhex(h, b)) }
+    give back b
+}
+
+task rfc5869_checks() -> void {
+    -- RFC 5869 Appendix A.1-A.3 (SHA-256).
+    pilot rfc_ikm: List<word> = ["0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b", "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f", "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"]
+    pilot rfc_salt: List<word> = ["000102030405060708090a0b0c", "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeaf", "-"]
+    pilot rfc_info: List<word> = ["f0f1f2f3f4f5f6f7f8f9", "b0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff", "-"]
+    pilot rfc_len: List<int> = [42, 82, 42]
+    pilot rfc_prk: List<word> = ["077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5", "06a6b88c5853361a06104c9ceb35b45cef760014904671014a193f40c15fc244", "19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04"]
+    pilot rfc_okm: List<word> = ["3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865", "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71cc30c58179ec3e87c14c01d5c1f3434f1d87", "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8"]
+    pilot mut i = 0
+    repeat while i < rfc_ikm.length() {
+        pilot ikm = unhex(rfc_ikm[i])
+        pilot salt = unhex(rfc_salt[i])
+        pilot info = unhex(rfc_info[i])
+        pilot prk = ByteBuffer::new()
+        test_assert("extract", kk_hkdf_extract(256, salt, ikm, prk))
+        test_assert_word("rfc5869 A." + (i + 1).to_word() + " PRK", rfc_prk[i], kk_hex(prk))
+        pilot okm = ByteBuffer::new()
+        test_assert("expand", kk_hkdf_expand(256, prk, info, rfc_len[i], okm))
+        test_assert_word("rfc5869 A." + (i + 1).to_word() + " OKM", rfc_okm[i], kk_hex(okm))
+        pilot one = ByteBuffer::new()
+        test_assert("one-shot", kk_hkdf(256, salt, ikm, info, rfc_len[i], one))
+        test_assert_word("rfc5869 A." + (i + 1).to_word() + " one-shot", rfc_okm[i], kk_hex(one))
+        test_assert_int("ikm at 0", 0, ikm.position())
+        test_assert_int("prk at 0", 0, prk.position())
+        ikm.release()
+        salt.release()
+        info.release()
+        prk.release()
+        okm.release()
+        one.release()
+        i += 1
+    }
+}
+
+-- Every case in a vector file: <alg> <ikm> <salt> <info> <size> <okm> <valid>.
+task wycheproof_checks(path: word) -> int {
+    pilot text = fs::read(path)
+    test_assert("vector file read: " + path, text.byte_length() > 0)
+    pilot lines = text.split("\n")
+    pilot mut count = 0
+    for each line in lines {
+        if line == "" { continue }
+        pilot f = line.split(" ")
+        test_assert_int("vector fields", 7, f.length())
+        pilot mut bits = 0
+        if f[0] == "hkdf-sha256" { bits = 256 }
+        else if f[0] == "hkdf-sha384" { bits = 384 }
+        else if f[0] == "hkdf-sha512" { bits = 512 }
+        else { test_assert("known algorithm " + f[0], false) }
+        pilot ikm = unhex(f[1])
+        pilot salt = unhex(f[2])
+        pilot info = unhex(f[3])
+        pilot n = f[4].to_int()
+        pilot okm = ByteBuffer::new()
+        pilot fine = kk_hkdf(bits, salt, ikm, info, n, okm)
+        if f[6] == "1" {
+            test_assert("wycheproof valid case derives", fine)
+            pilot mut want = f[5]
+            if want == "-" { want = "" }
+            test_assert_word("wycheproof " + f[0] + " size " + n.to_word(), want, kk_hex(okm))
+        } else {
+            test_assert("wycheproof invalid case refused: " + f[0] + " size " + n.to_word(), not fine)
+            test_assert_int("refused case wrote nothing", 0, okm.length())
+        }
+        ikm.release()
+        salt.release()
+        info.release()
+        okm.release()
+        count += 1
+    }
+    give back count
+}
+
+-- The test message pattern: byte i is (7i + 3) mod 256.
+task pattern(n: int) -> ByteBuffer {
+    pilot b = ByteBuffer::with_capacity(n + 1)
+    pilot mut i = 0
+    repeat while i < n {
+        b.write_byte((i * 7 + 3) & 255)
+        i += 1
+    }
+    give back b
+}
+
+task length_checks() -> void {
+    pilot sizes: List<int> = [224, 256, 384, 512]
+    for each bits in sizes {
+        pilot hl = bits >> 3
+        pilot prk = pattern(hl)
+        pilot info = pattern(5)
+        pilot full = ByteBuffer::new()
+        test_assert("longest expand", kk_hkdf_expand(bits, prk, info, 255 * hl, full))
+        test_assert_int("longest expand length", 255 * hl, full.length())
+        pilot whole = kk_hex(full)
+        -- Every shorter output is a prefix of the longest (§2.3).
+        pilot lens: List<int> = [0, 1, hl - 1, hl, hl + 1, 2 * hl, 254 * hl + 1]
+        for each n in lens {
+            pilot part = ByteBuffer::new()
+            test_assert("expand " + n.to_word(), kk_hkdf_expand(bits, prk, info, n, part))
+            test_assert_word("prefix sha" + bits.to_word() + " " + n.to_word(), whole.substring(0, 2 * n), kk_hex(part))
+            part.release()
+        }
+        pilot over = ByteBuffer::new()
+        test_assert("255 * HashLen + 1 refused", not kk_hkdf_expand(bits, prk, info, 255 * hl + 1, over))
+        test_assert("negative length refused", not kk_hkdf_expand(bits, prk, info, 0 - 1, over))
+        test_assert_int("refusals wrote nothing", 0, over.length())
+        over.release()
+        full.release()
+        prk.release()
+        info.release()
+    }
+}
+
+task refusal_checks() -> void {
+    pilot ikm = pattern(22)
+    pilot salt = pattern(13)
+    pilot info = pattern(10)
+    pilot out = ByteBuffer::new()
+    test_assert("hkdf-255 refused", not kk_hkdf(255, salt, ikm, info, 32, out))
+    test_assert("hkdf-1 refused", not kk_hkdf_expand(1, ikm, info, 32, out))
+    test_assert("extract-0 refused", not kk_hkdf_extract(0, salt, ikm, out))
+    -- A PRK shorter than HashLen is refused.
+    pilot short = pattern(31)
+    test_assert("short prk refused", not kk_hkdf_expand(256, short, info, 32, out))
+    pilot p32 = pattern(32)
+    test_assert("32-byte prk fine", kk_hkdf_expand(256, p32, info, 0, out))
+    p32.release()
+    test_assert_int("refusals wrote nothing", 0, out.length())
+    -- out must not be the prk or the info buffer.
+    pilot prk = pattern(32)
+    test_assert("out = prk refused", not kk_hkdf_expand(256, prk, info, 8, prk))
+    test_assert("out = info refused", not kk_hkdf_expand(256, prk, info, 8, info))
+    test_assert("prk = salt refused", not kk_hkdf_extract(256, salt, ikm, salt))
+    test_assert("prk = ikm refused", not kk_hkdf_extract(256, salt, ikm, ikm))
+    test_assert("one-shot out = info refused", not kk_hkdf(256, salt, ikm, info, 8, info))
+    test_assert_int("prk untouched", 32, prk.length())
+    test_assert_int("info untouched", 10, info.length())
+    -- A secret output never makes a non-empty buffer move.
+    pilot mut tight = ByteBuffer::with_capacity(4)
+    tight.write_byte(1)
+    test_assert("no room refused", not kk_hkdf_expand(256, prk, info, 8, tight))
+    test_assert_int("no room wrote nothing", 1, tight.length())
+    pilot mut roomy = ByteBuffer::with_capacity(64)
+    roomy.write_byte(1)
+    test_assert("room enough", kk_hkdf_expand(256, prk, info, 8, roomy))
+    test_assert_int("appended after the byte", 9, roomy.length())
+    -- Failed buffers are refused.
+    pilot mut broken = ByteBuffer::new()
+    broken.seek(5)
+    test_assert("failed salt refused", not kk_hkdf(256, broken, ikm, info, 8, out))
+    test_assert("failed ikm refused", not kk_hkdf(256, salt, broken, info, 8, out))
+    test_assert("failed info refused", not kk_hkdf(256, salt, ikm, broken, 8, out))
+    test_assert("failed out refused", not kk_hkdf(256, salt, ikm, info, 8, broken))
+    test_assert("failed prk refused", not kk_hkdf_expand(256, broken, info, 8, out))
+    test_assert_int("failed buffers wrote nothing", 0, out.length())
+    ikm.release()
+    salt.release()
+    info.release()
+    out.release()
+    short.release()
+    prk.release()
+    tight.release()
+    roomy.release()
+    broken.release()
+}
+
+task main() {
+    rfc5869_checks()
+    length_checks()
+    refusal_checks()
+    pilot n = wycheproof_checks("vectors/hkdf-wycheproof.txt")
+    test_assert("all Wycheproof cases ran", n == 252)
+    say "kekkai hkdf: ok (" + n.to_word() + " Wycheproof cases)"
+}
