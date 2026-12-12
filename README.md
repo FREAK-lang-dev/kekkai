@@ -134,7 +134,9 @@ A sealer picks every nonce itself (8 random bytes, then a 32-bit counter)
 and spends it before sealing, so a nonce never repeats under one sealer;
 it refuses to seal after 2^32 messages. Sealers that share a key stay
 apart through their random prefixes (q of them collide with probability
-below q²/2^65). With
+below q²/2^65). That holds only for sealers made by `kk_aead_sealer`: a
+sealer is a plain list that counts in place, so never copy one, restore an
+older copy or keep two live copies of it, or the copies repeat nonces. With
 `kk_chacha20_poly1305_seal` you pick the nonce, and a repeat under the
 same key breaks both confidentiality and authenticity.
 
