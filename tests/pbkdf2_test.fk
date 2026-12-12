@@ -1,0 +1,129 @@
+-- PBKDF2-HMAC-SHA-2 (RFC 8018 §5.2, SP 800-132), Slice 3 exit gate:
+--   * NIST ACVP PBKDF (50 cases, HMAC-SHA2-224, up to 10000 iterations)
+--     and Wycheproof PBKDF2-HMAC-SHA-224/256/384/512 (234 cases, RFC 7914
+--     §11 among them), pinned in docs/standards.md (vectors/pbkdf2.txt).
+--   * Shorter outputs are prefixes of longer ones; every refusal.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::core::{kk_hex, kk_unhex}
+use self::pbkdf2::{kk_pbkdf2}
+
+task unhex(h: word) -> ByteBuffer {
+    pilot b = ByteBuffer::new()
+    if h != "-" { test_assert("hex " + h, kk_unhex(h, b)) }
+    give back b
+}
+
+-- Every case in a vector file: <alg> <password> <salt> <iterations> <n> <dk>.
+task vector_checks(path: word) -> int {
+    pilot text = fs::read(path)
+    test_assert("vector file read: " + path, text.byte_length() > 0)
+    pilot lines = text.split("\n")
+    pilot mut count = 0
+    for each line in lines {
+        if line == "" { continue }
+        pilot f = line.split(" ")
+        test_assert_int("vector fields", 6, f.length())
+        pilot mut bits = 0
+        if f[0] == "pbkdf2-sha224" { bits = 224 }
+        else if f[0] == "pbkdf2-sha256" { bits = 256 }
+        else if f[0] == "pbkdf2-sha384" { bits = 384 }
+        else if f[0] == "pbkdf2-sha512" { bits = 512 }
+        else { test_assert("known algorithm " + f[0], false) }
+        pilot password = unhex(f[1])
+        pilot salt = unhex(f[2])
+        pilot dk = ByteBuffer::new()
+        test_assert("pbkdf2 derives", kk_pbkdf2(bits, password, salt, f[3].to_int(), f[4].to_int(), dk))
+        pilot mut want = f[5]
+        if want == "-" { want = "" }
+        pilot answer = kk_hex(dk)
+        if answer != want {
+            say "PBKDF2 mismatch: " + f[0] + " iterations " + f[3] + " length " + f[4]
+            test_assert_word("pbkdf2 " + f[0], want, answer)
+        }
+        password.release()
+        salt.release()
+        dk.release()
+        count += 1
+    }
+    give back count
+}
+
+task pattern(n: int) -> ByteBuffer {
+    pilot b = ByteBuffer::with_capacity(n + 1)
+    pilot mut i = 0
+    repeat while i < n {
+        b.write_byte((i * 7 + 3) & 255)
+        i += 1
+    }
+    give back b
+}
+
+task prefix_checks() -> void {
+    pilot sizes: List<int> = [224, 256, 384, 512]
+    pilot pw = pattern(9)
+    pilot salt = pattern(16)
+    for each bits in sizes {
+        pilot hl = bits >> 3
+        pilot full = ByteBuffer::new()
+        test_assert("three blocks", kk_pbkdf2(bits, pw, salt, 3, 3 * hl, full))
+        pilot whole = kk_hex(full)
+        pilot lens: List<int> = [0, 1, hl - 1, hl, hl + 1, 2 * hl + 5]
+        for each n in lens {
+            pilot part = ByteBuffer::new()
+            test_assert("pbkdf2 " + n.to_word(), kk_pbkdf2(bits, pw, salt, 3, n, part))
+            test_assert_word("prefix sha" + bits.to_word() + " " + n.to_word(), whole.substring(0, 2 * n), kk_hex(part))
+            part.release()
+        }
+        full.release()
+    }
+    test_assert_int("password at 0", 0, pw.position())
+    test_assert_int("salt at 0", 0, salt.position())
+    pw.release()
+    salt.release()
+}
+
+task refusal_checks() -> void {
+    pilot pw = pattern(8)
+    pilot salt = pattern(16)
+    pilot out = ByteBuffer::new()
+    test_assert("pbkdf2-255 refused", not kk_pbkdf2(255, pw, salt, 1, 32, out))
+    test_assert("0 iterations refused", not kk_pbkdf2(256, pw, salt, 0, 32, out))
+    test_assert("negative iterations refused", not kk_pbkdf2(256, pw, salt, 0 - 1, 32, out))
+    test_assert("2^24 + 1 iterations refused", not kk_pbkdf2(256, pw, salt, 16777217, 32, out))
+    test_assert("negative length refused", not kk_pbkdf2(256, pw, salt, 1, 0 - 1, out))
+    test_assert("1 MiB + 1 refused", not kk_pbkdf2(256, pw, salt, 1, 1048577, out))
+    test_assert("out = password refused", not kk_pbkdf2(256, pw, salt, 1, 32, pw))
+    test_assert("out = salt refused", not kk_pbkdf2(256, pw, salt, 1, 32, salt))
+    test_assert_int("refusals wrote nothing", 0, out.length())
+    test_assert_int("password untouched", 8, pw.length())
+    pilot mut tight = ByteBuffer::with_capacity(4)
+    tight.write_byte(1)
+    test_assert("no room refused", not kk_pbkdf2(256, pw, salt, 1, 8, tight))
+    test_assert_int("no room wrote nothing", 1, tight.length())
+    pilot mut broken = ByteBuffer::new()
+    broken.seek(5)
+    test_assert("failed password refused", not kk_pbkdf2(256, broken, salt, 1, 8, out))
+    test_assert("failed salt refused", not kk_pbkdf2(256, pw, broken, 1, 8, out))
+    test_assert("failed out refused", not kk_pbkdf2(256, pw, salt, 1, 8, broken))
+    test_assert_int("failed buffers wrote nothing", 0, out.length())
+    pw.release()
+    salt.release()
+    out.release()
+    tight.release()
+    broken.release()
+}
+
+task main() {
+    -- qual/ref/differential.py points this at its own randomized file.
+    pilot diff_file = process::env("KEKKAI_PBKDF2_FILE")
+    if diff_file != "" {
+        pilot cases = vector_checks(diff_file)
+        say "kekkai pbkdf2 differential: " + cases.to_word() + " cases agree"
+        give back
+    }
+    prefix_checks()
+    refusal_checks()
+    pilot n = vector_checks("vectors/pbkdf2.txt")
+    test_assert("all PBKDF2 vector cases ran", n == 284)
+    say "kekkai pbkdf2: ok (" + n.to_word() + " ACVP + Wycheproof cases)"
+}
