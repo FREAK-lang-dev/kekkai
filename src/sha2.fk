@@ -81,7 +81,7 @@ task kk_sha2_init(bits: int) -> List<int> {
 }
 
 -- The state at base is live: in range, right tag, a known digest size and
--- phase, and a pending count inside the block. A damaged state is refused
+-- phase, and a pending count that matches the length. A damaged state is refused
 -- instead of indexing out of range.
 task kk_sha2_live_at(st: List<int>, base: int) -> bool {
     if base < 0 or st.length() < base + KK_SHA2_SIZE { give back false }
@@ -92,6 +92,8 @@ task kk_sha2_live_at(st: List<int>, base: int) -> bool {
     if pos < 0 or pos >= kk_sha2_block_bytes(bits) { give back false }
     pilot len = st[base + KK_SHA2_LEN]
     if len < 0 or len > KK_SHA2_MAX { give back false }
+    -- The pending count is the length modulo the block size (a power of 2).
+    if pos != (len & (kk_sha2_block_bytes(bits) - 1)) { give back false }
     pilot phase = st[base + KK_SHA2_PHASE]
     give back phase == KK_SHA2_ABSORB or phase == KK_SHA2_DONE
 }

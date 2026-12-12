@@ -205,6 +205,8 @@ task refusal_checks() -> void {
     dmg[27] = 0
     dmg[25] = 0 - 5
     test_assert("negative length refused", not kk_sha2_absorb(dmg, data))
+    dmg[25] = 1
+    test_assert("length without its pending byte refused", not kk_sha2_absorb(dmg, data))
     dmg[25] = 0
     dmg[28] = 0
     test_assert("missing tag refused", not kk_sha2_absorb(dmg, data))
@@ -216,6 +218,7 @@ task refusal_checks() -> void {
     -- A message past 2^61 - 1 bytes is refused (the counter is close).
     pilot big = kk_sha2_init(384)
     big[25] = 0x1FFFFFFFFFFFFFFF - 4
+    big[24] = (0x1FFFFFFFFFFFFFFF - 4) & 127
     test_assert("message past the limit refused", not kk_sha2_absorb(big, data))
     test_assert("up to the limit fine", kk_sha2_absorb_range(big, data, 0, 4))
     -- A list that isn't a SHA-2 state is refused.
@@ -234,8 +237,14 @@ task refusal_checks() -> void {
     test_assert("absorb", kk_sha2_absorb(w, data))
     kk_sha2_wipe(w)
     test_assert("absorb after wipe refused", not kk_sha2_absorb(w, data))
+    -- Every slot is zero except the phase (27), which reads done.
+    test_assert_int("wiped phase is done", 2, w[27])
     pilot mut nonzero = 0
-    for each v in w { if v != 0 and v != 2 { nonzero += 1 } }
+    pilot mut wi = 0
+    for each v in w {
+        if wi != 27 and v != 0 { nonzero += 1 }
+        wi += 1
+    }
     test_assert_int("wipe zeroed the state", 0, nonzero)
     data.release()
     out.release()
