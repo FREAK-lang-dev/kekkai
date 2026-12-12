@@ -20,11 +20,11 @@
 --
 -- kk_hmac_verify refuses tags shorter than KK_HMAC_MIN_TAG bytes: each
 -- guess at a λ-bit tag succeeds with probability 2^-λ (SP 800-107 Rev. 1
--- §5.3.4), and Kekkai doesn't count guesses for you.
+-- §5.3), and Kekkai doesn't count guesses for you.
 --
 -- Keys of any length are taken (FIPS 198-1 §4: longer than the block,
 -- they are hashed first). A key shorter than bits / 16 bytes gives less
--- than the hash's security strength (SP 800-107 Rev. 1 §5.3.4): that is
+-- than the hash's security strength (SP 800-107 Rev. 1 §5.3): that is
 -- the caller's choice. The state holds key-derived values: it is wiped by
 -- kk_hmac_final and kk_hmac_wipe. Timing depends only on lengths.
 -- ===================================================================
@@ -39,8 +39,10 @@ pilot KK_HMAC_HALF = 32         -- = the SHA-2 state size
 pilot KK_HMAC_MAGIC = 64        -- KK_HMAC_TAG while the state is live
 pilot KK_HMAC_SIZE = 66
 pilot KK_HMAC_TAG = 0x4B4B484D  -- "KKHM"
--- The shortest tag kk_hmac_verify takes (bytes): 2^-128 per guess.
-pilot KK_HMAC_MIN_TAG = 16
+-- The shortest tag kk_hmac_verify takes (bytes): 112 bits, the smallest
+-- security strength NIST still approves (SP 800-131A Rev. 2), and
+-- half of an HMAC-SHA-224 tag. A forgery guess succeeds with 2^-112.
+pilot KK_HMAC_MIN_TAG = 14
 
 -- Copy entries from .. from + n of src into a fresh list.
 task kk_hmac_part(src: List<int>, from: int, n: int) -> List<int> {
