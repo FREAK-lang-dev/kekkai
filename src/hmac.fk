@@ -29,56 +29,25 @@
 -- kk_hmac_final and kk_hmac_wipe. Timing depends only on lengths.
 -- ===================================================================
 
-use self::sha2::{kk_sha2_init, kk_sha2_live, kk_sha2_absorb, kk_sha2_absorb_range, kk_sha2_final, kk_sha2_wipe, kk_sha2_block_bytes}
+use self::sha2::{kk_sha2_init, kk_sha2_absorb, kk_sha2_final, kk_sha2_block_bytes, kk_sha2_init_at, kk_sha2_absorbing_at, kk_sha2_absorb_at, kk_sha2_absorb_key_block, kk_sha2_final_at}
 use self::core::{kk_wipe_list, kk_wipe_bytes, kk_secret_buffer, kk_ct_bytes_equal}
 
--- State layout: one List<int>.
+-- State layout: one List<int> holding two SHA-2 states side by side
+-- (kekkai::sha2 works on them in place).
 --   0..31   the inner SHA-2 state, after absorbing K0 xor ipad (§4 steps 4-6)
 --   32..63  the outer SHA-2 state, after absorbing K0 xor opad (steps 7, 9)
-pilot KK_HMAC_HALF = 32         -- = the SHA-2 state size
+pilot KK_HMAC_OUTER = 32        -- = the SHA-2 state size
 pilot KK_HMAC_MAGIC = 64        -- KK_HMAC_TAG while the state is live
+pilot KK_HMAC_BITS = 65
 pilot KK_HMAC_SIZE = 66
 pilot KK_HMAC_TAG = 0x4B4B484D  -- "KKHM"
+-- ipad / opad (§3) repeated over an 8-byte lane.
+pilot KK_HMAC_IPAD = 0x3636363636363636
+pilot KK_HMAC_OPAD = 0x5C5C5C5C5C5C5C5C
 -- The shortest tag kk_hmac_verify takes (bytes): 112 bits, the smallest
 -- security strength NIST still approves (SP 800-131A Rev. 2), and
 -- half of an HMAC-SHA-224 tag. A forgery guess succeeds with 2^-112.
 pilot KK_HMAC_MIN_TAG = 14
-
--- Copy entries from .. from + n of src into a fresh list.
-task kk_hmac_part(src: List<int>, from: int, n: int) -> List<int> {
-    pilot xs: List<int> = []
-    xs.reserve(n)
-    pilot mut i = 0
-    repeat while i < n {
-        xs.push(src[from + i])
-        i += 1
-    }
-    give back xs
-}
-
--- Copy part (n entries) back into dst at from.
-task kk_hmac_store(dst: List<int>, from: int, part: List<int>) -> void {
-    pilot mut i = 0
-    repeat while i < part.length() {
-        dst[from + i] = part[i]
-        i += 1
-    }
-}
-
--- K0 xor pad (one block) absorbed into a fresh SHA-bits state.
-task kk_hmac_keyed(bits: int, k0: ByteBuffer, pad: int) -> List<int> {
-    pilot block = kk_sha2_block_bytes(bits)
-    pilot mut k = k0
-    pilot mut padded = kk_secret_buffer(block)
-    k.seek(0)
-    repeat block times { padded.write_byte(k.read_byte() ^ pad) }
-    k.seek(0)
-    pilot st = kk_sha2_init(bits)
-    kk_sha2_absorb(st, padded)
-    kk_wipe_bytes(padded)
-    padded.release()
-    give back st
-}
 
 -- A fresh HMAC-bits state for key; an empty list for an unknown size or a
 -- key buffer whose status isn't 0 (every other call refuses it).
@@ -91,7 +60,9 @@ task kk_hmac_init(bits: int, key: ByteBuffer) -> List<int> {
     -- zero-padded to one block.
     pilot mut k0 = kk_secret_buffer(block)
     if key.length() > block {
-        kk_hmac_hash_key(bits, key, k0)
+        pilot hs = kk_sha2_init(bits)
+        kk_sha2_absorb(hs, key)
+        kk_sha2_final(hs, k0)
     } else {
         pilot mut k = key
         k.seek(0)
@@ -99,25 +70,17 @@ task kk_hmac_init(bits: int, key: ByteBuffer) -> List<int> {
         k.seek(0)
     }
     repeat block - k0.length() times { k0.write_byte(0) }
-    pilot inner = kk_hmac_keyed(bits, k0, 0x36)
-    pilot outer = kk_hmac_keyed(bits, k0, 0x5C)
+    st.reserve(KK_HMAC_SIZE)
+    repeat KK_HMAC_SIZE times { st.push(0) }
+    kk_sha2_init_at(st, 0, bits)
+    kk_sha2_absorb_key_block(st, 0, k0, KK_HMAC_IPAD)
+    kk_sha2_init_at(st, KK_HMAC_OUTER, bits)
+    kk_sha2_absorb_key_block(st, KK_HMAC_OUTER, k0, KK_HMAC_OPAD)
     kk_wipe_bytes(k0)
     k0.release()
-    st.reserve(KK_HMAC_SIZE)
-    for each v in inner { st.push(v) }
-    for each v in outer { st.push(v) }
-    st.push(KK_HMAC_TAG)
-    st.push(bits)
-    kk_wipe_list(inner)
-    kk_wipe_list(outer)
+    st[KK_HMAC_MAGIC] = KK_HMAC_TAG
+    st[KK_HMAC_BITS] = bits
     give back st
-}
-
--- H(key) into k0 (an empty secret buffer with room for a block).
-task kk_hmac_hash_key(bits: int, key: ByteBuffer, k0: ByteBuffer) -> void {
-    pilot hs = kk_sha2_init(bits)
-    kk_sha2_absorb(hs, key)
-    kk_sha2_final(hs, k0)
 }
 
 -- A live state: right size and tag, and two live SHA-2 halves of the
@@ -125,15 +88,10 @@ task kk_hmac_hash_key(bits: int, key: ByteBuffer, k0: ByteBuffer) -> void {
 task kk_hmac_live(st: List<int>) -> bool {
     if st.length() != KK_HMAC_SIZE { give back false }
     if st[KK_HMAC_MAGIC] != KK_HMAC_TAG { give back false }
-    pilot bits = st[KK_HMAC_MAGIC + 1]
-    if bits != 224 and bits != 256 and bits != 384 and bits != 512 { give back false }
-    pilot inner = kk_hmac_part(st, 0, KK_HMAC_HALF)
-    pilot outer = kk_hmac_part(st, KK_HMAC_HALF, KK_HMAC_HALF)
-    -- SHA-2 state slots: 26 = size, 27 = phase (0 while absorbing).
-    pilot fine = kk_sha2_live(inner) and kk_sha2_live(outer) and inner[26] == bits and outer[26] == bits and inner[27] == 0 and outer[27] == 0
-    kk_wipe_list(inner)
-    kk_wipe_list(outer)
-    give back fine
+    pilot bits = st[KK_HMAC_BITS]
+    if not kk_sha2_absorbing_at(st, 0) or not kk_sha2_absorbing_at(st, KK_HMAC_OUTER) { give back false }
+    -- SHA-2 state slot 26 holds its size.
+    give back st[26] == bits and st[KK_HMAC_OUTER + 26] == bits
 }
 
 -- Absorb data[from .. from + count) into the inner hash. False (state
@@ -141,11 +99,7 @@ task kk_hmac_live(st: List<int>) -> bool {
 -- isn't live.
 task kk_hmac_absorb_range(st: List<int>, data: ByteBuffer, from: int, count: int) -> bool {
     if not kk_hmac_live(st) { give back false }
-    pilot inner = kk_hmac_part(st, 0, KK_HMAC_HALF)
-    pilot fine = kk_sha2_absorb_range(inner, data, from, count)
-    if fine { kk_hmac_store(st, 0, inner) }
-    kk_wipe_list(inner)
-    give back fine
+    give back kk_sha2_absorb_at(st, 0, data, from, count)
 }
 
 -- Absorb every byte of data.
@@ -158,19 +112,14 @@ task kk_hmac_absorb(st: List<int>, data: ByteBuffer) -> bool {
 -- isn't 0.
 task kk_hmac_final(st: List<int>, out: ByteBuffer) -> bool {
     if not kk_hmac_live(st) or out.status() != 0 { give back false }
-    pilot bits = st[KK_HMAC_MAGIC + 1]
-    pilot inner = kk_hmac_part(st, 0, KK_HMAC_HALF)
-    pilot outer = kk_hmac_part(st, KK_HMAC_HALF, KK_HMAC_HALF)
     pilot mut ih = kk_secret_buffer(64)
-    kk_sha2_final(inner, ih)
-    kk_sha2_absorb(outer, ih)
+    kk_sha2_final_at(st, 0, ih)
+    kk_sha2_absorb_at(st, KK_HMAC_OUTER, ih, 0, ih.length())
     kk_wipe_bytes(ih)
     ih.release()
-    pilot fine = kk_sha2_final(outer, out)
-    kk_sha2_wipe(inner)
-    kk_sha2_wipe(outer)
+    kk_sha2_final_at(st, KK_HMAC_OUTER, out)
     kk_hmac_wipe(st)
-    give back fine
+    give back out.status() == 0
 }
 
 -- Zero the whole state (it is no longer live).
