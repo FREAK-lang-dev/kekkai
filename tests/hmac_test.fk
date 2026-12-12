@@ -1,0 +1,280 @@
+-- HMAC-SHA-2 (FIPS 198-1), Slice 3 exit gate (implementation plan §5):
+--   * NIST ACVP AFT vectors (vectors/fips198-acvp.txt, pinned in
+--     docs/standards.md): all 3900 cases, truncated tags included.
+--   * RFC 4231 test cases 1-7 for all four sizes (tags from CPython's
+--     hmac module, which match the RFC's printed values).
+--   * Incremental absorption equals one-shot; verify takes the right tag
+--     and truncations of it, refuses tampered tags, messages and keys.
+--   * Every refusal: bad sizes, short tags, wrong phase, failed buffers.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::core::{kk_hex, kk_unhex}
+use self::hmac::{kk_hmac, kk_hmac_init, kk_hmac_absorb, kk_hmac_absorb_range, kk_hmac_final, kk_hmac_wipe, kk_hmac_verify, kk_hmac_sha256, kk_hmac_sha512}
+
+task unhex(h: word) -> ByteBuffer {
+    pilot b = ByteBuffer::new()
+    if h != "-" { test_assert("hex " + h, kk_unhex(h, b)) }
+    give back b
+}
+
+task hmac_hex(bits: int, key: ByteBuffer, msg: ByteBuffer) -> word {
+    pilot out = ByteBuffer::new()
+    test_assert("hmac one-shot", kk_hmac(bits, key, msg, out))
+    pilot h = kk_hex(out)
+    out.release()
+    give back h
+}
+
+task rfc4231_checks() -> void {
+    -- RFC 4231 test cases 1-7 (case 5 is a 128-bit truncation).
+    pilot rfc_keys: List<word> = ["0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b", "4a656665", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "0102030405060708090a0b0c0d0e0f10111213141516171819", "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+    pilot rfc_msgs: List<word> = ["4869205468657265", "7768617420646f2079612077616e7420666f72206e6f7468696e673f", "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd", "546573742057697468205472756e636174696f6e", "54657374205573696e67204c6172676572205468616e20426c6f636b2d53697a65204b6579202d2048617368204b6579204669727374", "5468697320697320612074657374207573696e672061206c6172676572207468616e20626c6f636b2d73697a65206b657920616e642061206c6172676572207468616e20626c6f636b2d73697a6520646174612e20546865206b6579206e6565647320746f20626520686173686564206265666f7265206265696e6720757365642062792074686520484d414320616c676f726974686d2e"]
+    pilot rfc_sha224: List<word> = ["896fb1128abbdf196832107cd49df33f47b4b1169912ba4f53684b22", "a30e01098bc6dbbf45690f3a7e9e6d0f8bbea2a39e6148008fd05e44", "7fb3cb3588c6c1f6ffa9694d7d6ad2649365b0c1f65d69d1ec8333ea", "6c11506874013cac6a2abc1bb382627cec6a90d86efc012de7afec5a", "0e2aea68a90c8d37c988bcdb9fca6fa8", "95e9a0db962095adaebe9b2d6f0dbce2d499f112f2d2b7273fa6870e", "3a854166ac5d9f023f54d517d0b39dbd946770db9c2b95c9f6f565d1"]
+    pilot rfc_sha256: List<word> = ["b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7", "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843", "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe", "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b", "a3b6167473100ee06e0c796c2955552b", "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54", "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2"]
+    pilot rfc_sha384: List<word> = ["afd03944d84895626b0825f4ab46907f15f9dadbe4101ec682aa034c7cebc59cfaea9ea9076ede7f4af152e8b2fa9cb6", "af45d2e376484031617f78d2b58a6b1b9c7ef464f5a01b47e42ec3736322445e8e2240ca5e69e2c78b3239ecfab21649", "88062608d3e6ad8a0aa2ace014c8a86f0aa635d947ac9febe83ef4e55966144b2a5ab39dc13814b94e3ab6e101a34f27", "3e8a69b7783c25851933ab6290af6ca77a9981480850009cc5577c6e1f573b4e6801dd23c4a7d679ccf8a386c674cffb", "3abf34c3503b2a23a46efc619baef897", "4ece084485813e9088d2c63a041bc5b44f9ef1012a2b588f3cd11f05033ac4c60c2ef6ab4030fe8296248df163f44952", "6617178e941f020d351e2f254e8fd32c602420feb0b8fb9adccebb82461e99c5a678cc31e799176d3860e6110c46523e"]
+    pilot rfc_sha512: List<word> = ["87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854", "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737", "fa73b0089d56a284efb0f0756c890be9b1b5dbdd8ee81a3655f83e33b2279d39bf3e848279a722c806b485a47e67c807b946a337bee8942674278859e13292fb", "b0ba465637458c6990e5a8c5f61d4af7e576d97ff94b872de76f8050361ee3dba91ca5c11aa25eb4d679275cc5788063a5f19741120c4f2de2adebeb10a298dd", "415fad6271580a531d4179bc891d87a6", "80b24263c7c1a3ebb71493c1dd7be8b49b46d1f41b4aeec1121b013783f8f3526b56d037e05f2598bd0fd2215d6a1e5295e64f73f63f0aec8b915a985d786598", "e37b6a775dc87dbaa4dfa9f96e5e3ffddebd71f8867289865df5a32d20cdc944b6022cac3c4982b10d5eeb55c3e4de15134676fb6de0446065c97440fa8c6a58"]
+    pilot sizes: List<int> = [224, 256, 384, 512]
+    for each bits in sizes {
+        pilot mut i = 0
+        repeat while i < rfc_keys.length() {
+            pilot key = unhex(rfc_keys[i])
+            pilot msg = unhex(rfc_msgs[i])
+            pilot mut want = rfc_sha224[i]
+            if bits == 256 { want = rfc_sha256[i] }
+            if bits == 384 { want = rfc_sha384[i] }
+            if bits == 512 { want = rfc_sha512[i] }
+            pilot computed = hmac_hex(bits, key, msg)
+            test_assert_word("rfc4231 case " + (i + 1).to_word() + " sha" + bits.to_word(), want, computed.substring(0, want.byte_length()))
+            -- verify takes the RFC's tag (case 5 is truncated to 16 bytes).
+            pilot tag = unhex(want)
+            test_assert("verify rfc4231 case " + (i + 1).to_word(), kk_hmac_verify(bits, key, msg, tag))
+            tag.release()
+            key.release()
+            msg.release()
+            i += 1
+        }
+    }
+}
+
+-- Every case in a vector file: <alg> <key> <msg or -> <tag>. Returns the count.
+task acvp_checks(path: word) -> int {
+    pilot text = fs::read(path)
+    test_assert("vector file read: " + path, text.byte_length() > 0)
+    pilot lines = text.split("\n")
+    pilot mut count = 0
+    for each line in lines {
+        if line == "" { continue }
+        pilot f = line.split(" ")
+        test_assert_int("vector fields", 4, f.length())
+        pilot alg = f[0]
+        pilot mut bits = 0
+        if alg == "hmac-sha224" { bits = 224 }
+        else if alg == "hmac-sha256" { bits = 256 }
+        else if alg == "hmac-sha384" { bits = 384 }
+        else if alg == "hmac-sha512" { bits = 512 }
+        else { test_assert("known algorithm " + alg, false) }
+        pilot key = unhex(f[1])
+        pilot msg = unhex(f[2])
+        pilot computed = hmac_hex(bits, key, msg)
+        pilot want = f[3]
+        if computed.substring(0, want.byte_length()) != want {
+            say "ACVP mismatch: " + alg + " key " + key.length().to_word() + " msg " + msg.length().to_word()
+            test_assert_word("acvp " + alg, want, computed)
+        }
+        if want.byte_length() >= 32 {
+            pilot tag = unhex(want)
+            test_assert("acvp verify " + alg, kk_hmac_verify(bits, key, msg, tag))
+            tag.release()
+        }
+        key.release()
+        msg.release()
+        count += 1
+    }
+    give back count
+}
+
+-- The test message pattern: byte i is (7i + 3) mod 256.
+task pattern(n: int) -> ByteBuffer {
+    pilot b = ByteBuffer::with_capacity(n + 1)
+    pilot mut i = 0
+    repeat while i < n {
+        b.write_byte((i * 7 + 3) & 255)
+        i += 1
+    }
+    give back b
+}
+
+task incremental_checks() -> void {
+    pilot sizes: List<int> = [224, 256, 384, 512]
+    for each bits in sizes {
+        pilot mut block = 64
+        if bits > 256 { block = 128 }
+        pilot keylens: List<int> = [0, 1, 32, block - 1, block, block + 1, 3 * block]
+        for each kl in keylens {
+            pilot key = pattern(kl)
+            pilot data = pattern(2 * block + 5)
+            pilot whole = hmac_hex(bits, key, data)
+            pilot chunks: List<int> = [1, 7, block - 1, block, block + 1]
+            for each c in chunks {
+                pilot st = kk_hmac_init(bits, key)
+                pilot mut at = 0
+                repeat while at < data.length() {
+                    pilot mut take = c
+                    if take > data.length() - at { take = data.length() - at }
+                    test_assert("absorb chunk", kk_hmac_absorb_range(st, data, at, take))
+                    at += take
+                }
+                pilot out = ByteBuffer::new()
+                test_assert("final", kk_hmac_final(st, out))
+                test_assert_word("hmac-sha" + bits.to_word() + " key " + kl.to_word() + " chunk " + c.to_word(), whole, kk_hex(out))
+                out.release()
+            }
+            key.release()
+            data.release()
+        }
+    }
+}
+
+-- Flip one bit of byte i of a copy of buf.
+task flipped(buf: ByteBuffer, i: int) -> ByteBuffer {
+    pilot mut src = buf
+    pilot b = ByteBuffer::with_capacity(src.length() + 1)
+    pilot mut j = 0
+    src.seek(0)
+    repeat while j < src.length() {
+        pilot v = src.read_byte()
+        if j == i { b.write_byte(v ^ 1) } else { b.write_byte(v) }
+        j += 1
+    }
+    src.seek(0)
+    give back b
+}
+
+task tamper_checks() -> void {
+    pilot key = pattern(32)
+    pilot msg = pattern(100)
+    pilot tag = ByteBuffer::new()
+    test_assert("tag", kk_hmac_sha256(key, msg, tag))
+    test_assert("right tag verifies", kk_hmac_verify(256, key, msg, tag))
+    -- Every single-bit flip of the tag, the message and the key is refused.
+    pilot mut i = 0
+    repeat while i < tag.length() {
+        pilot bad = flipped(tag, i)
+        test_assert("tampered tag byte " + i.to_word() + " refused", not kk_hmac_verify(256, key, msg, bad))
+        bad.release()
+        i += 1
+    }
+    i = 0
+    repeat while i < msg.length() {
+        pilot bad = flipped(msg, i)
+        test_assert("tampered message byte " + i.to_word() + " refused", not kk_hmac_verify(256, key, bad, tag))
+        bad.release()
+        i += 1
+    }
+    i = 0
+    repeat while i < key.length() {
+        pilot bad = flipped(key, i)
+        test_assert("wrong key byte " + i.to_word() + " refused", not kk_hmac_verify(256, bad, msg, tag))
+        bad.release()
+        i += 1
+    }
+    -- Truncations: 16 .. 32 bytes verify, shorter are refused, longer too.
+    pilot mut t = tag
+    pilot mut n = 0
+    repeat while n <= 32 {
+        pilot head = t.slice(0, n)
+        if n >= 16 {
+            test_assert("truncation " + n.to_word() + " verifies", kk_hmac_verify(256, key, msg, head))
+        } else {
+            test_assert("truncation " + n.to_word() + " refused", not kk_hmac_verify(256, key, msg, head))
+        }
+        head.release()
+        n += 1
+    }
+    tag.write_byte(0)
+    test_assert("tag longer than the hash refused", not kk_hmac_verify(256, key, msg, tag))
+    -- A different message length with the same prefix is refused.
+    pilot shorter = msg.slice(0, 99)
+    pilot tag2 = ByteBuffer::new()
+    test_assert("tag2", kk_hmac_sha256(key, msg, tag2))
+    test_assert("shorter message refused", not kk_hmac_verify(256, key, shorter, tag2))
+    -- The same tag under another size is refused.
+    test_assert("other hash size refused", not kk_hmac_verify(384, key, msg, tag2))
+    shorter.release()
+    tag2.release()
+    tag.release()
+    key.release()
+    msg.release()
+}
+
+task refusal_checks() -> void {
+    pilot key = pattern(20)
+    pilot data = pattern(10)
+    pilot out = ByteBuffer::new()
+    test_assert("hmac-255 refused", not kk_hmac(255, key, data, out))
+    test_assert_int("refusals wrote nothing", 0, out.length())
+    pilot bad = kk_hmac_init(300, key)
+    test_assert_int("bad init is empty", 0, bad.length())
+    test_assert("absorb into bad init refused", not kk_hmac_absorb(bad, data))
+    test_assert("final of bad init refused", not kk_hmac_final(bad, out))
+    pilot st = kk_hmac_init(512, key)
+    test_assert("range past end refused", not kk_hmac_absorb_range(st, data, 6, 5))
+    test_assert("negative range refused", not kk_hmac_absorb_range(st, data, 0 - 1, 2))
+    test_assert("absorb", kk_hmac_absorb(st, data))
+    test_assert("final", kk_hmac_final(st, out))
+    test_assert_word("refused ranges left the state alone", hmac_hex(512, key, data), kk_hex(out))
+    test_assert("final twice refused", not kk_hmac_final(st, out))
+    test_assert("absorb after final refused", not kk_hmac_absorb(st, data))
+    pilot mut nonzero = 0
+    for each v in st { if v != 0 { nonzero += 1 } }
+    test_assert_int("final wiped the state", 0, nonzero)
+    out.clear()
+    pilot w = kk_hmac_init(256, key)
+    kk_hmac_wipe(w)
+    test_assert("absorb after wipe refused", not kk_hmac_absorb(w, data))
+    -- Damaged halves are refused.
+    pilot dmg = kk_hmac_init(256, key)
+    dmg[26] = 512
+    test_assert("inner size mismatch refused", not kk_hmac_absorb(dmg, data))
+    dmg[26] = 256
+    dmg[32 + 27] = 2
+    test_assert("finished outer half refused", not kk_hmac_absorb(dmg, data))
+    dmg[32 + 27] = 0
+    dmg[65] = 384
+    test_assert("recorded size mismatch refused", not kk_hmac_absorb(dmg, data))
+    dmg[65] = 256
+    test_assert("repaired state absorbs", kk_hmac_absorb(dmg, data))
+    pilot notstate: List<int> = [1, 2, 3]
+    test_assert("not a state refused", not kk_hmac_absorb(notstate, data))
+    -- Failed buffers are refused.
+    pilot mut broken = ByteBuffer::new()
+    broken.seek(5)
+    test_assert("failed key refused", not kk_hmac_sha256(broken, data, out))
+    test_assert("failed message refused", not kk_hmac_sha256(key, broken, out))
+    test_assert("failed output refused", not kk_hmac_sha512(key, data, broken))
+    test_assert_int("failed key gives an empty state", 0, kk_hmac_init(256, broken).length())
+    test_assert("failed tag refused", not kk_hmac_verify(256, key, data, broken))
+    -- Input buffers are left at position 0.
+    test_assert_int("key at 0", 0, key.position())
+    test_assert_int("data at 0", 0, data.position())
+    key.release()
+    data.release()
+    out.release()
+    broken.release()
+}
+
+task main() {
+    -- qual/ref/differential.py points this at its own randomized file.
+    pilot diff_file = process::env("KEKKAI_FIPS198_FILE")
+    if diff_file != "" {
+        pilot cases = acvp_checks(diff_file)
+        say "kekkai hmac differential: " + cases.to_word() + " cases agree"
+        give back
+    }
+    rfc4231_checks()
+    incremental_checks()
+    tamper_checks()
+    refusal_checks()
+    pilot n = acvp_checks("vectors/fips198-acvp.txt")
+    test_assert("all ACVP cases ran", n == 3900)
+    say "kekkai hmac: ok (" + n.to_word() + " ACVP cases)"
+}
