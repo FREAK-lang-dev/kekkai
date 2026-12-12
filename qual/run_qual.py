@@ -73,7 +73,7 @@ X86_CONTROL = re.compile(r"^\s*[0-9a-f]+:\s+(j[a-z]+|call|ret)\b")
 X86_JMP = re.compile(r"^\s*[0-9a-f]+:\s+jmp\s+([0-9a-f]+)\b")
 # Environment variables that put a test into differential mode.
 DIFFERENTIAL_ENV = ("KEKKAI_FIPS202_FILE", "KEKKAI_FIPS203_DIR", "KEKKAI_FIPS180_FILE",
-                    "KEKKAI_FIPS198_FILE", "KEKKAI_HKDF_FILE")
+                    "KEKKAI_FIPS198_FILE", "KEKKAI_HKDF_FILE", "KEKKAI_PBKDF2_FILE")
 # Per-run limits: a hung program fails instead of stalling the run.
 BUILD_TIMEOUT_S = 600
 RUN_TIMEOUT_S = 1800

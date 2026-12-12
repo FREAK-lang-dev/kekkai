@@ -8,12 +8,14 @@ fips202  Random messages and output lengths, hashed by two independent
          reported as such and investigated against FIPS 202, never settled
          by majority vote.
 sha2     Random messages, keys, salts, infos and lengths for SHA-224/256/
-         384/512, HMAC-SHA-2 and HKDF-SHA-2. References: CPython hashlib /
+         384/512, HMAC-SHA-2, HKDF-SHA-2 and PBKDF2-HMAC-SHA-2. References: CPython hashlib /
          hmac (OpenSSL) and PyCryptodome (its own C SHA-2) for the hashes
          and MACs; pyca/cryptography (OpenSSL / AWS-LC) and PyCryptodome
          for HKDF. They must agree first, as for fips202. Kekkai checks the
          cases through tests/sha2_test.fk, hmac_test.fk and hkdf_test.fk
-         (KEKKAI_FIPS180_FILE, KEKKAI_FIPS198_FILE, KEKKAI_HKDF_FILE).
+         (KEKKAI_FIPS180_FILE, KEKKAI_FIPS198_FILE, KEKKAI_HKDF_FILE), and
+         PBKDF2 from hashlib.pbkdf2_hmac and PyCryptodome through
+         tests/pbkdf2_test.fk (KEKKAI_PBKDF2_FILE).
 mlkem    Random d, z, m per case for ML-KEM-512/768/1024. Expected answers
          come from kyber-py (pure Python, written from FIPS 203) and are
          cross-checked against pyca/cryptography (OpenSSL / AWS-LC) where it
@@ -140,7 +142,8 @@ def sha2_references(rng, n_cases):
     import hmac as std_hmac
     dome = {224: SHA224, 256: SHA256, 384: SHA384, 512: SHA512}
     pyca = {224: hashes.SHA224, 256: hashes.SHA256, 384: hashes.SHA384, 512: hashes.SHA512}
-    sha, mac, kdf, bad = [], [], [], []
+    from Crypto.Protocol.KDF import PBKDF2 as CryptoPBKDF2
+    sha, mac, kdf, pbk, bad = [], [], [], [], []
     for i in range(n_cases):
         bits = (224, 256, 384, 512)[i % 4]
         msg = bytes(rng.getrandbits(8) for _ in range(sha2_length(rng)))
@@ -157,6 +160,20 @@ def sha2_references(rng, n_cases):
             bad.append({"alg": f"hmac-sha{bits}", "key": key.hex(), "msg": msg.hex()})
         else:
             mac.append(f"hmac-sha{bits} {key.hex() or '-'} {msg.hex() or '-'} {a.hex()}")
+        if i % 8 < 4:
+            # PBKDF2 for every other round of sizes: iterations are the cost.
+            pw = bytes(rng.getrandbits(8) for _ in range(rng.randint(0, 150)))
+            salt = bytes(rng.getrandbits(8) for _ in range(rng.randint(0, 40)))
+            c = rng.choice((1, 2, rng.randint(1, 300), 1000))
+            n = rng.choice((0, 1, bits // 8, bits // 8 + 1, rng.randint(1, 200)))
+            a = hashlib.pbkdf2_hmac(f"sha{bits}", pw, salt, c, n) if n else b""
+            b = CryptoPBKDF2(pw, salt, n, count=c, hmac_hash_module=dome[bits]) if n else b""
+            if a != b:
+                bad.append({"alg": f"pbkdf2-sha{bits}", "pw": pw.hex(), "salt": salt.hex(),
+                            "c": c, "n": n})
+            else:
+                pbk.append(f"pbkdf2-sha{bits} {pw.hex() or '-'} {salt.hex() or '-'} {c} {n} "
+                           f"{a.hex() or '-'}")
         if bits == 224:
             continue  # PyCryptodome's HKDF takes any hash; keep the set to Wycheproof's sizes
         hl = bits // 8
@@ -175,7 +192,7 @@ def sha2_references(rng, n_cases):
         else:
             kdf.append(f"hkdf-sha{bits} {ikm.hex() or '-'} {salt.hex() or '-'} "
                        f"{info.hex() or '-'} {n} {a.hex() or '-'} 1")
-    return sha, mac, kdf, bad
+    return sha, mac, kdf, pbk, bad
 
 
 def sha2(args):
@@ -186,8 +203,9 @@ def sha2(args):
         sys.exit("not testable: PyCryptodome and pyca/cryptography are needed")
     seed = args.seed if args.seed is not None else random.SystemRandom().randrange(2**32)
     rng = random.Random(seed)
-    sha, mac, kdf, bad = sha2_references(rng, args.cases)
-    report = {"seed": seed, "cases": {"sha2": len(sha), "hmac": len(mac), "hkdf": len(kdf)},
+    sha, mac, kdf, pbk, bad = sha2_references(rng, args.cases)
+    report = {"seed": seed, "cases": {"sha2": len(sha), "hmac": len(mac), "hkdf": len(kdf),
+                                      "pbkdf2": len(pbk)},
               "reference_disagreements": bad, "backend": args.backend, "opt": args.opt,
               "runs": {}}
     if bad:
@@ -198,7 +216,8 @@ def sha2(args):
         for name, var, lines, want in (
                 ("sha2", "KEKKAI_FIPS180_FILE", sha, f"kekkai sha2 differential: {len(sha)} cases agree"),
                 ("hmac", "KEKKAI_FIPS198_FILE", mac, f"kekkai hmac differential: {len(mac)} cases agree"),
-                ("hkdf", "KEKKAI_HKDF_FILE", kdf, f"kekkai hkdf differential: {len(kdf)} cases agree")):
+                ("hkdf", "KEKKAI_HKDF_FILE", kdf, f"kekkai hkdf differential: {len(kdf)} cases agree"),
+                ("pbkdf2", "KEKKAI_PBKDF2_FILE", pbk, f"kekkai pbkdf2 differential: {len(pbk)} cases agree")):
             vec = Path(tmp) / f"{name}-diff.txt"
             vec.write_text("\n".join(lines) + "\n", encoding="ascii")
             exe = Path(tmp) / f"{name}_test"
