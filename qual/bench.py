@@ -71,6 +71,8 @@ def reference_numbers():
     msg = bytes((i * 131 + 4) & 255 for i in range(64))
     info = bytes((i * 131 + 5) & 255 for i in range(16))
     refs["hmac-sha256/64B"] = {"hmac (OpenSSL)": timed(lambda: hmac.digest(key, msg, "sha256"), 2000)}
+    refs["pbkdf2-sha256/iteration"] = {"hashlib (OpenSSL)": timed(
+        lambda: hashlib.pbkdf2_hmac("sha256", key, msg, 100000, 32), 1) / 100000}
     try:
         from cryptography.hazmat.primitives import hashes
         from cryptography.hazmat.primitives.kdf.hkdf import HKDF

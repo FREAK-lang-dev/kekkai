@@ -7,6 +7,7 @@ use self::hash::{kk_sha3_256, kk_shake128}
 use self::sha2::{kk_sha256, kk_sha512}
 use self::hmac::{kk_hmac_sha256}
 use self::hkdf::{kk_hkdf}
+use self::pbkdf2::{kk_pbkdf2}
 use self::mlkem::{kk_mlkem_keygen_derand, kk_mlkem_encaps_derand, kk_mlkem_decaps, kk_mlkem_dk_bytes}
 
 task filled(n: int, seed: int) -> ByteBuffer {
@@ -76,6 +77,13 @@ task bench_mac() -> void {
         out.release()
     }
     report("hkdf-sha256/32B", 2000, t)
+    -- PBKDF2: per iteration (one 32-byte block, 100000 iterations).
+    t = time::monotonic_ns()
+    pilot dk = kk_secret_buffer(32)
+    kk_pbkdf2(256, key, msg, 100000, 32, dk)
+    report("pbkdf2-sha256/iteration", 100000, t)
+    kk_wipe_bytes(dk)
+    dk.release()
     key.release()
     msg.release()
     info.release()
