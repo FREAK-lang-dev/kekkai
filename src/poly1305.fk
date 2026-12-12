@@ -109,6 +109,66 @@ task kk_poly1305_block(st: List<int>, m0: int, m1: int, m2: int, m3: int, hibit:
     st[4] = g4
 }
 
+-- `count` full 16-byte blocks from d's read position: the same arithmetic
+-- as kk_poly1305_block, with h and r kept in locals across blocks (the
+-- list is read once and written once). count > 0.
+task kk_poly1305_blocks(st: List<int>, data: ByteBuffer, count: int) -> void {
+    pilot mut d = data
+    pilot r0 = st[5]
+    pilot r1 = st[6]
+    pilot r2 = st[7]
+    pilot r3 = st[8]
+    pilot r4 = st[9]
+    pilot s1 = r1 * 5
+    pilot s2 = r2 * 5
+    pilot s3 = r3 * 5
+    pilot s4 = r4 * 5
+    pilot mut h0 = st[0]
+    pilot mut h1 = st[1]
+    pilot mut h2 = st[2]
+    pilot mut h3 = st[3]
+    pilot mut h4 = st[4]
+    pilot mut i = 0
+    repeat while i < count {
+        pilot lo = d.read_int()
+        pilot hi = d.read_int()
+        h0 = h0 + (lo & KK_M26)
+        h1 = h1 + ((lo >> 26) & KK_M26)
+        h2 = h2 + ((((lo >> 52) & 0xFFF) | (hi << 12)) & KK_M26)
+        h3 = h3 + ((hi >> 14) & KK_M26)
+        h4 = h4 + (((hi >> 40) & 0xFFFFFF) | (1 << 24))
+        pilot d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1
+        pilot mut d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2
+        pilot mut d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3
+        pilot mut d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4
+        pilot mut d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0
+        pilot mut c = d0 >> 26
+        h0 = d0 & KK_M26
+        d1 = d1 + c
+        c = d1 >> 26
+        h1 = d1 & KK_M26
+        d2 = d2 + c
+        c = d2 >> 26
+        h2 = d2 & KK_M26
+        d3 = d3 + c
+        c = d3 >> 26
+        h3 = d3 & KK_M26
+        d4 = d4 + c
+        c = d4 >> 26
+        h4 = d4 & KK_M26
+        h0 = h0 + c * 5
+        c = h0 >> 26
+        h0 = h0 & KK_M26
+        h1 = h1 + c
+        i += 1
+    }
+    st[0] = h0
+    st[1] = h1
+    st[2] = h2
+    st[3] = h3
+    st[4] = h4
+}
+
 -- A live state.
 task kk_poly1305_live(st: List<int>) -> bool {
     give back st.length() == KK_POLY_SIZE and st[14] == KK_POLY_TAG
@@ -123,13 +183,7 @@ task kk_poly1305_update(st: List<int>, data: ByteBuffer, from: int, n: int, pad1
     pilot mut d = data
     d.seek(from)
     pilot full = n >> 4
-    pilot mut i = 0
-    repeat while i < full {
-        pilot lo = d.read_int()
-        pilot hi = d.read_int()
-        kk_poly1305_block(st, lo & KK_M32, (lo >> 32) & KK_M32, hi & KK_M32, (hi >> 32) & KK_M32, 1 << 24)
-        i += 1
-    }
+    if full > 0 { kk_poly1305_blocks(st, d, full) }
     pilot rest = n & 15
     if rest > 0 {
         pilot w: List<int> = [0, 0, 0, 0]
