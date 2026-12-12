@@ -2,7 +2,7 @@
 -- ===================================================================
 -- kekkai::sha2block: SHA-256 and SHA-512 compression (FIPS 180-4)
 -- ===================================================================
--- The hash value is st[0..7] of a List<int> (kekkai::sha2). Only
+-- The hash value is 8 entries of a List<int> from `base` (kekkai::sha2). Only
 -- bitwise operations, shifts and sums that can't overflow: no branch,
 -- index or trap depends on data.
 --
@@ -39,68 +39,69 @@
 --   4cc5d4becb3e42b6 597f299cfc657e2a 5fcb6fab3ad6faec 6c44198c4a475817
 -- ===================================================================
 
--- Initial hash values H(0) (§5.3.2-§5.3.5), into st[0..7].
-task kk_sha224_iv(st: List<int>) -> void {
+-- Initial hash values H(0) (§5.3.2-§5.3.5), into st[base .. base + 7].
+task kk_sha224_iv(st: List<int>, base: int) -> void {
     -- §5.3.2: c1059ed8 367cd507 3070dd17 f70e5939 ffc00b31 68581511 64f98fa7 befa4fa4
-    st[0] = 0xC1059ED8
-    st[1] = 0x367CD507
-    st[2] = 0x3070DD17
-    st[3] = 0xF70E5939
-    st[4] = 0xFFC00B31
-    st[5] = 0x68581511
-    st[6] = 0x64F98FA7
-    st[7] = 0xBEFA4FA4
+    st[base + 0] = 0xC1059ED8
+    st[base + 1] = 0x367CD507
+    st[base + 2] = 0x3070DD17
+    st[base + 3] = 0xF70E5939
+    st[base + 4] = 0xFFC00B31
+    st[base + 5] = 0x68581511
+    st[base + 6] = 0x64F98FA7
+    st[base + 7] = 0xBEFA4FA4
 }
 
-task kk_sha256_iv(st: List<int>) -> void {
+task kk_sha256_iv(st: List<int>, base: int) -> void {
     -- §5.3.3: 6a09e667 bb67ae85 3c6ef372 a54ff53a 510e527f 9b05688c 1f83d9ab 5be0cd19
-    st[0] = 0x6A09E667
-    st[1] = 0xBB67AE85
-    st[2] = 0x3C6EF372
-    st[3] = 0xA54FF53A
-    st[4] = 0x510E527F
-    st[5] = 0x9B05688C
-    st[6] = 0x1F83D9AB
-    st[7] = 0x5BE0CD19
+    st[base + 0] = 0x6A09E667
+    st[base + 1] = 0xBB67AE85
+    st[base + 2] = 0x3C6EF372
+    st[base + 3] = 0xA54FF53A
+    st[base + 4] = 0x510E527F
+    st[base + 5] = 0x9B05688C
+    st[base + 6] = 0x1F83D9AB
+    st[base + 7] = 0x5BE0CD19
 }
 
-task kk_sha384_iv(st: List<int>) -> void {
+task kk_sha384_iv(st: List<int>, base: int) -> void {
     -- §5.3.4: cbbb9d5dc1059ed8 629a292a367cd507 9159015a3070dd17 152fecd8f70e5939 67332667ffc00b31 8eb44a8768581511 db0c2e0d64f98fa7 47b5481dbefa4fa4
-    st[0] = ((0xCBBB9D5D << 32) | 0xC1059ED8)
-    st[1] = ((0x629A292A << 32) | 0x367CD507)
-    st[2] = ((0x9159015A << 32) | 0x3070DD17)
-    st[3] = ((0x152FECD8 << 32) | 0xF70E5939)
-    st[4] = ((0x67332667 << 32) | 0xFFC00B31)
-    st[5] = ((0x8EB44A87 << 32) | 0x68581511)
-    st[6] = ((0xDB0C2E0D << 32) | 0x64F98FA7)
-    st[7] = ((0x47B5481D << 32) | 0xBEFA4FA4)
+    st[base + 0] = ((0xCBBB9D5D << 32) | 0xC1059ED8)
+    st[base + 1] = ((0x629A292A << 32) | 0x367CD507)
+    st[base + 2] = ((0x9159015A << 32) | 0x3070DD17)
+    st[base + 3] = ((0x152FECD8 << 32) | 0xF70E5939)
+    st[base + 4] = ((0x67332667 << 32) | 0xFFC00B31)
+    st[base + 5] = ((0x8EB44A87 << 32) | 0x68581511)
+    st[base + 6] = ((0xDB0C2E0D << 32) | 0x64F98FA7)
+    st[base + 7] = ((0x47B5481D << 32) | 0xBEFA4FA4)
 }
 
-task kk_sha512_iv(st: List<int>) -> void {
+task kk_sha512_iv(st: List<int>, base: int) -> void {
     -- §5.3.5: 6a09e667f3bcc908 bb67ae8584caa73b 3c6ef372fe94f82b a54ff53a5f1d36f1 510e527fade682d1 9b05688c2b3e6c1f 1f83d9abfb41bd6b 5be0cd19137e2179
-    st[0] = ((0x6A09E667 << 32) | 0xF3BCC908)
-    st[1] = ((0xBB67AE85 << 32) | 0x84CAA73B)
-    st[2] = ((0x3C6EF372 << 32) | 0xFE94F82B)
-    st[3] = ((0xA54FF53A << 32) | 0x5F1D36F1)
-    st[4] = ((0x510E527F << 32) | 0xADE682D1)
-    st[5] = ((0x9B05688C << 32) | 0x2B3E6C1F)
-    st[6] = ((0x1F83D9AB << 32) | 0xFB41BD6B)
-    st[7] = ((0x5BE0CD19 << 32) | 0x137E2179)
+    st[base + 0] = ((0x6A09E667 << 32) | 0xF3BCC908)
+    st[base + 1] = ((0xBB67AE85 << 32) | 0x84CAA73B)
+    st[base + 2] = ((0x3C6EF372 << 32) | 0xFE94F82B)
+    st[base + 3] = ((0xA54FF53A << 32) | 0x5F1D36F1)
+    st[base + 4] = ((0x510E527F << 32) | 0xADE682D1)
+    st[base + 5] = ((0x9B05688C << 32) | 0x2B3E6C1F)
+    st[base + 6] = ((0x1F83D9AB << 32) | 0xFB41BD6B)
+    st[base + 7] = ((0x5BE0CD19 << 32) | 0x137E2179)
 }
 
 -- SHA-256 compression (FIPS 180-4 §6.2.2) of `blocks` 64-byte blocks
--- read from data, into the hash value st[0..7] (each word in [0, 2^32)).
+-- read from data, into the hash value st[base .. base + 7] (each word in
+-- [0, 2^32)).
 -- `blocks` is a public length; nothing branches on data.
-task kk_sha256_blocks(st: List<int>, data: ByteBuffer, blocks: int) -> void {
+task kk_sha256_blocks(st: List<int>, base: int, data: ByteBuffer, blocks: int) -> void {
     pilot mut src = data
-    pilot mut h0 = st[0]
-    pilot mut h1 = st[1]
-    pilot mut h2 = st[2]
-    pilot mut h3 = st[3]
-    pilot mut h4 = st[4]
-    pilot mut h5 = st[5]
-    pilot mut h6 = st[6]
-    pilot mut h7 = st[7]
+    pilot mut h0 = st[base + 0]
+    pilot mut h1 = st[base + 1]
+    pilot mut h2 = st[base + 2]
+    pilot mut h3 = st[base + 3]
+    pilot mut h4 = st[base + 4]
+    pilot mut h5 = st[base + 5]
+    pilot mut h6 = st[base + 6]
+    pilot mut h7 = st[base + 7]
     pilot mut w0 = 0
     pilot mut w1 = 0
     pilot mut w2 = 0
@@ -480,30 +481,30 @@ task kk_sha256_blocks(st: List<int>, data: ByteBuffer, blocks: int) -> void {
         h7 = (h7 + h) & 0xFFFFFFFF
         k += 1
     }
-    st[0] = h0
-    st[1] = h1
-    st[2] = h2
-    st[3] = h3
-    st[4] = h4
-    st[5] = h5
-    st[6] = h6
-    st[7] = h7
+    st[base + 0] = h0
+    st[base + 1] = h1
+    st[base + 2] = h2
+    st[base + 3] = h3
+    st[base + 4] = h4
+    st[base + 5] = h5
+    st[base + 6] = h6
+    st[base + 7] = h7
 }
 
 -- SHA-512 compression (FIPS 180-4 §6.4.2) of `blocks` 128-byte blocks
--- read from data, into the hash value st[0..7] (64-bit patterns). Sums
+-- read from data, into the hash value st[base .. base + 7] (64-bit patterns). Sums
 -- mod 2^64 go through 32-bit halves (see the file header). `blocks`
 -- is a public length; nothing branches on data.
-task kk_sha512_blocks(st: List<int>, data: ByteBuffer, blocks: int) -> void {
+task kk_sha512_blocks(st: List<int>, base: int, data: ByteBuffer, blocks: int) -> void {
     pilot mut src = data
-    pilot mut h0 = st[0]
-    pilot mut h1 = st[1]
-    pilot mut h2 = st[2]
-    pilot mut h3 = st[3]
-    pilot mut h4 = st[4]
-    pilot mut h5 = st[5]
-    pilot mut h6 = st[6]
-    pilot mut h7 = st[7]
+    pilot mut h0 = st[base + 0]
+    pilot mut h1 = st[base + 1]
+    pilot mut h2 = st[base + 2]
+    pilot mut h3 = st[base + 3]
+    pilot mut h4 = st[base + 4]
+    pilot mut h5 = st[base + 5]
+    pilot mut h6 = st[base + 6]
+    pilot mut h7 = st[base + 7]
     pilot mut w0 = 0
     pilot mut w1 = 0
     pilot mut w2 = 0
@@ -2190,12 +2191,12 @@ task kk_sha512_blocks(st: List<int>, data: ByteBuffer, blocks: int) -> void {
         h7 = (hi << 32) | (lo & 0xFFFFFFFF)
         k += 1
     }
-    st[0] = h0
-    st[1] = h1
-    st[2] = h2
-    st[3] = h3
-    st[4] = h4
-    st[5] = h5
-    st[6] = h6
-    st[7] = h7
+    st[base + 0] = h0
+    st[base + 1] = h1
+    st[base + 2] = h2
+    st[base + 3] = h3
+    st[base + 4] = h4
+    st[base + 5] = h5
+    st[base + 6] = h6
+    st[base + 7] = h7
 }

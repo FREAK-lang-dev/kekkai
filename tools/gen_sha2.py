@@ -102,13 +102,14 @@ def r32(x, n):
 
 def sha256(emit):
     emit("-- SHA-256 compression (FIPS 180-4 §6.2.2) of `blocks` 64-byte blocks")
-    emit("-- read from data, into the hash value st[0..7] (each word in [0, 2^32)).")
+    emit("-- read from data, into the hash value st[base .. base + 7] (each word in")
+    emit("-- [0, 2^32)).")
     emit("-- `blocks` is a public length; nothing branches on data.")
-    emit("task kk_sha256_blocks(st: List<int>, data: ByteBuffer, blocks: int) -> void {")
+    emit("task kk_sha256_blocks(st: List<int>, base: int, data: ByteBuffer, blocks: int) -> void {")
     emit("    pilot mut src = data")
     names = list("abcdefgh")
     for i, n in enumerate(names):
-        emit(f"    pilot mut h{i} = st[{i}]")
+        emit(f"    pilot mut h{i} = st[base + {i}]")
     for i in range(16):
         emit(f"    pilot mut w{i} = 0")
     for n in names:
@@ -151,7 +152,7 @@ def sha256(emit):
     emit("        k += 1")
     emit("    }")
     for i in range(8):
-        emit(f"    st[{i}] = h{i}")
+        emit(f"    st[base + {i}] = h{i}")
     emit("}")
 
 
@@ -194,14 +195,14 @@ class Sum64:
 
 def sha512(emit):
     emit("-- SHA-512 compression (FIPS 180-4 §6.4.2) of `blocks` 128-byte blocks")
-    emit("-- read from data, into the hash value st[0..7] (64-bit patterns). Sums")
+    emit("-- read from data, into the hash value st[base .. base + 7] (64-bit patterns). Sums")
     emit("-- mod 2^64 go through 32-bit halves (see the file header). `blocks`")
     emit("-- is a public length; nothing branches on data.")
-    emit("task kk_sha512_blocks(st: List<int>, data: ByteBuffer, blocks: int) -> void {")
+    emit("task kk_sha512_blocks(st: List<int>, base: int, data: ByteBuffer, blocks: int) -> void {")
     emit("    pilot mut src = data")
     names = list("abcdefgh")
     for i in range(8):
-        emit(f"    pilot mut h{i} = st[{i}]")
+        emit(f"    pilot mut h{i} = st[base + {i}]")
     for i in range(16):
         emit(f"    pilot mut w{i} = 0")
     for n in names:
@@ -243,7 +244,7 @@ def sha512(emit):
     emit(f"{ind}k += 1")
     emit("    }")
     for i in range(8):
-        emit(f"    st[{i}] = h{i}")
+        emit(f"    st[base + {i}] = h{i}")
     emit("}")
 
 
@@ -254,7 +255,7 @@ def generate():
     emit("-- ===================================================================")
     emit("-- kekkai::sha2block: SHA-256 and SHA-512 compression (FIPS 180-4)")
     emit("-- ===================================================================")
-    emit("-- The hash value is st[0..7] of a List<int> (kekkai::sha2). Only")
+    emit("-- The hash value is 8 entries of a List<int> from `base` (kekkai::sha2). Only")
     emit("-- bitwise operations, shifts and sums that can't overflow: no branch,")
     emit("-- index or trap depends on data.")
     emit("--")
@@ -267,13 +268,13 @@ def generate():
         emit("--   " + " ".join(f"{k:016x}" for k in K512[i:i + 4]))
     emit("-- ===================================================================")
     emit("")
-    emit("-- Initial hash values H(0) (§5.3.2-§5.3.5), into st[0..7].")
+    emit("-- Initial hash values H(0) (§5.3.2-§5.3.5), into st[base .. base + 7].")
     for name, ivs, sec in (("224", IV224, "5.3.2"), ("256", IV256, "5.3.3"),
                            ("384", IV384, "5.3.4"), ("512", IV512, "5.3.5")):
-        emit(f"task kk_sha{name}_iv(st: List<int>) -> void {{")
+        emit(f"task kk_sha{name}_iv(st: List<int>, base: int) -> void {{")
         emit(f"    -- §{sec}: " + " ".join(f"{v:x}" for v in ivs))
         for i, v in enumerate(ivs):
-            emit(f"    st[{i}] = {u64_literal(v)}")
+            emit(f"    st[base + {i}] = {u64_literal(v)}")
         emit("}")
         emit("")
     sha256(emit)
