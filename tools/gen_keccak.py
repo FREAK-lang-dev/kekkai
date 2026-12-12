@@ -206,8 +206,11 @@ def generate():
 
 
 def main():
+    if len(sys.argv) not in (1, 3) or (len(sys.argv) == 3 and sys.argv[1] != "--check"):
+        print("usage: tools/gen_keccak.py [--check FILE]", file=sys.stderr)
+        return 2
     text = generate()
-    if len(sys.argv) == 3 and sys.argv[1] == "--check":
+    if len(sys.argv) == 3:
         current = open(sys.argv[2], encoding="utf-8").read()
         if current != text:
             print(f"{sys.argv[2]} is out of date: run tools/gen_keccak.py", file=sys.stderr)

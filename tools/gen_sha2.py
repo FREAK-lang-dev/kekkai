@@ -284,8 +284,10 @@ def generate():
 
 
 def main():
+    if len(sys.argv) not in (1, 3) or (len(sys.argv) == 3 and sys.argv[1] != "--check"):
+        sys.exit("usage: tools/gen_sha2.py [--check FILE]")
     text = generate()
-    if len(sys.argv) == 3 and sys.argv[1] == "--check":
+    if len(sys.argv) == 3:
         with open(sys.argv[2], encoding="utf-8") as f:
             if f.read() != text:
                 sys.exit(f"{sys.argv[2]} is not what tools/gen_sha2.py generates")
