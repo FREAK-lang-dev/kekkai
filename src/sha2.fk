@@ -1,0 +1,244 @@
+-- ===================================================================
+-- kekkai::sha2: SHA-224/256/384/512 (FIPS 180-4), one-shot and incremental
+-- ===================================================================
+-- Byte oriented: messages and digests are whole bytes. The compression
+-- functions are generated (kekkai::sha2block, tools/gen_sha2.py).
+--
+-- One-shot (append the digest to out):
+--   kk_sha224(data, out) / kk_sha256 / kk_sha384 / kk_sha512 -> bool
+--   kk_sha2(bits, data, out) -> bool          bits = 224, 256, 384 or 512
+-- Incremental:
+--   pilot s = kk_sha2_init(bits)
+--   kk_sha2_absorb(s, chunk)                   any number of times, or
+--   kk_sha2_absorb_range(s, buf, from, n)      part of a buffer
+--   kk_sha2_final(s, out)                      once; the state is wiped
+--   kk_sha2_wipe(s)                            to drop a state unfinished
+--
+-- Every call answers false (and leaves `out` untouched) for a bad
+-- argument: a buffer whose status isn't 0, a range outside its buffer, a
+-- state that isn't a live SHA-2 state, absorbing after the final, or a
+-- message longer than 2^61 - 1 bytes. A refused call leaves the state as
+-- it was. Input buffers are left at read position 0.
+--
+-- Timing depends only on lengths (public); never on byte values. The
+-- state holds message bytes until the next block is compressed: wipe it
+-- (kk_sha2_final does) when the input was secret.
+-- ===================================================================
+
+use self::sha2block::{kk_sha224_iv, kk_sha256_iv, kk_sha384_iv, kk_sha512_iv, kk_sha256_blocks, kk_sha512_blocks}
+use self::core::{kk_wipe_list, kk_wipe_bytes}
+
+-- State layout: one List<int>.
+--   0..7    the hash value H (32-bit words for SHA-224/256, 64-bit for 384/512)
+--   8..23   the pending block as big-endian 8-byte lanes (8 or 16 used)
+pilot KK_SHA2_POS = 24      -- bytes pending in the block
+pilot KK_SHA2_LEN = 25      -- message bytes absorbed so far
+pilot KK_SHA2_BITS = 26     -- 224, 256, 384 or 512
+pilot KK_SHA2_PHASE = 27    -- KK_SHA2_ABSORB, or KK_SHA2_DONE after the final
+pilot KK_SHA2_MAGIC = 28    -- KK_SHA2_TAG while the state is live
+pilot KK_SHA2_SIZE = 32
+pilot KK_SHA2_TAG = 0x4B4B5348   -- "KKSH"
+pilot KK_SHA2_ABSORB = 0
+pilot KK_SHA2_DONE = 2
+-- The longest message: SHA-224/256 count bits in 64 bits (FIPS 180-4
+-- §5.1.1), so 2^61 - 1 bytes; SHA-384/512 allow more, Kekkai doesn't.
+pilot KK_SHA2_MAX = 0x1FFFFFFFFFFFFFFF
+
+-- Block size in bytes: 64 for SHA-224/256, 128 for SHA-384/512 (§1).
+task kk_sha2_block_bytes(bits: int) -> int {
+    if bits == 224 or bits == 256 { give back 64 }
+    give back 128
+}
+
+-- A fresh SHA-bits state; an empty list for any other size, which every
+-- other call refuses.
+task kk_sha2_init(bits: int) -> List<int> {
+    pilot st: List<int> = []
+    if bits != 224 and bits != 256 and bits != 384 and bits != 512 { give back st }
+    st.reserve(KK_SHA2_SIZE)
+    repeat KK_SHA2_SIZE times { st.push(0) }
+    if bits == 224 { kk_sha224_iv(st) }
+    if bits == 256 { kk_sha256_iv(st) }
+    if bits == 384 { kk_sha384_iv(st) }
+    if bits == 512 { kk_sha512_iv(st) }
+    st[KK_SHA2_BITS] = bits
+    st[KK_SHA2_PHASE] = KK_SHA2_ABSORB
+    st[KK_SHA2_MAGIC] = KK_SHA2_TAG
+    give back st
+}
+
+-- A live state: right size and tag, a known digest size and phase, and a
+-- pending count inside the block. A damaged state is refused instead of
+-- indexing out of range.
+task kk_sha2_live(st: List<int>) -> bool {
+    if st.length() != KK_SHA2_SIZE { give back false }
+    if st[KK_SHA2_MAGIC] != KK_SHA2_TAG { give back false }
+    pilot bits = st[KK_SHA2_BITS]
+    if bits != 224 and bits != 256 and bits != 384 and bits != 512 { give back false }
+    pilot pos = st[KK_SHA2_POS]
+    if pos < 0 or pos >= kk_sha2_block_bytes(bits) { give back false }
+    if st[KK_SHA2_LEN] < 0 or st[KK_SHA2_LEN] > KK_SHA2_MAX { give back false }
+    pilot phase = st[KK_SHA2_PHASE]
+    give back phase == KK_SHA2_ABSORB or phase == KK_SHA2_DONE
+}
+
+-- Compress the pending block (st[8 ..]) through a scratch buffer, wipe the
+-- scratch and clear the lanes.
+task kk_sha2_compress_pending(st: List<int>) -> void {
+    pilot bits = st[KK_SHA2_BITS]
+    pilot lanes = kk_sha2_block_bytes(bits) >> 3
+    pilot mut tmp = ByteBuffer::with_capacity(128)
+    pilot mut i = 0
+    repeat while i < lanes {
+        tmp.write_int_be(st[8 + i])
+        st[8 + i] = 0
+        i += 1
+    }
+    tmp.seek(0)
+    if bits == 224 or bits == 256 {
+        kk_sha256_blocks(st, tmp, 1)
+    } else {
+        kk_sha512_blocks(st, tmp, 1)
+    }
+    kk_wipe_bytes(tmp)
+    tmp.release()
+    st[KK_SHA2_POS] = 0
+}
+
+-- Absorb data[from .. from + count). False (state untouched) for a range
+-- outside data, data's status not 0, a state that isn't live and
+-- absorbing, or a message that would pass KK_SHA2_MAX bytes.
+-- Whole blocks go straight to the compression function; aligned lanes
+-- take one read_int_be each; the rest goes byte by byte. Which path runs
+-- depends on lengths and the pending count only (public).
+task kk_sha2_absorb_range(st: List<int>, data: ByteBuffer, from: int, count: int) -> bool {
+    if not kk_sha2_live(st) { give back false }
+    if st[KK_SHA2_PHASE] != KK_SHA2_ABSORB { give back false }
+    if data.status() != 0 { give back false }
+    pilot mut d = data
+    if from < 0 or count < 0 or from > d.length() or count > d.length() - from { give back false }
+    if count > KK_SHA2_MAX - st[KK_SHA2_LEN] { give back false }
+    pilot bits = st[KK_SHA2_BITS]
+    pilot block = kk_sha2_block_bytes(bits)
+    pilot mut pos = st[KK_SHA2_POS]
+    d.seek(from)
+    pilot mut i = 0
+    repeat while i < count {
+        if pos == 0 and count - i >= block {
+            pilot blocks = (count - i) / block
+            if bits == 224 or bits == 256 {
+                kk_sha256_blocks(st, d, blocks)
+            } else {
+                kk_sha512_blocks(st, d, blocks)
+            }
+            i += blocks * block
+        } else if (pos & 7) == 0 and count - i >= 8 {
+            st[8 + (pos >> 3)] = d.read_int_be()
+            pos += 8
+            i += 8
+        } else {
+            pilot lane = 8 + (pos >> 3)
+            st[lane] = st[lane] | (d.read_byte() << (56 - ((pos & 7) << 3)))
+            pos += 1
+            i += 1
+        }
+        if pos == block {
+            st[KK_SHA2_POS] = pos
+            kk_sha2_compress_pending(st)
+            pos = 0
+        }
+    }
+    st[KK_SHA2_POS] = pos
+    st[KK_SHA2_LEN] = st[KK_SHA2_LEN] + count
+    d.seek(0)
+    give back true
+}
+
+-- Absorb every byte of data.
+task kk_sha2_absorb(st: List<int>, data: ByteBuffer) -> bool {
+    give back kk_sha2_absorb_range(st, data, 0, data.length())
+}
+
+-- Append the digest (bits / 8 bytes) to out, then wipe the state. False,
+-- with nothing appended, for a state that isn't live and absorbing or an
+-- out whose status isn't 0.
+task kk_sha2_final(st: List<int>, out: ByteBuffer) -> bool {
+    if not kk_sha2_live(st) { give back false }
+    if st[KK_SHA2_PHASE] != KK_SHA2_ABSORB or out.status() != 0 { give back false }
+    pilot bits = st[KK_SHA2_BITS]
+    pilot block = kk_sha2_block_bytes(bits)
+    -- The length field is the last 8 (SHA-224/256) or 16 (SHA-384/512)
+    -- bytes of the last block (§5.1.1, §5.1.2).
+    pilot field = block >> 3
+    pilot len = st[KK_SHA2_LEN]
+    pilot mut pos = st[KK_SHA2_POS]
+    -- The 1 bit, then zeros up to the length field (padding §5.1).
+    pilot lane = 8 + (pos >> 3)
+    st[lane] = st[lane] | (0x80 << (56 - ((pos & 7) << 3)))
+    pos += 1
+    if pos > block - field {
+        st[KK_SHA2_POS] = block
+        kk_sha2_compress_pending(st)
+        pos = 0
+    }
+    -- Lanes past pos are still zero (cleared after every compression).
+    -- The message length in bits, big-endian: len < 2^61, so len << 3 is
+    -- exact and SHA-384/512's upper 64 bits are len >> 61 = 0.
+    pilot last = 8 + (block >> 3) - 1
+    st[last] = len << 3
+    if field == 16 { st[last - 1] = len >> 61 }
+    kk_sha2_compress_pending(st)
+    pilot mut o = out
+    -- Grow geometrically (like write_byte does); a big enough out is left
+    -- alone.
+    if o.capacity() - o.length() < (bits >> 3) {
+        pilot mut want = o.capacity() * 2
+        if want < o.length() + (bits >> 3) { want = o.length() + (bits >> 3) }
+        o.reserve(want)
+    }
+    if bits == 224 or bits == 256 {
+        -- Two 32-bit words per big-endian 8-byte write.
+        o.write_int_be((st[0] << 32) | st[1])
+        o.write_int_be((st[2] << 32) | st[3])
+        o.write_int_be((st[4] << 32) | st[5])
+        if bits == 256 {
+            o.write_int_be((st[6] << 32) | st[7])
+        } else {
+            pilot w = st[6]
+            o.write_byte((w >> 24) & 255)
+            o.write_byte((w >> 16) & 255)
+            o.write_byte((w >> 8) & 255)
+            o.write_byte(w & 255)
+        }
+    } else {
+        pilot words = bits >> 6
+        pilot mut i = 0
+        repeat while i < words {
+            o.write_int_be(st[i])
+            i += 1
+        }
+    }
+    kk_sha2_wipe(st)
+    give back o.status() == 0
+}
+
+-- Zero the whole state and mark it finished.
+task kk_sha2_wipe(st: List<int>) -> void {
+    kk_wipe_list(st)
+    if st.length() == KK_SHA2_SIZE { st[KK_SHA2_PHASE] = KK_SHA2_DONE }
+}
+
+-- One-shot SHA-bits of data, appended to out.
+task kk_sha2(bits: int, data: ByteBuffer, out: ByteBuffer) -> bool {
+    pilot st = kk_sha2_init(bits)
+    if not kk_sha2_live(st) or out.status() != 0 { give back false }
+    pilot mut fine = kk_sha2_absorb(st, data)
+    if fine { fine = kk_sha2_final(st, out) }
+    kk_sha2_wipe(st)
+    give back fine
+}
+
+task kk_sha224(data: ByteBuffer, out: ByteBuffer) -> bool { give back kk_sha2(224, data, out) }
+task kk_sha256(data: ByteBuffer, out: ByteBuffer) -> bool { give back kk_sha2(256, data, out) }
+task kk_sha384(data: ByteBuffer, out: ByteBuffer) -> bool { give back kk_sha2(384, data, out) }
+task kk_sha512(data: ByteBuffer, out: ByteBuffer) -> bool { give back kk_sha2(512, data, out) }
