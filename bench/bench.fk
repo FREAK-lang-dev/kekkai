@@ -8,6 +8,7 @@ use self::sha2::{kk_sha256, kk_sha512}
 use self::hmac::{kk_hmac_sha256}
 use self::hkdf::{kk_hkdf}
 use self::pbkdf2::{kk_pbkdf2}
+use self::argon2::{kk_argon2id}
 use self::aead::{kk_chacha20_poly1305_seal, kk_chacha20_poly1305_open}
 use self::gcm::{kk_aes_gcm_seal, kk_aes_gcm_open}
 use self::mlkem::{kk_mlkem_keygen_derand, kk_mlkem_encaps_derand, kk_mlkem_decaps, kk_mlkem_dk_bytes}
@@ -122,6 +123,16 @@ task bench_mac() -> void {
     report("pbkdf2-sha256/iteration", 100000, t)
     kk_wipe_bytes(dk)
     dk.release()
+    -- Argon2id with RFC 9106 §4's second recommended setting: t = 3,
+    -- 64 MiB, 4 lanes, 32-byte tag.
+    pilot none = ByteBuffer::new()
+    t = time::monotonic_ns()
+    pilot tag = kk_secret_buffer(32)
+    kk_argon2id(key, msg, none, none, 3, 65536, 4, 32, tag)
+    report("argon2id/t3-m64MiB-p4", 1, t)
+    kk_wipe_bytes(tag)
+    tag.release()
+    none.release()
     key.release()
     msg.release()
     info.release()
