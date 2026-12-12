@@ -27,6 +27,8 @@
   against hashlib, PyCryptodome and pyca/cryptography
   (`qual/ref/differential.py sha2`).
 - `kk_sponge_absorb_range` is now exported.
+- Evidence: docs/evidence/2026-12-12-slice3.md (gate 156/156, O2 and O3
+  differentials on both backends, timings).
 
 ## 0.0.1
 

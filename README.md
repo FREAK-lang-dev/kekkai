@@ -162,7 +162,7 @@ How the gate works, what each check proves and what it doesn't:
 [docs/qualification.md](docs/qualification.md). The FREAK semantics Kekkai
 relies on: [docs/audit/v35-integers-and-bytebuffers.md](docs/audit/v35-integers-and-bytebuffers.md).
 Pinned standards, errata and vector sources: [docs/standards.md](docs/standards.md).
-The latest full record (identity, gate, seeds, timings): [docs/evidence/2026-12-09-perf.md](docs/evidence/2026-12-09-perf.md).
+The latest full record (identity, gate, seeds, timings): [docs/evidence/2026-12-12-slice3.md](docs/evidence/2026-12-12-slice3.md).
 
 ## Running the checks
 
