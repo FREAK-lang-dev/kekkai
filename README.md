@@ -130,8 +130,11 @@ task send(sealer: List<int>, text: word) -> ByteBuffer {
 -- refuses a changed message and writes no plaintext; kk_aead_sealer_wipe(s).
 ```
 
-A sealer picks every nonce itself (4 random bytes, then a counter) and
-spends it before sealing, so a nonce never repeats under one sealer. With
+A sealer picks every nonce itself (8 random bytes, then a 32-bit counter)
+and spends it before sealing, so a nonce never repeats under one sealer;
+it refuses to seal after 2^32 messages. Sealers that share a key stay
+apart through their random prefixes (q of them collide with probability
+below q²/2^65). With
 `kk_chacha20_poly1305_seal` you pick the nonce, and a repeat under the
 same key breaks both confidentiality and authenticity.
 

@@ -15,13 +15,14 @@
   buffers that would have to move are refused.
 - `pbkdf2`: PBKDF2-HMAC-SHA-2 (RFC 8018 §5.2). Iterations run as two bare
   compressions from the keyed hash values. SP 800-132's salt and iteration
-  floors are documented, not enforced.
+  floors are documented, not enforced; total work (output blocks ×
+  iterations) is capped at 2^24.
 - `chachablock` / `poly1305` / `aead`: ChaCha20-Poly1305 (RFC 8439).
   `kk_chacha20_poly1305_open` checks the tag in constant time before it
   writes any plaintext and writes nothing on failure. Sealers
   (`kk_aead_sealer`, `kk_aead_seal_next`, `kk_aead_open_sealed`) choose
-  nonces themselves: a random 4-byte prefix and a 64-bit counter that is
-  spent before use and refused when used up.
+  nonces themselves: a random 8-byte prefix and a 32-bit counter that is
+  spent before use and refused after 2^32 messages.
 - Vectors: NIST ACVP SHA2, HMAC-SHA2 and PBKDF sets, Project Wycheproof
   HKDF, HMAC, PBKDF2 and ChaCha20-Poly1305 sets, all pinned by hash in docs/standards.md. Differential runs
   against hashlib, PyCryptodome and pyca/cryptography
