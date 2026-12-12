@@ -5,7 +5,8 @@
 --   kk_pbkdf2(bits, password, salt, iterations, n, out) -> bool
 -- appends n bytes of derived key to out. bits = 224, 256, 384 or 512
 -- picks the PRF. iterations from 1 to KK_PBKDF2_MAX_ITERATIONS, n from 0
--- to KK_PBKDF2_MAX_BYTES.
+-- to KK_PBKDF2_MAX_BYTES, and output blocks (n / hLen, rounded up) times
+-- iterations at most KK_PBKDF2_MAX_WORK.
 --
 -- Choosing the parameters is the caller's job: SP 800-132 asks for a salt
 -- of at least 16 random bytes and as many iterations as the deployment can
@@ -30,6 +31,10 @@ use self::core::{kk_wipe_list, kk_wipe_bytes, kk_secret_buffer, kk_same_buffer, 
 -- days. RFC 8018's own limit on n is (2^32 - 1) * hLen.
 pilot KK_PBKDF2_MAX_ITERATIONS = 16777216
 pilot KK_PBKDF2_MAX_BYTES = 1048576
+-- Total work = output blocks x iterations, capped at the cost of one
+-- block at the iteration ceiling (2 x 2^24 compressions, ~40 s): the two
+-- caps above alone would let one call run ~32768 times longer.
+pilot KK_PBKDF2_MAX_WORK = 16777216
 -- The 0x80 padding bit as the top of a 32-bit word / 64-bit lane.
 pilot KK_PBKDF2_PAD32 = 0x80000000
 
@@ -112,7 +117,12 @@ task kk_pbkdf2_block(bits: int, hm: List<int>, salt: ByteBuffer, iterations: int
     pilot mut k = 0
     repeat while k < nw {
         if bits <= 256 {
-            u.push((ub.read_byte() << 24) | (ub.read_byte() << 16) | (ub.read_byte() << 8) | ub.read_byte())
+            -- One read per statement: C leaves operand order unspecified.
+            pilot b0 = ub.read_byte()
+            pilot b1 = ub.read_byte()
+            pilot b2 = ub.read_byte()
+            pilot b3 = ub.read_byte()
+            u.push((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
         } else {
             u.push(ub.read_int_be())
         }
@@ -164,12 +174,13 @@ task kk_pbkdf2(bits: int, password: ByteBuffer, salt: ByteBuffer, iterations: in
     pilot nw = kk_pbkdf2_words(bits)
     if nw == 0 or iterations < 1 or iterations > KK_PBKDF2_MAX_ITERATIONS { give back false }
     if n < 0 or n > KK_PBKDF2_MAX_BYTES { give back false }
+    pilot hl = bits >> 3
+    if ((n + hl - 1) / hl) * iterations > KK_PBKDF2_MAX_WORK { give back false }
     if password.status() != 0 or salt.status() != 0 or out.status() != 0 { give back false }
     if kk_same_buffer(out, password) or kk_same_buffer(out, salt) { give back false }
     if not kk_room_for(out, n) { give back false }
     pilot mut o = out
     if o.capacity() - o.length() < n { o.reserve(o.length() + n) }
-    pilot hl = bits >> 3
     pilot hm = kk_hmac_init(bits, password)
     pilot acc: List<int> = [0, 0, 0, 0, 0, 0, 0, 0]
     pilot mut buf = kk_secret_buffer(128)
@@ -198,5 +209,8 @@ task kk_pbkdf2(bits: int, password: ByteBuffer, salt: ByteBuffer, iterations: in
     kk_wipe_list(acc)
     kk_wipe_bytes(buf)
     buf.release()
+    -- n == 0 never absorbs the salt; leave it at position 0 all the same.
+    pilot mut sa = salt
+    sa.seek(0)
     give back o.status() == 0
 }

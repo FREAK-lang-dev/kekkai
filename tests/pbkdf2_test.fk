@@ -92,6 +92,15 @@ task refusal_checks() -> void {
     test_assert("2^24 + 1 iterations refused", not kk_pbkdf2(256, pw, salt, 16777217, 32, out))
     test_assert("negative length refused", not kk_pbkdf2(256, pw, salt, 1, 0 - 1, out))
     test_assert("1 MiB + 1 refused", not kk_pbkdf2(256, pw, salt, 1, 1048577, out))
+    -- Total work (blocks x iterations) is capped at 2^24, checked before
+    -- any work: two blocks at the iteration ceiling are refused at once.
+    test_assert("2 blocks x 2^24 iterations refused", not kk_pbkdf2(256, pw, salt, 16777216, 33, out))
+    test_assert("1 MiB x 513 iterations refused", not kk_pbkdf2(256, pw, salt, 513, 1048576, out))
+    -- A zero-length derivation still leaves the salt at position 0.
+    pilot mut moved = salt
+    moved.seek(1)
+    test_assert("zero-length derivation", kk_pbkdf2(256, pw, salt, 1, 0, out))
+    test_assert_int("salt rewound after zero-length derivation", 0, salt.position())
     test_assert("out = password refused", not kk_pbkdf2(256, pw, salt, 1, 32, pw))
     test_assert("out = salt refused", not kk_pbkdf2(256, pw, salt, 1, 32, salt))
     test_assert_int("refusals wrote nothing", 0, out.length())
