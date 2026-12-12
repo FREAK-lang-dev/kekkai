@@ -154,14 +154,15 @@ task kk_chacha20_poly1305_open(key: ByteBuffer, nonce: ByteBuffer, aad: ByteBuff
 }
 
 -- ---- Sealers ------------------------------------------------------------
--- Sealer layout (List<int>): 0..7 key words, 8 random 32-bit nonce prefix,
--- 9 next counter (0 .. 2^63 - 1), 10 tag. The prefix keeps two sealers
--- that were (wrongly) given the same key from colliding by accident; the
--- counter makes every nonce of one sealer distinct. A sealer refuses to
--- seal once the counter would wrap.
+-- Sealer layout (List<int>): 0..7 key words, 8 random 64-bit nonce prefix,
+-- 9 next counter (0 .. 2^32 - 1), 10 tag. Nonce = prefix (8 bytes LE) ||
+-- counter (4 bytes LE). The counter makes every nonce of one sealer
+-- distinct; the 64-bit random prefix keeps sealers that share a key apart:
+-- q sealers on one key collide with probability below q^2 / 2^65 (2^-25
+-- for a million sealers). A sealer refuses to seal after 2^32 messages.
 pilot KK_SEALER_SIZE = 11
 pilot KK_SEALER_TAG = 0x4B4B4145   -- "KKAE"
-pilot KK_SEALER_LAST = 0x7FFFFFFFFFFFFFFF
+pilot KK_SEALER_END = 0x100000000  -- counters 0 .. 2^32 - 1
 
 -- A sealer for a 32-byte key (copied in); an empty list for any other key
 -- or a key buffer whose status isn't 0. Stops the process if the OS has no
@@ -172,9 +173,10 @@ task kk_aead_sealer(key: ByteBuffer) -> List<int> {
     pilot kw = kk_aead_key_words(key)
     for each w in kw { st.push(w) }
     kk_wipe_list(kw)
-    pilot r = ByteBuffer::with_capacity(4)
-    kk_random_fill(r, 4)
-    st.push(kk_aead_nonce_word(r, 0, 0))
+    pilot mut r = ByteBuffer::with_capacity(8)
+    kk_random_fill(r, 8)
+    r.seek(0)
+    st.push(r.read_int())
     r.release()
     st.push(0)
     st.push(KK_SEALER_TAG)
@@ -183,7 +185,7 @@ task kk_aead_sealer(key: ByteBuffer) -> List<int> {
 
 task kk_aead_sealer_live(st: List<int>) -> bool {
     if st.length() != KK_SEALER_SIZE or st[10] != KK_SEALER_TAG { give back false }
-    give back st[9] >= 0
+    give back st[9] >= 0 and st[9] < KK_SEALER_END
 }
 
 -- Seal under the next nonce: append nonce || ciphertext || tag to out.
@@ -195,17 +197,15 @@ task kk_aead_seal_next(st: List<int>, aad: ByteBuffer, plaintext: ByteBuffer, ou
     if kk_same_buffer(out, aad) or kk_same_buffer(out, plaintext) { give back false }
     if plaintext.length() > KK_AEAD_MAX { give back false }
     pilot ctr = st[9]
-    if ctr == KK_SEALER_LAST { give back false }
     -- Spend the nonce before using it: a failure halfway never reuses it.
     st[9] = ctr + 1
     pilot mut o = out
     pilot start = o.length()
-    pilot p = st[8]
-    o.write_byte(p & 255)
-    o.write_byte((p >> 8) & 255)
-    o.write_byte((p >> 16) & 255)
-    o.write_byte((p >> 24) & 255)
-    o.write_int(ctr)
+    o.write_int(st[8])
+    o.write_byte(ctr & 255)
+    o.write_byte((ctr >> 8) & 255)
+    o.write_byte((ctr >> 16) & 255)
+    o.write_byte((ctr >> 24) & 255)
     pilot kw: List<int> = []
     pilot mut i = 0
     repeat 8 times {

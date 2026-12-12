@@ -8,7 +8,8 @@
 --   * Tampering: every bit of ciphertext, tag, aad, nonce and key flipped
 --     is refused, and a refusal releases no plaintext.
 --   * Nonce management: a sealer never repeats a nonce, counts up, refuses
---     when used up, and two sealers on one key get different prefixes.
+--     after 2^32 messages, and two sealers on one key get different
+--     64-bit prefixes.
 --   * Refusals: sizes, aliasing, failed buffers, no room for plaintext.
 use std::test::{test_assert, test_assert_int, test_assert_word}
 use self::core::{kk_hex, kk_unhex}
@@ -51,6 +52,9 @@ task rfc_checks() -> void {
     pilot tag = ByteBuffer::new()
     test_assert("poly1305", kk_poly1305(pkey, msg, tag))
     test_assert_word("rfc8439 2.5.2", t252, kk_hex(tag))
+    -- out must not be the one-time key (the tag could grow and move it).
+    test_assert("poly1305 out = key refused", not kk_poly1305(pkey, msg, pkey))
+    test_assert_int("key untouched", 32, pkey.length())
     -- Every message length 0 .. 80 against the one-shot of each prefix:
     -- the partial-block paths of ChaCha20 and Poly1305.
     pilot long = ByteBuffer::new()
@@ -247,18 +251,22 @@ task sealer_checks() -> void {
         m.release()
         i += 1
     }
-    -- The counter counts up from 0 (bytes 4 .. 11, little-endian).
-    test_assert_word("first counter", "0000000000000000", nonces[0].substring(8, 16))
-    test_assert_word("second counter", "0100000000000000", nonces[1].substring(8, 16))
-    test_assert_word("prefix stays", nonces[0].substring(0, 8), nonces[49].substring(0, 8))
-    -- A used-up sealer refuses (and doesn't wrap).
-    s[9] = 0x7FFFFFFFFFFFFFFF - 1
+    -- The counter counts up from 0 (bytes 8 .. 11, little-endian).
+    test_assert_word("first counter", "00000000", nonces[0].substring(16, 24))
+    test_assert_word("second counter", "01000000", nonces[1].substring(16, 24))
+    test_assert_word("prefix stays", nonces[0].substring(0, 16), nonces[49].substring(0, 16))
+    -- A used-up sealer refuses after 2^32 messages (and doesn't wrap).
+    s[9] = 0xFFFFFFFF
     pilot m1 = ByteBuffer::new()
     test_assert("last nonce seals", kk_aead_seal_next(s, aad, pt, m1))
+    pilot mut ml = m1
+    pilot lastn = ml.slice(0, 12)
+    test_assert_word("last counter", "ffffffff", kk_hex(lastn).substring(16, 24))
+    lastn.release()
     pilot m2 = ByteBuffer::new()
     test_assert("used-up sealer refused", not kk_aead_seal_next(s, aad, pt, m2))
     test_assert_int("nothing written", 0, m2.length())
-    -- Two sealers on one key get different prefixes (2^-32 to collide).
+    -- Two sealers on one key get different 64-bit prefixes (2^-64 to collide).
     pilot t1 = kk_aead_sealer(key)
     pilot t2 = kk_aead_sealer(key)
     test_assert("independent prefixes", t1[8] != t2[8])
