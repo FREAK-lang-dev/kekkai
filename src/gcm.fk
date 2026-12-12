@@ -155,10 +155,13 @@ task kk_ghash_update(st: List<int>, data: ByteBuffer, from: int, n: int) -> void
 
 -- ---- AES-GCM ------------------------------------------------------------------
 -- Context (List<int>): 0 tag, 1 Nr, 2..3 H = E(K, 0^128), 4 the sealer's
--- fixed field, 5 its next counter, 6.. the bitsliced round keys.
+-- random 64-bit fixed field, 5 its next counter (0 .. 2^32 - 1), 6.. the
+-- bitsliced round keys. Sealer nonce = fixed field (8 bytes LE) || counter
+-- (4 bytes LE), SP 800-38D §8.2.1: q sealers on one key collide with
+-- probability below q^2 / 2^65; a sealer refuses after 2^32 messages.
 pilot KK_GCM_CTX_TAG = 0x4B4B4147   -- "KKAG"
 pilot KK_GCM_KEYS = 6
-pilot KK_GCM_LAST = 0x7FFFFFFFFFFFFFFF
+pilot KK_GCM_END = 0x100000000      -- counters 0 .. 2^32 - 1
 
 -- A context for a 16-, 24- or 32-byte key; empty for anything else.
 task kk_gcm_context(key: ByteBuffer) -> List<int> {
@@ -280,9 +283,10 @@ task kk_aes_gcm_open(key: ByteBuffer, nonce: ByteBuffer, aad: ByteBuffer, sealed
 task kk_aes_gcm_sealer(key: ByteBuffer) -> List<int> {
     pilot ctx = kk_gcm_context(key)
     if ctx.length() == 0 { give back ctx }
-    pilot r = ByteBuffer::with_capacity(4)
-    kk_random_fill(r, 4)
-    ctx[4] = kk_aead_nonce_word(r, 0, 0)
+    pilot mut r = ByteBuffer::with_capacity(8)
+    kk_random_fill(r, 8)
+    r.seek(0)
+    ctx[4] = r.read_int()
     r.release()
     ctx[5] = 0
     give back ctx
@@ -290,7 +294,7 @@ task kk_aes_gcm_sealer(key: ByteBuffer) -> List<int> {
 
 task kk_aes_gcm_sealer_live(st: List<int>) -> bool {
     if not kk_gcm_live(st) { give back false }
-    give back st[5] >= 0
+    give back st[5] >= 0 and st[5] < KK_GCM_END
 }
 
 -- Seal under the next nonce: append nonce || ciphertext || tag to out.
@@ -302,17 +306,15 @@ task kk_aes_gcm_seal_next(st: List<int>, aad: ByteBuffer, plaintext: ByteBuffer,
     if kk_same_buffer(out, aad) or kk_same_buffer(out, plaintext) { give back false }
     if plaintext.length() > KK_GCM_MAX { give back false }
     pilot ctr = st[5]
-    if ctr == KK_GCM_LAST { give back false }
     -- Spend the nonce before using it: a failure halfway never reuses it.
     st[5] = ctr + 1
     pilot mut o = out
     pilot start = o.length()
-    pilot p = st[4]
-    o.write_byte(p & 255)
-    o.write_byte((p >> 8) & 255)
-    o.write_byte((p >> 16) & 255)
-    o.write_byte((p >> 24) & 255)
-    o.write_int(ctr)
+    o.write_int(st[4])
+    o.write_byte(ctr & 255)
+    o.write_byte((ctr >> 8) & 255)
+    o.write_byte((ctr >> 16) & 255)
+    o.write_byte((ctr >> 24) & 255)
     -- The nonce is the 12 bytes just written; read them back from out.
     kk_gcm_seal_at(st, o, start, aad, plaintext, o)
     give back o.status() == 0
