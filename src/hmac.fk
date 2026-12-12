@@ -30,7 +30,7 @@
 -- ===================================================================
 
 use self::sha2::{kk_sha2_init, kk_sha2_absorb, kk_sha2_final, kk_sha2_block_bytes, kk_sha2_init_at, kk_sha2_absorbing_at, kk_sha2_absorb_at, kk_sha2_absorb_key_block, kk_sha2_final_at}
-use self::core::{kk_wipe_list, kk_wipe_bytes, kk_secret_buffer, kk_ct_bytes_equal}
+use self::core::{kk_wipe_list, kk_wipe_bytes, kk_secret_buffer, kk_ct_bytes_equal, kk_same_buffer}
 
 -- State layout: one List<int> holding two SHA-2 states side by side
 -- (kekkai::sha2 works on them in place).
@@ -83,15 +83,20 @@ task kk_hmac_init(bits: int, key: ByteBuffer) -> List<int> {
     give back st
 }
 
--- A live state: right size and tag, and two live SHA-2 halves of the
--- recorded size that are still absorbing.
+-- A live state: right size and tag, two live SHA-2 halves of the recorded
+-- size that are still absorbing, and an outer half holding one keyed block.
 task kk_hmac_live(st: List<int>) -> bool {
     if st.length() != KK_HMAC_SIZE { give back false }
     if st[KK_HMAC_MAGIC] != KK_HMAC_TAG { give back false }
     pilot bits = st[KK_HMAC_BITS]
     if not kk_sha2_absorbing_at(st, 0) or not kk_sha2_absorbing_at(st, KK_HMAC_OUTER) { give back false }
     -- SHA-2 state slot 26 holds its size.
-    give back st[26] == bits and st[KK_HMAC_OUTER + 26] == bits
+    if st[26] != bits or st[KK_HMAC_OUTER + 26] != bits { give back false }
+    -- The outer half holds exactly the one keyed block (slot 25 = length,
+    -- 24 = pending bytes), so the inner digest always fits after it.
+    pilot mut block = 64
+    if bits > 256 { block = 128 }
+    give back st[KK_HMAC_OUTER + 25] == block and st[KK_HMAC_OUTER + 24] == 0
 }
 
 -- Absorb data[from .. from + count) into the inner hash. False (state
@@ -127,9 +132,13 @@ task kk_hmac_wipe(st: List<int>) -> void {
     kk_wipe_list(st)
 }
 
--- One-shot HMAC-bits of msg under key, appended to out.
+-- One-shot HMAC-bits of msg under key, appended to out. out may be the key
+-- buffer only when it already has room for the tag.
 task kk_hmac(bits: int, key: ByteBuffer, msg: ByteBuffer, out: ByteBuffer) -> bool {
     if out.status() != 0 or msg.status() != 0 { give back false }
+    -- out may be the key buffer only if the tag fits without growing it: a
+    -- grown buffer can move and leave an unwiped copy of the key behind.
+    if kk_same_buffer(out, key) and out.capacity() - out.length() < (bits >> 3) { give back false }
     pilot st = kk_hmac_init(bits, key)
     if not kk_hmac_live(st) { give back false }
     pilot mut fine = kk_hmac_absorb(st, msg)

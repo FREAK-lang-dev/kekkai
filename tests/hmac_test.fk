@@ -58,7 +58,9 @@ task rfc4231_checks() -> void {
 }
 
 -- Every case in a vector file: <alg> <key> <msg or -> <tag>. Returns the count.
-task acvp_checks(path: word) -> int {
+-- exact: the file holds full tags (differential runs), so the computed tag
+-- must equal it byte for byte; ACVP rows may hold truncated tags (prefix).
+task acvp_checks(path: word, exact: bool) -> int {
     pilot text = fs::read(path)
     test_assert("vector file read: " + path, text.byte_length() > 0)
     pilot lines = text.split("\n")
@@ -78,7 +80,9 @@ task acvp_checks(path: word) -> int {
         pilot msg = unhex(f[2])
         pilot computed = hmac_hex(bits, key, msg)
         pilot want = f[3]
-        if computed.substring(0, want.byte_length()) != want {
+        pilot mut agrees = computed.substring(0, want.byte_length()) == want
+        if exact { agrees = computed == want }
+        if not agrees {
             say "ACVP mismatch: " + alg + " key " + key.length().to_word() + " msg " + msg.length().to_word()
             test_assert_word("acvp " + alg, want, computed)
         }
@@ -249,6 +253,26 @@ task refusal_checks() -> void {
     pilot out = ByteBuffer::new()
     test_assert("hmac-255 refused", not kk_hmac(255, key, data, out))
     test_assert_int("refusals wrote nothing", 0, out.length())
+    -- out may be the key buffer only when the tag fits without growing it.
+    pilot tightkey = pattern(32)
+    test_assert("key as out without room refused", not kk_hmac_sha256(tightkey, data, tightkey))
+    test_assert_int("key untouched", 32, tightkey.length())
+    pilot mut roomykey = ByteBuffer::with_capacity(64)
+    pilot mut rk = 0
+    repeat 32 times {
+        roomykey.write_byte((rk * 7 + 3) & 255)
+        rk += 1
+    }
+    pilot sep = ByteBuffer::new()
+    test_assert("tag under a separate out", kk_hmac_sha256(tightkey, data, sep))
+    test_assert("key as out with room", kk_hmac_sha256(roomykey, data, roomykey))
+    pilot mut rkv = roomykey
+    pilot appended = rkv.slice(32, 32)
+    test_assert_word("tag appended after the key", kk_hex(sep), kk_hex(appended))
+    appended.release()
+    sep.release()
+    tightkey.release()
+    roomykey.release()
     pilot bad = kk_hmac_init(300, key)
     test_assert_int("bad init is empty", 0, bad.length())
     test_assert("absorb into bad init refused", not kk_hmac_absorb(bad, data))
@@ -279,6 +303,17 @@ task refusal_checks() -> void {
     dmg[65] = 384
     test_assert("recorded size mismatch refused", not kk_hmac_absorb(dmg, data))
     dmg[65] = 256
+    -- An outer half that isn't exactly one keyed block is refused: past the
+    -- SHA-2 length limit the inner digest wouldn't fit after it.
+    dmg[32 + 25] = 0x1FFFFFFFFFFFFFFF - 63
+    dmg[32 + 24] = (0x1FFFFFFFFFFFFFFF - 63) & 63
+    test_assert("outer half near the limit refused", not kk_hmac_absorb(dmg, data))
+    pilot mut damaged_out = ByteBuffer::new()
+    test_assert("outer half near the limit can't finish", not kk_hmac_final(dmg, damaged_out))
+    test_assert_int("no tag from a damaged outer half", 0, damaged_out.length())
+    damaged_out.release()
+    dmg[32 + 25] = 64
+    dmg[32 + 24] = 0
     test_assert("repaired state absorbs", kk_hmac_absorb(dmg, data))
     pilot notstate: List<int> = [1, 2, 3]
     test_assert("not a state refused", not kk_hmac_absorb(notstate, data))
@@ -303,7 +338,7 @@ task main() {
     -- qual/ref/differential.py points this at its own randomized file.
     pilot diff_file = process::env("KEKKAI_FIPS198_FILE")
     if diff_file != "" {
-        pilot cases = acvp_checks(diff_file)
+        pilot cases = acvp_checks(diff_file, true)
         say "kekkai hmac differential: " + cases.to_word() + " cases agree"
         give back
     }
@@ -311,7 +346,7 @@ task main() {
     incremental_checks()
     tamper_checks()
     refusal_checks()
-    pilot n = acvp_checks("vectors/fips198-acvp.txt")
+    pilot n = acvp_checks("vectors/fips198-acvp.txt", false)
     test_assert("all ACVP cases ran", n == 3900)
     pilot w = wycheproof_checks("vectors/hmac-wycheproof.txt")
     test_assert("all Wycheproof cases ran", w == 694)
