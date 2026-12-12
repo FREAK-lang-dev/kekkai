@@ -9,7 +9,8 @@
   C first. GHASH is Algorithm 1 unrolled with masks. 96-bit nonces and
   16-byte tags only; open checks the tag before it decrypts. Sealers
   (`kk_aes_gcm_sealer`, `kk_aes_gcm_seal_next`, `kk_aes_gcm_open_sealed`)
-  use the §8.2.1 deterministic construction.
+  use the §8.2.1 deterministic construction: a random 8-byte fixed field
+  and a 32-bit invocation counter, refused after 2^32 messages.
 - Vectors: ACVP AES-ECB and AES-GCM, Wycheproof AES-GCM, pinned in
   docs/standards.md. `qual/ref/differential.py gcm`; the ct-shape gate
   now covers the AES S-box circuit, round keys and the GHASH multiply.
