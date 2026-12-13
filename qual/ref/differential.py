@@ -439,42 +439,50 @@ def mlkem(args):
     return 0 if report["verdict"] == "PASS" else 1
 
 
+def positive_int(text):
+    """--cases: a run with no cases would compare nothing and still pass."""
+    n = int(text)
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return n
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="mode", required=True)
     f = sub.add_parser("fips202", help="SHA-3 / SHAKE against hashlib + PyCryptodome")
     f.add_argument("--freak", required=True)
-    f.add_argument("--cases", type=int, default=1200)
+    f.add_argument("--cases", type=positive_int, default=1200)
     f.add_argument("--seed", type=int)
     f.add_argument("--backend", default="llvm", choices=("llvm", "c"))
     f.add_argument("--opt", type=int, default=2)
     k = sub.add_parser("mlkem", help="ML-KEM against kyber-py + pyca/cryptography")
     k.add_argument("--freak", required=True)
-    k.add_argument("--cases", type=int, default=300)
+    k.add_argument("--cases", type=positive_int, default=300)
     k.add_argument("--seed", type=int)
     k.add_argument("--backend", default="llvm", choices=("llvm", "c"))
     k.add_argument("--opt", type=int, default=2)
     h = sub.add_parser("sha2", help="SHA-2, HMAC, HKDF against hashlib + PyCryptodome + pyca")
     h.add_argument("--freak", required=True)
-    h.add_argument("--cases", type=int, default=1200)
+    h.add_argument("--cases", type=positive_int, default=1200)
     h.add_argument("--seed", type=int)
     h.add_argument("--backend", default="llvm", choices=("llvm", "c"))
     h.add_argument("--opt", type=int, default=2)
     e = sub.add_parser("aead", help="ChaCha20-Poly1305 against pyca + PyCryptodome")
     e.add_argument("--freak", required=True)
-    e.add_argument("--cases", type=int, default=600)
+    e.add_argument("--cases", type=positive_int, default=600)
     e.add_argument("--seed", type=int)
     e.add_argument("--backend", default="llvm", choices=("llvm", "c"))
     e.add_argument("--opt", type=int, default=2)
     g = sub.add_parser("gcm", help="AES-GCM against pyca + PyCryptodome")
     g.add_argument("--freak", required=True)
-    g.add_argument("--cases", type=int, default=600)
+    g.add_argument("--cases", type=positive_int, default=600)
     g.add_argument("--seed", type=int)
     g.add_argument("--backend", default="llvm", choices=("llvm", "c"))
     g.add_argument("--opt", type=int, default=2)
     a = sub.add_parser("argon2", help="Argon2id against pyca + argon2-cffi")
     a.add_argument("--freak", required=True)
-    a.add_argument("--cases", type=int, default=200)
+    a.add_argument("--cases", type=positive_int, default=200)
     a.add_argument("--seed", type=int)
     a.add_argument("--backend", default="llvm", choices=("llvm", "c"))
     a.add_argument("--opt", type=int, default=2)
