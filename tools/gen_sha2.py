@@ -17,11 +17,11 @@ functions against NIST vectors.
 
 V3.5 integers are signed and + - * trap on overflow (docs/audit I2, I3):
 - SHA-256 words are held in [0, 2^32): sums of at most five words stay
-  below 2^35 and are masked back; rotations are shifts and masks.
-- SHA-512 words are 64-bit patterns. A sum mod 2^64 is computed as two
-  32-bit halves (low halves added, then high halves plus the low carry)
-  and shifted back together: no + ever sees more than ~2^35. Constants
-  enter as their two halves, so no literal needs bit 63.
+  below 2^35 and are masked back; rotations are shifts and masks. The sums
+  use wrapping_add (they can't overflow, and it carries no overflow check).
+- SHA-512 words are 64-bit patterns: sums mod 2^64 are wrapping_add,
+  rotations rotate_right, shifts shr_logical (Freak-lang #469), constants
+  full 64-bit hex literals (#471).
 
     python3 -I tools/gen_sha2.py > src/sha2block.fk
     python3 -I tools/gen_sha2.py --check src/sha2block.fk   # up to date?
@@ -87,11 +87,18 @@ assert IV512[0] == 0x6A09E667F3BCC908 and IV512[7] == 0x5BE0CD19137E2179
 
 
 def u64_literal(v):
-    """A 64-bit pattern as FREAK V3.5 can spell it (no literal above 2^63 - 1)."""
-    hi, lo = v >> 32, v & M32
-    if hi == 0:
-        return f"0x{lo:08X}"
-    return f"((0x{hi:08X} << 32) | 0x{lo:08X})"
+    """A 64-bit pattern as a hex literal (0x literals take the full 64-bit
+    two's-complement pattern, Freak-lang #471)."""
+    return f"0x{v:016X}" if v >> 32 else f"0x{v:08X}"
+
+
+def wsum(terms):
+    """terms[0] + terms[1] + ... mod 2^64 as a wrapping_add chain; each term
+    is a name, a literal or a parenthesized expression."""
+    out = terms[0]
+    for t in terms[1:]:
+        out = f"{out}.wrapping_add({t})"
+    return out
 
 
 # ---------------------------------------------------------------- SHA-256
@@ -136,19 +143,19 @@ def sha256(emit):
             w2, w7, w15 = f"w{(t - 2) % 16}", f"w{(t - 7) % 16}", f"w{(t - 15) % 16}"
             s1 = f"({r32(w2, 17)} ^ {r32(w2, 19)} ^ ({w2} >> 10))"
             s0 = f"({r32(w15, 7)} ^ {r32(w15, 18)} ^ ({w15} >> 3))"
-            emit(f"        {w} = ({s1} + {w7} + {s0} + {w}) & 0xFFFFFFFF")
+            emit(f"        {w} = {wsum([s1, w7, s0, w])} & 0xFFFFFFFF")
         big_s1 = f"({r32(e, 6)} ^ {r32(e, 11)} ^ {r32(e, 25)})"
         big_s0 = f"({r32(a, 2)} ^ {r32(a, 13)} ^ {r32(a, 22)})"
         ch = f"(({e} & {f}) ^ (~{e} & {g}))"
         maj = f"(({a} & {b}) ^ ({a} & {c}) ^ ({b} & {c}))"
-        emit(f"        t1 = {h} + {big_s1} + {ch} + 0x{K256[t]:08X} + {w}")
-        emit(f"        t2 = {big_s0} + {maj}")
-        emit(f"        {h} = (t1 + t2) & 0xFFFFFFFF")
-        emit(f"        {d_} = ({d_} + t1) & 0xFFFFFFFF")
+        emit(f"        t1 = {wsum([h, big_s1, ch, f'0x{K256[t]:08X}', w])}")
+        emit(f"        t2 = {wsum([big_s0, maj])}")
+        emit(f"        {h} = t1.wrapping_add(t2) & 0xFFFFFFFF")
+        emit(f"        {d_} = {d_}.wrapping_add(t1) & 0xFFFFFFFF")
         v = [h, a, b, c, d_, e, f, g]
     emit("        -- 4. The intermediate hash value.")
     for i in range(8):
-        emit(f"        h{i} = (h{i} + {v[i]}) & 0xFFFFFFFF")
+        emit(f"        h{i} = h{i}.wrapping_add({v[i]}) & 0xFFFFFFFF")
     emit("        k += 1")
     emit("    }")
     for i in range(8):
@@ -159,45 +166,30 @@ def sha256(emit):
 # ---------------------------------------------------------------- SHA-512
 
 def r64(x, n):
-    # Logical >> by n is the arithmetic >> masked to 64 - n bits.
-    return f"((({x} >> {n}) & 0x{(1 << (64 - n)) - 1:X}) | ({x} << {64 - n}))"
+    return f"{x}.rotate_right({n})"
 
 
 def shr64(x, n):
-    return f"(({x} >> {n}) & 0x{(1 << (64 - n)) - 1:X})"
+    return f"{x}.shr_logical({n})"
 
 
 class Sum64:
-    """Emit `target = (sum of terms) mod 2^64` without a trapping +.
-
-    Terms are local names or (hi, lo) constant halves. The low halves are
-    added (below 2^35 for up to 8 terms), then the high halves plus the
-    carry out of the low sum; the two are shifted back together, so bits
-    above 64 fall off the << as the modular sum requires."""
+    """Emit `target = (sum of terms) mod 2^64`: a wrapping_add chain.
+    Terms are local names or 64-bit constants (ints)."""
 
     def __init__(self, emit, ind):
         self.emit, self.ind = emit, ind
 
     def __call__(self, target, terms):
-        lo, hi = [], []
-        for t in terms:
-            if isinstance(t, tuple):
-                hi.append(f"0x{t[0]:08X}")
-                lo.append(f"0x{t[1]:08X}")
-            else:
-                lo.append(f"({t} & 0xFFFFFFFF)")
-                hi.append(f"(({t} >> 32) & 0xFFFFFFFF)")
-        e = self.emit
-        e(f"{self.ind}lo = " + " + ".join(lo))
-        e(f"{self.ind}hi = " + " + ".join(hi) + " + (lo >> 32)")
-        e(f"{self.ind}{target} = (hi << 32) | (lo & 0xFFFFFFFF)")
+        terms = [u64_literal(t) if isinstance(t, int) else t for t in terms]
+        self.emit(f"{self.ind}{target} = {wsum(terms)}")
 
 
 def sha512(emit):
     emit("-- SHA-512 compression (FIPS 180-4 §6.4.2) of `blocks` 128-byte blocks")
-    emit("-- read from data, into the hash value st[base .. base + 7] (64-bit patterns). Sums")
-    emit("-- mod 2^64 go through 32-bit halves (see the file header). `blocks`")
-    emit("-- is a public length; nothing branches on data.")
+    emit("-- read from data, into the hash value st[base .. base + 7] (64-bit patterns).")
+    emit("-- Sums mod 2^64 are wrapping_add. `blocks` is a public length; nothing")
+    emit("-- branches on data.")
     emit("task kk_sha512_blocks(st: List<int>, base: int, data: ByteBuffer, blocks: int) -> void {")
     emit("    pilot mut src = data")
     names = list("abcdefgh")
@@ -207,7 +199,7 @@ def sha512(emit):
         emit(f"    pilot mut w{i} = 0")
     for n in names:
         emit(f"    pilot mut {n} = 0")
-    for n in ("t1", "t2", "s0", "s1", "lo", "hi"):
+    for n in ("t1", "t2", "s0", "s1"):
         emit(f"    pilot mut {n} = 0")
     emit("    pilot mut k = 0")
     emit("    repeat while k < blocks {")
@@ -231,7 +223,7 @@ def sha512(emit):
             add(w, ["s1", w7, "s0", w])
         emit(f"{ind}s1 = {r64(e, 14)} ^ {r64(e, 18)} ^ {r64(e, 41)}")
         emit(f"{ind}s0 = ({e} & {f}) ^ (~{e} & {g})")
-        add("t1", [h, "s1", "s0", (K512[t] >> 32, K512[t] & M32), w])
+        add("t1", [h, "s1", "s0", K512[t], w])
         emit(f"{ind}s0 = {r64(a, 28)} ^ {r64(a, 34)} ^ {r64(a, 39)}")
         emit(f"{ind}s1 = ({a} & {b}) ^ ({a} & {c}) ^ ({b} & {c})")
         add("t2", ["s0", "s1"])

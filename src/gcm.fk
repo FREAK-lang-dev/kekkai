@@ -29,7 +29,7 @@
 -- masks, no table (both in kekkai::aesblock). Only lengths are public.
 -- ===================================================================
 
-use self::aesblock::{KkPair, KkRoundKey, kk_aes_sub_word, kk_aes_round_key, kk_aes_ctr_xor, kk_ghash_mul}
+use self::aesblock::{KkPair, KkRoundKey, kk_aes_sub_word, kk_aes_round_key, kk_aes_ctr_xor, kk_ghash_mul, kk_ghash_blocks}
 use self::aead::{kk_aead_nonce_word, kk_aead_room}
 use self::random::{kk_random_fill}
 use self::core::{kk_wipe_list, kk_wipe_bytes, kk_secret_buffer, kk_same_buffer, kk_ct_bytes_equal}
@@ -108,8 +108,8 @@ task kk_aes_expand(key: ByteBuffer, sk: List<int>) -> int {
 -- st: 0..1 the running value Y (big-endian halves), 2..3 the hash key H.
 -- Y = (Y xor X) * H for each 16-byte block X of data[from .. from + n);
 -- a final partial block is padded with zeros (SP 800-38D §6.4, §7.1 step
--- 5). The multiply is kk_ghash_mul (kekkai::aesblock): unrolled, masks
--- for both branches of §6.3 Algorithm 1.
+-- 5). The multiply is BearSSL's ghash_ctmul64 (kekkai::aesblock):
+-- integer multiplication with holes, no table or branch on any bit.
 task kk_ghash_update(st: List<int>, data: ByteBuffer, from: int, n: int) -> void {
     pilot mut d = data
     pilot hh = st[2]
@@ -118,14 +118,11 @@ task kk_ghash_update(st: List<int>, data: ByteBuffer, from: int, n: int) -> void
     pilot mut yl = st[1]
     pilot mut left = n
     d.seek(from)
-    repeat while left >= 16 {
-        -- Two statements: the reads must happen in this order.
-        pilot bh = d.read_int_be()
-        pilot bl = d.read_int_be()
-        pilot z = kk_ghash_mul(yh ^ bh, yl ^ bl, hh, hl)
-        yh = z.hi
-        yl = z.lo
-        left -= 16
+    if left >= 16 {
+        kk_ghash_blocks(st, d, left >> 4)
+        yh = st[0]
+        yl = st[1]
+        left = left & 15
     }
     if left > 0 {
         pilot mut xh = 0

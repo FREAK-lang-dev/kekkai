@@ -94,9 +94,8 @@ def lane(x, y):
 def rotl(expr, n):
     if n == 0:
         return expr
-    # (v << n) | logical (v >> (64 - n)); the mask ~(-1 << n) clears the
-    # sign bits the arithmetic >> copies in (docs/audit I6).
-    return f"(({expr} << {n}) | (({expr} >> {W - n}) & ~(-1 << {n})))"
+    # rotate_left is an inline 64-bit rotation (Freak-lang #469).
+    return f"{expr}.rotate_left({n})"
 
 
 def u64_literal(v):

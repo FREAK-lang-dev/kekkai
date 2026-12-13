@@ -3,12 +3,13 @@
 -- ===================================================================
 -- V3.5 facts this module is built on (docs/audit/v35-integers-and-bytebuffers.md):
 --   * `int` is a 64-bit two's-complement value; `+ - *` stop the program
---     on overflow, so nothing here relies on wraparound.
+--     on overflow. Modular arithmetic is spelled wrapping_add/_sub/_mul
+--     (Freak-lang #469); nothing here relies on a plain + wrapping.
 --   * `& | ^ ~ <<` work on the full 64-bit pattern; `<<` takes the count
---     mod 64. `>>` is arithmetic (copies the sign bit), so a logical shift
---     is spelled with a mask: kk_lsr.
---   * There is no uint and no literal above 0x7FFF_FFFF_FFFF_FFFF, so
---     patterns with bit 63 set are built from two 32-bit halves: kk_u64.
+--     mod 64. `>>` is arithmetic (copies the sign bit); shr_logical and
+--     rotate_left/right are the logical forms (#469).
+--   * 0x/0b literals take the full 64-bit two's-complement pattern (#471);
+--     kk_u64 still builds one from two printed 32-bit halves.
 --
 -- Constant-time rules (SECURITY.md): the kk_ct_* helpers use only bitwise
 -- operations and `0 - bit`, never a comparison operator, `if`, `/` or `%`
@@ -18,14 +19,13 @@
 use std::crypto::{crypto_wipe}
 
 -- x shifted right by n (1..63) with zeros coming in from the top.
--- (x >> n) copies the sign; ~(-1 << (64 - n)) keeps its low 64 - n bits.
 task kk_lsr(x: int, n: int) -> int {
-    give back (x >> n) & ~(-1 << (64 - n))
+    give back x.shr_logical(n)
 }
 
 -- x rotated left by n (1..63) as a 64-bit pattern.
 task kk_rotl(x: int, n: int) -> int {
-    give back (x << n) | ((x >> (64 - n)) & ~(-1 << n))
+    give back x.rotate_left(n)
 }
 
 -- The 64-bit pattern hi:lo from two 32-bit halves (each 0..0xFFFF_FFFF).
@@ -77,10 +77,9 @@ task kk_ct_list_eq_mask(a: List<int>, b: List<int>, n: int) -> int {
 -- True when a and b hold the same bytes. The lengths are public: different
 -- lengths answer false at once, and so does a buffer whose status isn't 0
 -- (its reads answer 0, which must not count as equal bytes). Equal lengths
--- read every byte (no early exit). Each byte is read after a seek to its
--- index, so passing the same buffer twice (copies share one cursor) reads
--- each byte twice instead of running off the end. Both read positions are
--- left at 0.
+-- read every byte (no early exit). Bytes are read by index (byte_at, no
+-- cursor), so passing the same buffer twice is fine. Both read positions
+-- are left at 0.
 task kk_ct_bytes_equal(a: ByteBuffer, b: ByteBuffer) -> bool {
     if a.status() != 0 or b.status() != 0 { give back false }
     if a.length() != b.length() { give back false }
@@ -90,10 +89,7 @@ task kk_ct_bytes_equal(a: ByteBuffer, b: ByteBuffer) -> bool {
     pilot n = x.length()
     pilot mut i = 0
     repeat while i < n {
-        x.seek(i)
-        pilot u = x.read_byte()
-        y.seek(i)
-        diff = diff | (u ^ y.read_byte())
+        diff = diff | (x.byte_at(i) ^ y.byte_at(i))
         i += 1
     }
     x.seek(0)
@@ -148,10 +144,7 @@ task kk_room_for(out: ByteBuffer, n: int) -> bool {
 
 -- A list of n zeros.
 task kk_zeros(n: int) -> List<int> {
-    pilot xs: List<int> = []
-    xs.reserve(n)
-    repeat n times { xs.push(0) }
-    give back xs
+    give back List::filled(0, n)
 }
 
 -- The bytes of buf as a list of ints 0..255. buf's read position ends at 0.

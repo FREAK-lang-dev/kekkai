@@ -3,13 +3,12 @@
 §3.2) and Argon2's permutation P (RFC 9106 §3.6) for FREAK V3.5.
 
 Both are additions mod 2^64, xors and rotations. V3.5 `+` traps on signed
-overflow (docs/audit I2) and #464's wrapping add isn't in the toolchain
-Kekkai qualifies on, so a 64-bit add is split: the low 62 bits are added
-(the sum stays below 2^63), and the top two bits are added with the carry
-out of bit 61 and shifted back in. Argon2's fBlaMka needs 2 * lo32(x) *
-lo32(y) mod 2^64, a product that can reach 2^64: it is computed as
-4 * (lo32(x) >> 1) * lo32(y) (below 2^63 before the shift) plus
-2 * (lo32(x) & 1) * lo32(y), with the split add.
+overflow (docs/audit I2), so every add is `wrapping_add` and every rotation
+`rotate_right` (Freak-lang #469, inline operations, no runtime call).
+Argon2's fBlaMka needs 2 * lo32(x) * lo32(y) mod 2^64: the 32 x 32-bit
+product can pass 2^63, so it is a `wrapping_mul`. Argon2's G (RFC 9106
+§3.5) is generated whole: the 1024-byte block lives in 256 locals (R and
+the working copy), so the permutation never goes through the list.
 
 Every circuit is written once against a backend and runs twice: on Python
 integers that model V3.5 exactly (an add or multiply that would trap
@@ -24,8 +23,9 @@ import hashlib
 import random
 import sys
 
+import re
+
 M64 = (1 << 64) - 1
-M62 = (1 << 62) - 1
 M32 = 0xFFFFFFFF
 
 IV = [  # RFC 7693 §2.6 (the SHA-512 IV)
@@ -50,13 +50,10 @@ QUADS = [(0, 4, 8, 12), (1, 5, 9, 13), (2, 6, 10, 14), (3, 7, 11, 15),
 
 
 def lit(c):
+    """A 64-bit pattern as a literal: 0x literals take the full 64-bit
+    two's-complement pattern (Freak-lang #471)."""
     c &= M64
-    if c < 1 << 63:
-        return f"0x{c:X}" if c > 9 else str(c)
-    neg = (1 << 64) - c
-    if neg == 1 << 63:
-        return "(-9223372036854775807 - 1)"
-    return f"(0 - {neg})"
+    return f"0x{c:X}" if c > 9 else str(c)
 
 
 def signed(v):
@@ -107,6 +104,30 @@ class Eval:
     def const(self, c):
         return c & M64
 
+    def wadd(self, a, b):
+        return (a + b) & M64
+
+    def wmul(self, a, b):
+        return (a * b) & M64
+
+    def rotr(self, x, n):
+        return ((x >> n) | (x << (64 - n))) & M64
+
+
+def recv(a):
+    """a as the receiver of a method call: a name, or parenthesized."""
+    if re.fullmatch(r"[A-Za-z_]\w*", a):
+        return a
+    if a.startswith("("):
+        depth = 0
+        for i, ch in enumerate(a):
+            depth += {"(": 1, ")": -1}.get(ch, 0)
+            if depth == 0:
+                if i == len(a) - 1:
+                    return a
+                break
+    return f"({a})"
+
 
 class Emit:
     def __init__(self, indent):
@@ -144,43 +165,42 @@ class Emit:
     def const(self, c):
         return lit(c)
 
+    def wadd(self, a, b):
+        return f"{recv(a)}.wrapping_add({b})"
+
+    def wmul(self, a, b):
+        return f"{recv(a)}.wrapping_mul({b})"
+
+    def rotr(self, x, n):
+        return f"{recv(x)}.rotate_right({n})"
+
 
 def add64(B, a, b, name):
-    """(a + b) mod 2^64 without a V3.5 trap. a and b must be names (each is
-    read twice). The result is assigned to `name`."""
-    s = B.let("s", B.add(B.band(a, B.const(M62)), B.band(b, B.const(M62))))
-    top = B.add(B.add(B.band(B.sar(a, 62), B.const(3)), B.band(B.sar(b, 62), B.const(3))), B.sar(s, 62))
-    return B.let(name, B.bor(B.band(s, B.const(M62)), B.shl(top, 62)))
+    """name = (a + b) mod 2^64."""
+    return B.let(name, B.wadd(a, b))
 
 
 def rotr(B, x, n):
-    return B.bor(B.band(B.sar(x, n), B.const(M64 >> n)), B.shl(x, 64 - n))
+    return B.rotr(x, n)
 
 
 def fblamka(B, x, y, name):
-    """name = x + y + 2 * lo32(x) * lo32(y) mod 2^64 (RFC 9106 §3.6)."""
-    xl = B.let("xl", B.band(x, B.const(M32)))
-    yl = B.let("yl", B.band(y, B.const(M32)))
-    p = B.let("pm", B.shl(B.mul(B.sar(xl, 1), yl), 2))
-    # (xl & 1) is 0 or 1; shifting it to the top and back gives 0 or all-ones.
-    q = B.let("qm", B.shl(B.band(yl, B.sar(B.shl(xl, 63), 63)), 1))
-    m = add64(B, p, q, "mm")
-    xy = add64(B, x, y, "xy")
-    return add64(B, xy, m, name)
+    """name = x + y + 2 * lo32(x) * lo32(y) mod 2^64 (RFC 9106 §3.6). x and
+    y are names (each is read twice)."""
+    m = B.shl(B.wmul(B.band(x, B.const(M32)), B.band(y, B.const(M32))), 1)
+    return B.let(name, B.wadd(B.wadd(x, y), m))
 
 
 def blake2_g(B, v, a, b, c, d, x, y):
     """RFC 7693 §3.1 G on v[a], v[b], v[c], v[d] with message words x, y."""
-    t = add64(B, v[a], v[b], "ta")
-    v[a] = add64(B, t, x, f"v{a}")
-    v[d] = B.let(f"v{d}", rotr(B, B.xor(v[d], v[a]), 32))
-    v[c] = add64(B, v[c], v[d], f"v{c}")
-    v[b] = B.let(f"v{b}", rotr(B, B.xor(v[b], v[c]), 24))
-    t = add64(B, v[a], v[b], "ta")
-    v[a] = add64(B, t, y, f"v{a}")
-    v[d] = B.let(f"v{d}", rotr(B, B.xor(v[d], v[a]), 16))
-    v[c] = add64(B, v[c], v[d], f"v{c}")
-    v[b] = B.let(f"v{b}", rotr(B, B.xor(v[b], v[c]), 63))
+    v[a] = B.let(v[a], B.wadd(B.wadd(v[a], v[b]), x))
+    v[d] = B.let(v[d], rotr(B, B.xor(v[d], v[a]), 32))
+    v[c] = add64(B, v[c], v[d], v[c])
+    v[b] = B.let(v[b], rotr(B, B.xor(v[b], v[c]), 24))
+    v[a] = B.let(v[a], B.wadd(B.wadd(v[a], v[b]), y))
+    v[d] = B.let(v[d], rotr(B, B.xor(v[d], v[a]), 16))
+    v[c] = add64(B, v[c], v[d], v[c])
+    v[b] = B.let(v[b], rotr(B, B.xor(v[b], v[c]), 63))
 
 
 def blake2_compress(B, h, m, t0, last):
@@ -201,14 +221,14 @@ def blake2_compress(B, h, m, t0, last):
 
 def argon2_gb(B, v, a, b, c, d):
     """RFC 9106 §3.6 GB."""
-    v[a] = fblamka(B, v[a], v[b], f"v{a}")
-    v[d] = B.let(f"v{d}", rotr(B, B.xor(v[d], v[a]), 32))
-    v[c] = fblamka(B, v[c], v[d], f"v{c}")
-    v[b] = B.let(f"v{b}", rotr(B, B.xor(v[b], v[c]), 24))
-    v[a] = fblamka(B, v[a], v[b], f"v{a}")
-    v[d] = B.let(f"v{d}", rotr(B, B.xor(v[d], v[a]), 16))
-    v[c] = fblamka(B, v[c], v[d], f"v{c}")
-    v[b] = B.let(f"v{b}", rotr(B, B.xor(v[b], v[c]), 63))
+    v[a] = fblamka(B, v[a], v[b], v[a])
+    v[d] = B.let(v[d], rotr(B, B.xor(v[d], v[a]), 32))
+    v[c] = fblamka(B, v[c], v[d], v[c])
+    v[b] = B.let(v[b], rotr(B, B.xor(v[b], v[c]), 24))
+    v[a] = fblamka(B, v[a], v[b], v[a])
+    v[d] = B.let(v[d], rotr(B, B.xor(v[d], v[a]), 16))
+    v[c] = fblamka(B, v[c], v[d], v[c])
+    v[b] = B.let(v[b], rotr(B, B.xor(v[b], v[c]), 63))
 
 
 def argon2_p(B, v):
@@ -273,13 +293,9 @@ def py_g(x, y):
 
 
 def mulhi32(a, b):
-    """floor(a * b / 2^32) for a, b < 2^32 with no product past 2^63: the
-    FREAK code does exactly these steps."""
-    B = Eval()
-    a1, a0 = a >> 16, a & 0xFFFF
-    lo = B.add(B.mul(a0, b), 0)                   # < 2^48
-    hi = B.mul(a1, b)                             # < 2^48
-    return B.add(hi >> 16, B.add(lo, (hi & 0xFFFF) << 16) >> 32)
+    """floor(a * b / 2^32) for a, b < 2^32, as src/argon2.fk computes it:
+    a.wrapping_mul(b).shr_logical(32) (the product is below 2^64)."""
+    return Eval().wmul(a, b) >> 32
 
 
 def py_argon2id(password, salt, secret, ad, t, m, p, n):
@@ -346,13 +362,13 @@ def self_test():
     B = Eval()
     for _ in range(2000):
         a, b = rng.getrandbits(64), rng.getrandbits(64)
-        assert add64(B, a, b, "x") == (a + b) & M64, "split add"
+        assert add64(B, a, b, "x") == (a + b) & M64, "add"
         assert fblamka(B, a, b, "x") == (a + b + 2 * (a & M32) * (b & M32)) & M64, "fBlaMka"
         x, y = rng.getrandbits(32), rng.getrandbits(32)
         assert mulhi32(x, y) == (x * y) >> 32, "mulhi32"
-    for edge in (0, 1, M32, M64, 1 << 63, (1 << 63) - 1, M62, 1 << 62):
+    for edge in (0, 1, M32, M64, 1 << 63, (1 << 63) - 1, (1 << 62) - 1, 1 << 62):
         for other in (0, 1, M32, M64, 1 << 63, (1 << 63) - 1):
-            assert add64(B, edge, other, "x") == (edge + other) & M64, "split add edge"
+            assert add64(B, edge, other, "x") == (edge + other) & M64, "add edge"
             assert fblamka(B, edge, other, "x") == (edge + other + 2 * (edge & M32) * (other & M32)) & M64
         assert mulhi32(edge & M32, M32) == ((edge & M32) * M32) >> 32
     # RFC 7693 Appendix A and hashlib.
@@ -376,7 +392,7 @@ def self_test():
             want = Argon2id(salt=salt, length=n, iterations=t, lanes=p, memory_cost=m).derive(pw)
             assert py_argon2id(pw, salt, b"", b"", t, m, p, n) == want, f"pyca Argon2id {(t, m, p, n)}"
             checked += 1
-    return (f"ok: split add / fBlaMka / mulhi32 (2000 random + edges), RFC 7693 A, "
+    return (f"ok: add / fBlaMka / mulhi32 (2000 random + edges), RFC 7693 A, "
             f"blake2b vs hashlib, {checked} Argon2id cases (RFC 9106 5.3 + pyca)")
 
 
@@ -387,11 +403,10 @@ HEADER = """\
 -- ===================================================================
 -- kekkai::blake2block: BLAKE2b compression and Argon2's permutation P
 -- ===================================================================
--- Additions mod 2^64 are split so nothing traps: the low 62 bits add
--- below 2^63, the top two bits add with the carry and shift back in.
--- fBlaMka's 2 * lo32(x) * lo32(y) is 4 * (lo32(x) >> 1) * lo32(y) plus
--- 2 * (lo32(x) & 1) * lo32(y), each below 2^63 before its shift. No
--- branch, table or index depends on the data.
+-- Additions mod 2^64 are wrapping_add, rotations rotate_right and
+-- fBlaMka's 2 * lo32(x) * lo32(y) a wrapping_mul (inline operations, no
+-- trap, no runtime call). Argon2's G keeps the whole 1024-byte block in
+-- locals. No branch, table or index depends on the data.
 -- ==================================================================="""
 
 
@@ -423,36 +438,36 @@ def gen_compress():
     return out
 
 
-def gen_p(kind):
-    E = Emit("        ")
-    v = [f"v{i}" for i in range(16)]
-    argon2_p(E, v)
-    names = [n for n in E.names if n not in v]
-    if kind == "rows":
-        idx = [f"at + {k}" if k else "at" for k in range(16)]
-        doc = ["", "-- RFC 9106 §3.5: P on each row of the 8x8 register matrix in",
-               "-- b[base .. base + 128): row i is words 16i .. 16i + 15."]
-        step = "        at += 16"
-        start = "base"
-    else:
-        idx = []
-        for t in range(8):
-            for e in (0, 1):
-                k = 16 * t + e
-                idx.append(f"at + {k}" if k else "at")
-        doc = ["", "-- RFC 9106 §3.5: P on each column: column j is registers",
-               "-- j, j + 8, .., j + 56, i.e. words 2j + 16t and 2j + 16t + 1."]
-        step = "        at += 2"
-        start = "base"
-    out = doc + [f"task kk_argon2_{kind}(b: List<int>, base: int) -> void {{",
-                 f"    pilot mut at = {start}"]
-    out += declare(v + names, "    ")
-    out += ["    repeat 8 times {"]
-    out += [f"        v{k} = b[{idx[k]}]" for k in range(16)]
+def gen_g(xor):
+    """RFC 9106 §3.5 G, whole: R = X ^ Y and its working copy in locals, P
+    on the eight rows then the eight columns, the result R ^ Q stored (or
+    xored into the old block, for passes after the first)."""
+    E = Emit("    ")
+    w = [f"w{k}" for k in range(128)]
+    for i in range(8):
+        argon2_p(E, [w[16 * i + k] for k in range(16)])
+    for j in range(8):
+        argon2_p(E, [w[2 * j + 16 * t + e] for t in range(8) for e in (0, 1)])
+    name = "kk_argon2_gx" if xor else "kk_argon2_g"
+
+    def at(base, k):
+        return f"{base} + {k}" if k else base
+    out = ["",
+           "-- RFC 9106 §3.5 G of the blocks mem[x .. x + 128) and mem[y .. y + 128),"
+           + (" xored" if xor else ""),
+           ("-- into mem[dst .. dst + 128) (passes after the first, version 0x13)."
+            if xor else "-- stored to mem[dst .. dst + 128)."),
+           "-- dst may equal x or y: both are read before anything is stored.",
+           f"task {name}(mem: List<int>, x: int, y: int, dst: int) -> void {{"]
+    out += [f"    pilot mut r{k} = mem[{at('x', k)}] ^ mem[{at('y', k)}]" for k in range(128)]
+    out += [f"    pilot mut w{k} = r{k}" for k in range(128)]
     out += E.lines
-    out += [f"        b[{idx[k]}] = v{k}" for k in range(16)]
-    out += [step, "    }"]
-    out += [f"    {x} = 0" for x in v + names]
+    if xor:
+        out += [f"    mem[{at('dst', k)}] = mem[{at('dst', k)}] ^ w{k} ^ r{k}" for k in range(128)]
+    else:
+        out += [f"    mem[{at('dst', k)}] = w{k} ^ r{k}" for k in range(128)]
+    out += [f"    r{k} = 0" for k in range(128)]
+    out += [f"    w{k} = 0" for k in range(128)]
     out += ["}"]
     return out
 
@@ -472,8 +487,8 @@ def generate():
     out = HEADER.split("\n")
     out += gen_init()
     out += gen_compress()
-    out += gen_p("rows")
-    out += gen_p("cols")
+    out += gen_g(False)
+    out += gen_g(True)
     return "\n".join(out) + "\n"
 
 
