@@ -12,11 +12,11 @@
 -- word 0 xor 0x0101kknn with kk = 0) to st.
 task kk_blake2b_init(st: List<int>, n: int) -> void {
     st.push(0x6A09E667F3BCC908 ^ 0x01010000 ^ n)
-    st.push((0 - 4942790177534073029))
+    st.push(0xBB67AE8584CAA73B)
     st.push(0x3C6EF372FE94F82B)
-    st.push((0 - 6534734903238641935))
+    st.push(0xA54FF53A5F1D36F1)
     st.push(0x510E527FADE682D1)
-    st.push((0 - 7276294671716946913))
+    st.push(0x9B05688C2B3E6C1F)
     st.push(0x1F83D9ABFB41BD6B)
     st.push(0x5BE0CD19137E2179)
 }
@@ -78,11 +78,11 @@ task kk_blake2b_compress(st: List<int>, base: int, data: ByteBuffer, from: int, 
     v6 = h6
     v7 = h7
     v8 = 0x6A09E667F3BCC908
-    v9 = (0 - 4942790177534073029)
+    v9 = 0xBB67AE8584CAA73B
     v10 = 0x3C6EF372FE94F82B
-    v11 = (0 - 6534734903238641935)
+    v11 = 0xA54FF53A5F1D36F1
     v12 = 0x510E527FADE682D1
-    v13 = (0 - 7276294671716946913)
+    v13 = 0x9B05688C2B3E6C1F
     v14 = 0x1F83D9ABFB41BD6B
     v15 = 0x5BE0CD19137E2179
     v12 = (v12 ^ t0)

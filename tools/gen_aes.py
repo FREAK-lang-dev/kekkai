@@ -63,14 +63,10 @@ M32 = 0xFFFFFFFF
 
 
 def lit(c):
-    """A FREAK V3.5 literal for the 64-bit pattern c."""
+    """A FREAK V3.5 literal for the 64-bit pattern c: 0x literals take the
+    full 64-bit two's-complement pattern (Freak-lang #471)."""
     c &= M64
-    if c < 1 << 63:
-        return f"0x{c:X}" if c > 9 else str(c)
-    neg = (1 << 64) - c
-    if neg == 1 << 63:
-        return "(-9223372036854775807 - 1)"
-    return f"(0 - {neg})"
+    return f"0x{c:X}" if c > 9 else str(c)
 
 
 # ---- Backends ------------------------------------------------------------
