@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Generate src/aesblock.fk: constant-time bitsliced AES (FIPS 197) for
 FREAK V3.5, four blocks at a time in eight 64-bit words, and GCM's GHASH
-multiply (SP 800-38D §6.3), unrolled with masks.
+multiply (SP 800-38D §6.3) by integer multiplication with holes
+(BearSSL's ghash_ctmul64).
 
 The layout and the circuits are those of BearSSL's aes_ct64 (Thomas
 Pornin, MIT licence): the bits of four blocks are spread over q0..q7 so
@@ -11,8 +12,9 @@ blocks at once. SubBytes is the Boyar-Peralta circuit (113 gates, "A depth-
 depends on a key or data bit.
 
 V3.5 integers are signed and + - * trap on overflow (docs/audit I2), so the
-generated code uses no arithmetic on secret words at all: only bit
-operations. `>>` is arithmetic in V3.5, so every right shift that must be
+AES code uses no arithmetic on secret words at all: only bit operations.
+GHASH uses wrapping_mul (Freak-lang #469), which never traps and is
+constant time wherever 64-bit multiplication is. `>>` is arithmetic in V3.5, so every right shift that must be
 logical is followed by a mask that clears the top bits; constants with the
 top bit set are written as negative decimals (V3.5 literals stop at
 0x7FFF...).
@@ -596,7 +598,8 @@ HEADER = """\
 -- &, |, ^ and shifts, with no table, branch or index that depends on a key
 -- or data bit, and no arithmetic (V3.5 + - * trap on overflow). `>>` is
 -- arithmetic in V3.5: a right shift that must be logical is always followed
--- by a mask that clears the top bits.
+-- by a mask that clears the top bits. GHASH multiplies with wrapping_mul
+-- (BearSSL ghash_ctmul64): integer products of operands with holes.
 --
 -- Expanded keys are List<int>: (Nr + 1) round keys of eight words each.
 -- ===================================================================
@@ -750,25 +753,66 @@ def gen_ctr():
     return out
 
 
-# GHASH's reduction constant R = 11100001 || 0^120 (SP 800-38D §6.3), top word.
-GCM_R = 0xE1 << 56
+# ---- GHASH by integer multiplication (BearSSL ghash_ctmul64) ---------------
+#
+# A carryless 64x64 product from four ordinary multiplications per term:
+# x and y are split into the bits at positions = 0, 1, 2, 3 (mod 4), so in
+# each integer product the carries pile up only in the three bit positions
+# between two kept ones and never reach a kept bit (BearSSL's bmul64). The
+# product's low 64 bits come straight out; the high 64 bits are the low
+# bits of the product of the bit-reversed operands, reversed back. Karatsuba
+# makes it three products per 128-bit half, six in all; then the 256-bit
+# result is shifted left one bit (GCM's reflected bit order) and reduced by
+# x^128 + x^7 + x^2 + x + 1. Every step is a fixed sequence of
+# wrapping_mul, &, ^, |, << and shr_logical on all words: constant time
+# wherever 64-bit multiplication is (every 64-bit CPU FREAK targets).
+
+GHASH_MASKS = (0x1111111111111111, 0x2222222222222222, 0x4444444444444444, 0x8888888888888888)
+REV_STEPS = ((0x5555555555555555, 1), (0x3333333333333333, 2), (0x0F0F0F0F0F0F0F0F, 4),
+             (0x00FF00FF00FF00FF, 8), (0x0000FFFF0000FFFF, 16))
+
+
+def bmul64_model(x, y):
+    xs = [x & m for m in GHASH_MASKS]
+    ys = [y & m for m in GHASH_MASKS]
+    z = 0
+    for k in range(4):
+        t = 0
+        for i in range(4):
+            t ^= (xs[i] * ys[(k - i) % 4]) & M64
+        z |= t & GHASH_MASKS[k]
+    return z
+
+
+def rev64_model(x):
+    for m, s in REV_STEPS:
+        x = ((x & m) << s) & M64 | ((x >> s) & m)
+    return ((x << 32) & M64) | (x >> 32)
 
 
 def ghash_mul_model(yh, yl, hh, hl):
-    """§6.3 Algorithm 1 on (yh, yl) * (hh, hl), as the generated code runs
-    it: branches turned into masks, V3.5 arithmetic shifts."""
-    B = Eval()
-    zh = zl = 0
-    vh, vl = hh, hl
-    for i in range(128):
-        x = yh if i < 64 else yl
-        m = B.sar(B.shl(x, i % 64), 63)
-        zh ^= vh & m
-        zl ^= vl & m
-        c = B.sar(B.shl(vl, 63), 63)
-        vl = (B.sar(vl, 1) & (M64 >> 1)) | B.shl(vh, 63)
-        vh = (B.sar(vh, 1) & (M64 >> 1)) ^ (GCM_R & c)
-    return zh, zl
+    """(yh, yl) * (hh, hl): BearSSL ghash_ctmul64's step, on 64-bit words
+    (y1/h1 are the first eight bytes, big-endian)."""
+    y1, y0, h1, h0 = yh, yl, hh, hl
+    h0r, h1r = rev64_model(h0), rev64_model(h1)
+    h2, h2r = h0 ^ h1, h0r ^ h1r
+    y1r, y0r = rev64_model(y1), rev64_model(y0)
+    y2, y2r = y0 ^ y1, y0r ^ y1r
+    z0, z1, z2 = bmul64_model(y0, h0), bmul64_model(y1, h1), bmul64_model(y2, h2)
+    z0h, z1h, z2h = bmul64_model(y0r, h0r), bmul64_model(y1r, h1r), bmul64_model(y2r, h2r)
+    z2 ^= z0 ^ z1
+    z2h ^= z0h ^ z1h
+    z0h, z1h, z2h = rev64_model(z0h) >> 1, rev64_model(z1h) >> 1, rev64_model(z2h) >> 1
+    v0, v1, v2, v3 = z0, z0h ^ z2, z1 ^ z2h, z1h
+    v3 = ((v3 << 1) & M64) | (v2 >> 63)
+    v2 = ((v2 << 1) & M64) | (v1 >> 63)
+    v1 = ((v1 << 1) & M64) | (v0 >> 63)
+    v0 = (v0 << 1) & M64
+    v2 ^= v0 ^ (v0 >> 1) ^ (v0 >> 2) ^ (v0 >> 7)
+    v1 ^= ((v0 << 63) ^ (v0 << 62) ^ (v0 << 57)) & M64
+    v3 ^= v1 ^ (v1 >> 1) ^ (v1 >> 2) ^ (v1 >> 7)
+    v2 ^= ((v1 << 63) ^ (v1 << 62) ^ (v1 << 57)) & M64
+    return v3, v2
 
 
 def gf128_textbook(x, y):
@@ -782,34 +826,105 @@ def gf128_textbook(x, y):
     return z
 
 
+def rev64_lines(ind, dst, src):
+    out = [f"{ind}{dst} = {src}"]
+    for m, s in REV_STEPS:
+        out.append(f"{ind}{dst} = (({dst} & 0x{m:016X}) << {s}) | ({dst}.shr_logical({s}) & 0x{m:016X})")
+    out.append(f"{ind}{dst} = ({dst} << 32) | {dst}.shr_logical(32)")
+    return out
+
+
+def bmul64_lines(ind, dst, x, y):
+    """dst = bmul64(x, y), through the scratch locals a0..a3 / b0..b3."""
+    out = []
+    for i, m in enumerate(GHASH_MASKS):
+        out.append(f"{ind}a{i} = {x} & 0x{m:016X}")
+    for i, m in enumerate(GHASH_MASKS):
+        out.append(f"{ind}b{i} = {y} & 0x{m:016X}")
+    terms = []
+    for k in range(4):
+        prods = " ^ ".join(f"a{i}.wrapping_mul(b{(k - i) % 4})" for i in range(4))
+        terms.append(f"(({prods}) & 0x{GHASH_MASKS[k]:016X})")
+    out.append(f"{ind}{dst} = " + " | ".join(terms))
+    return out
+
+
+GHASH_LOCALS = ["a0", "a1", "a2", "a3", "b0", "b1", "b2", "b3", "y0r", "y1r", "y2",
+                "y2r", "z0", "z1", "z2", "z0h", "z1h", "z2h", "v0", "v1", "v2", "v3"]
+
+
+def ghash_step_lines(ind):
+    """y1, y0 = (y1, y0) * H; needs h1, h0, h2 and their reversals."""
+    out = []
+    out += rev64_lines(ind, "y1r", "y1")
+    out += rev64_lines(ind, "y0r", "y0")
+    out += [f"{ind}y2 = y0 ^ y1", f"{ind}y2r = y0r ^ y1r"]
+    out += bmul64_lines(ind, "z0", "y0", "h0")
+    out += bmul64_lines(ind, "z1", "y1", "h1")
+    out += bmul64_lines(ind, "z2", "y2", "h2")
+    out += bmul64_lines(ind, "z0h", "y0r", "h0r")
+    out += bmul64_lines(ind, "z1h", "y1r", "h1r")
+    out += bmul64_lines(ind, "z2h", "y2r", "h2r")
+    out += [f"{ind}z2 = z2 ^ z0 ^ z1", f"{ind}z2h = z2h ^ z0h ^ z1h"]
+    for z in ("z0h", "z1h", "z2h"):
+        out += rev64_lines(ind, z, z)
+        out.append(f"{ind}{z} = {z}.shr_logical(1)")
+    out += [f"{ind}v0 = z0", f"{ind}v1 = z0h ^ z2", f"{ind}v2 = z1 ^ z2h", f"{ind}v3 = z1h",
+            f"{ind}v3 = (v3 << 1) | v2.shr_logical(63)",
+            f"{ind}v2 = (v2 << 1) | v1.shr_logical(63)",
+            f"{ind}v1 = (v1 << 1) | v0.shr_logical(63)",
+            f"{ind}v0 = v0 << 1",
+            f"{ind}v2 = v2 ^ v0 ^ v0.shr_logical(1) ^ v0.shr_logical(2) ^ v0.shr_logical(7)",
+            f"{ind}v1 = v1 ^ (v0 << 63) ^ (v0 << 62) ^ (v0 << 57)",
+            f"{ind}v3 = v3 ^ v1 ^ v1.shr_logical(1) ^ v1.shr_logical(2) ^ v1.shr_logical(7)",
+            f"{ind}v2 = v2 ^ (v1 << 63) ^ (v1 << 62) ^ (v1 << 57)",
+            f"{ind}y0 = v2",
+            f"{ind}y1 = v3"]
+    return out
+
+
+def ghash_key_lines(ind):
+    out = [f"{ind}pilot h1 = hh", f"{ind}pilot h0 = hl", f"{ind}pilot mut h1r = 0", f"{ind}pilot mut h0r = 0"]
+    out += rev64_lines(ind, "h1r", "h1")
+    out += rev64_lines(ind, "h0r", "h0")
+    out += [f"{ind}pilot h2 = h0 ^ h1", f"{ind}pilot h2r = h0r ^ h1r"]
+    out += [f"{ind}pilot mut {n} = 0" for n in GHASH_LOCALS]
+    return out
+
+
 def gen_ghash_mul():
-    """(yh, yl) * (hh, hl), unrolled: no loop, branch or index on any bit."""
+    """GHASH multiply and the whole-block GHASH loop (ghash_ctmul64)."""
     out = ["",
-           "-- (xh, xl) * (hh, hl) in GF(2^128) (SP 800-38D §6.3 Algorithm 1), all",
-           "-- 128 steps unrolled. \"if x_i = 1\" and \"if LSB(V) = 1\" are masks (an",
-           "-- arithmetic >> 63 of the bit moved to the top), so the same",
-           "-- instructions run for every value. Ints in, a KkPair out: nothing the",
-           "-- compiler could guard with a branch.",
-           "task kk_ghash_mul(xh: int, xl: int, hh: int, hl: int) -> KkPair {",
-           "    pilot mut vh = hh",
-           "    pilot mut vl = hl",
-           "    pilot mut zh = 0",
-           "    pilot mut zl = 0",
-           "    pilot mut m = 0",
-           "    pilot mut c = 0",
-           f"    pilot r = {lit(GCM_R)}",
-           f"    pilot m63 = {lit(M64 >> 1)}"]
-    for i in range(128):
-        x = "xh" if i < 64 else "xl"
-        k = i % 64
-        out.append(f"    m = ({x} << {k}) >> 63" if k else f"    m = {x} >> 63")
-        out.append("    zh = zh ^ (vh & m)")
-        out.append("    zl = zl ^ (vl & m)")
-        if i < 127:
-            out.append("    c = (vl << 63) >> 63")
-            out.append("    vl = ((vl >> 1) & m63) | (vh << 63)")
-            out.append("    vh = ((vh >> 1) & m63) ^ (r & c)")
-    out += ["    give back KkPair { hi: zh, lo: zl }", "}"]
+           "-- (xh, xl) * (hh, hl) in GF(2^128), GCM's bit order (SP 800-38D §6.3),",
+           "-- by integer multiplication with holes (BearSSL ghash_ctmul64): no",
+           "-- table, branch or index on any bit. Ints in, a KkPair out.",
+           "task kk_ghash_mul(xh: int, xl: int, hh: int, hl: int) -> KkPair {"]
+    out += ghash_key_lines("    ")
+    out += ["    pilot mut y1 = xh", "    pilot mut y0 = xl"]
+    out += ghash_step_lines("    ")
+    out += ["    give back KkPair { hi: y1, lo: y0 }", "}", "",
+            "-- Y = (Y xor X) * H for nb whole 16-byte blocks X read from d's read",
+            "-- position (st: 0..1 Y, 2..3 H, big-endian halves). The key's",
+            "-- reversals are computed once per call.",
+            "task kk_ghash_blocks(st: List<int>, data: ByteBuffer, nb: int) -> void {",
+            "    pilot mut d = data",
+            "    pilot hh = st[2]",
+            "    pilot hl = st[3]"]
+    out += ghash_key_lines("    ")
+    out += ["    pilot mut y1 = st[0]", "    pilot mut y0 = st[1]",
+            "    repeat nb times {",
+            "        -- Two statements: the reads must happen in this order.",
+            "        pilot bh = d.read_int_be()",
+            "        pilot bl = d.read_int_be()",
+            "        y1 = y1 ^ bh",
+            "        y0 = y0 ^ bl"]
+    out += ghash_step_lines("        ")
+    out += ["    }",
+            "    st[0] = y1",
+            "    st[1] = y0",
+            "    -- Don't leave products of the hash key in the locals."]
+    out += [f"    {n} = 0" for n in GHASH_LOCALS]
+    out += ["    h1r = 0", "    h0r = 0", "}"]
     return out
 
 
