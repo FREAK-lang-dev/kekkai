@@ -71,6 +71,16 @@ def reference_numbers():
     msg = bytes((i * 131 + 4) & 255 for i in range(64))
     info = bytes((i * 131 + 5) & 255 for i in range(16))
     refs["hmac-sha256/64B"] = {"hmac (OpenSSL)": timed(lambda: hmac.digest(key, msg, "sha256"), 2000)}
+    try:
+        from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
+        # OpenSSL runs the four lanes on threads where it can.
+        refs["argon2id/t3-m64MiB-p4"] = {"pyca/cryptography (C)": timed(
+            lambda: Argon2id(salt=msg, length=32, iterations=3, lanes=4, memory_cost=65536).derive(key), 1)}
+    except ImportError:
+        pass
+    except Exception as e:  # UnsupportedAlgorithm: the OpenSSL build has no Argon2id
+        if type(e).__name__ != "UnsupportedAlgorithm":
+            raise
     refs["pbkdf2-sha256/iteration"] = {"hashlib (OpenSSL)": timed(
         lambda: hashlib.pbkdf2_hmac("sha256", key, msg, 100000, 32), 1) / 100000}
     try:
@@ -81,6 +91,12 @@ def reference_numbers():
         sealed = ck.encrypt(cn, mib, ca)
         refs["chacha20-poly1305-seal/MiB"] = {"pyca/cryptography (C)": timed(lambda: ck.encrypt(cn, mib, ca), 8)}
         refs["chacha20-poly1305-open/MiB"] = {"pyca/cryptography (C)": timed(lambda: ck.decrypt(cn, sealed, ca), 8)}
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        gk = AESGCM(bytes((i * 131 + 5) & 255 for i in range(32)))
+        gsealed = gk.encrypt(cn, mib, ca)
+        # OpenSSL uses AES-NI and PCLMULQDQ here where the CPU has them.
+        refs["aes-256-gcm-seal/MiB"] = {"pyca/cryptography (C)": timed(lambda: gk.encrypt(cn, mib, ca), 8)}
+        refs["aes-256-gcm-open/MiB"] = {"pyca/cryptography (C)": timed(lambda: gk.decrypt(cn, gsealed, ca), 8)}
     except ImportError:
         pass
     try:

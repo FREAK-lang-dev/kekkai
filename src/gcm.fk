@@ -1,0 +1,343 @@
+-- ===================================================================
+-- kekkai::gcm: AES-GCM (NIST SP 800-38D) on constant-time bitsliced AES,
+-- and sealers that manage nonces for you
+-- ===================================================================
+-- One message (you pick the nonce; it must never repeat under a key):
+--   kk_aes_gcm_seal(key, nonce, aad, plaintext, out) -> bool
+--       appends ciphertext || 16-byte tag
+--   kk_aes_gcm_open(key, nonce, aad, sealed, out) -> bool
+--       checks the tag first; only then appends the plaintext
+-- A sealer (nonces handled, SP 800-38D §8.2.1 deterministic construction:
+-- an 8-byte random fixed field, then a 32-bit little-endian invocation
+-- counter, never reused, refused after 2^32 messages: rotate keys before):
+--   pilot s = kk_aes_gcm_sealer(key)          the key schedule is kept
+--   kk_aes_gcm_seal_next(s, aad, plaintext, out) -> bool
+--       appends nonce (12 bytes) || ciphertext || tag
+--   kk_aes_gcm_open_sealed(key, aad, message, out) -> bool
+--   kk_aes_gcm_sealer_wipe(s)                 when done
+--
+-- key: 16, 24 or 32 bytes (AES-128/192/256). nonce: 12 bytes only (the
+-- IV length SP 800-38D §8.2 recommends; other lengths are refused). Tags
+-- are always 16 bytes. Authentication failure answers false and releases
+-- nothing; the tag compare is constant time. Plaintext outputs are secret:
+-- out must be empty or already have room (it never moves), and must not be
+-- any of the input buffers. Other bad arguments, and a plaintext longer
+-- than SP 800-38D allows (2^36 - 32 bytes), also answer false with nothing
+-- appended. Inputs are left at read position 0.
+--
+-- Constant time: AES is bitsliced and GHASH multiplies bit by bit with
+-- masks, no table (both in kekkai::aesblock). Only lengths are public.
+-- ===================================================================
+
+use self::aesblock::{KkPair, KkRoundKey, kk_aes_sub_word, kk_aes_round_key, kk_aes_ctr_xor, kk_ghash_mul}
+use self::aead::{kk_aead_nonce_word, kk_aead_room}
+use self::random::{kk_random_fill}
+use self::core::{kk_wipe_list, kk_wipe_bytes, kk_secret_buffer, kk_same_buffer, kk_ct_bytes_equal}
+
+-- SP 800-38D §5.2.1.1: len(P) <= 2^39 - 256 bits.
+pilot KK_GCM_MAX = 68719476704
+pilot KK_GCM_TAG_BYTES = 16
+pilot KK_GCM_NONCE = 12
+
+-- ---- AES key expansion ---------------------------------------------------
+
+-- Append the bitsliced round keys of a 16-, 24- or 32-byte AES key to sk
+-- (FIPS 197 §5.2) and answer Nr (10, 12 or 14); 0 for any other length.
+-- SubWord runs through the S-box circuit; every branch depends only on
+-- the word index.
+task kk_aes_expand(key: ByteBuffer, sk: List<int>) -> int {
+    pilot len = key.length()
+    if len != 16 and len != 24 and len != 32 { give back 0 }
+    pilot nk = len >> 2
+    pilot rounds = nk + 6
+    pilot total = (rounds + 1) << 2
+    pilot w: List<int> = []
+    w.reserve(total)
+    pilot mut k = key
+    k.seek(0)
+    pilot mut i = 0
+    repeat while i < nk {
+        pilot lane = k.read_int()
+        w.push(lane & 0xFFFFFFFF)
+        w.push((lane >> 32) & 0xFFFFFFFF)
+        i += 2
+    }
+    k.seek(0)
+    pilot rcon: List<int> = [1, 2, 4, 8, 16, 32, 64, 128, 27, 54]
+    pilot mut tmp = w[nk - 1]
+    pilot mut j = 0
+    pilot mut ri = 0
+    i = nk
+    repeat while i < total {
+        if j == 0 {
+            -- RotWord on a little-endian word is a right rotation by 8.
+            tmp = ((tmp << 24) & 0xFFFFFFFF) | (tmp >> 8)
+            tmp = kk_aes_sub_word(tmp) ^ rcon[ri]
+        } else if nk > 6 and j == 4 {
+            tmp = kk_aes_sub_word(tmp)
+        }
+        tmp = tmp ^ w[i - nk]
+        w.push(tmp)
+        j += 1
+        if j == nk {
+            j = 0
+            ri += 1
+        }
+        i += 1
+    }
+    i = 0
+    repeat while i < total {
+        pilot rk = kk_aes_round_key(w[i], w[i + 1], w[i + 2], w[i + 3])
+        sk.push(rk.k0)
+        sk.push(rk.k1)
+        sk.push(rk.k2)
+        sk.push(rk.k3)
+        sk.push(rk.k4)
+        sk.push(rk.k5)
+        sk.push(rk.k6)
+        sk.push(rk.k7)
+        i += 4
+    }
+    kk_wipe_list(w)
+    tmp = 0
+    give back rounds
+}
+
+-- ---- GHASH ------------------------------------------------------------------
+
+-- st: 0..1 the running value Y (big-endian halves), 2..3 the hash key H.
+-- Y = (Y xor X) * H for each 16-byte block X of data[from .. from + n);
+-- a final partial block is padded with zeros (SP 800-38D §6.4, §7.1 step
+-- 5). The multiply is kk_ghash_mul (kekkai::aesblock): unrolled, masks
+-- for both branches of §6.3 Algorithm 1.
+task kk_ghash_update(st: List<int>, data: ByteBuffer, from: int, n: int) -> void {
+    pilot mut d = data
+    pilot hh = st[2]
+    pilot hl = st[3]
+    pilot mut yh = st[0]
+    pilot mut yl = st[1]
+    pilot mut left = n
+    d.seek(from)
+    repeat while left >= 16 {
+        -- Two statements: the reads must happen in this order.
+        pilot bh = d.read_int_be()
+        pilot bl = d.read_int_be()
+        pilot z = kk_ghash_mul(yh ^ bh, yl ^ bl, hh, hl)
+        yh = z.hi
+        yl = z.lo
+        left -= 16
+    }
+    if left > 0 {
+        pilot mut xh = 0
+        pilot mut xl = 0
+        pilot mut i = 0
+        repeat while i < left {
+            pilot b = d.read_byte()
+            if i < 8 {
+                xh = xh | (b << (56 - (i << 3)))
+            } else {
+                xl = xl | (b << (120 - (i << 3)))
+            }
+            i += 1
+        }
+        pilot z = kk_ghash_mul(yh ^ xh, yl ^ xl, hh, hl)
+        yh = z.hi
+        yl = z.lo
+        xh = 0
+        xl = 0
+    }
+    st[0] = yh
+    st[1] = yl
+    yh = 0
+    yl = 0
+    d.seek(0)
+}
+
+-- ---- AES-GCM ------------------------------------------------------------------
+-- Context (List<int>): 0 tag, 1 Nr, 2..3 H = E(K, 0^128), 4 the sealer's
+-- random 64-bit fixed field, 5 its next counter (0 .. 2^32 - 1), 6.. the
+-- bitsliced round keys. Sealer nonce = fixed field (8 bytes LE) || counter
+-- (4 bytes LE), SP 800-38D §8.2.1: q sealers on one key collide with
+-- probability below q^2 / 2^65; a sealer refuses after 2^32 messages.
+pilot KK_GCM_CTX_TAG = 0x4B4B4147   -- "KKAG"
+pilot KK_GCM_KEYS = 6
+pilot KK_GCM_END = 0x100000000      -- counters 0 .. 2^32 - 1
+
+-- A context for a 16-, 24- or 32-byte key; empty for anything else.
+task kk_gcm_context(key: ByteBuffer) -> List<int> {
+    pilot ctx: List<int> = [KK_GCM_CTX_TAG, 0, 0, 0, 0, 0]
+    pilot none: List<int> = []
+    if key.status() != 0 { give back none }
+    pilot rounds = kk_aes_expand(key, ctx)
+    if rounds == 0 { give back none }
+    ctx[1] = rounds
+    pilot zeros = kk_secret_buffer(16)
+    repeat 16 times { zeros.write_byte(0) }
+    pilot h = kk_secret_buffer(16)
+    kk_aes_ctr_xor(ctx, KK_GCM_KEYS, rounds, 0, 0, 0, 0, zeros, 0, 16, h)
+    ctx[2] = h.read_int_be()
+    ctx[3] = h.read_int_be()
+    kk_wipe_bytes(h)
+    h.release()
+    zeros.release()
+    give back ctx
+}
+
+task kk_gcm_live(ctx: List<int>) -> bool {
+    if ctx.length() < KK_GCM_KEYS + 8 or ctx[0] != KK_GCM_CTX_TAG { give back false }
+    pilot rounds = ctx[1]
+    if rounds != 10 and rounds != 12 and rounds != 14 { give back false }
+    give back ctx.length() == KK_GCM_KEYS + 8 * (rounds + 1)
+}
+
+-- The tag over aad and data[from .. from + n) for the nonce at
+-- nonce[nfrom .. nfrom + 12), appended to tag (§7.1 steps 5-6):
+-- GCTR(K, J0, GHASH(A || 0 || C || 0 || [len(A)]64 || [len(C)]64)) with
+-- J0 = nonce || 0^31 || 1.
+task kk_gcm_tag(ctx: List<int>, n0: int, n1: int, n2: int, aad: ByteBuffer, data: ByteBuffer, from: int, n: int, tag: ByteBuffer) -> void {
+    pilot st: List<int> = [0, 0, ctx[2], ctx[3]]
+    kk_ghash_update(st, aad, 0, aad.length())
+    kk_ghash_update(st, data, from, n)
+    pilot lens = ByteBuffer::with_capacity(16)
+    lens.write_int_be(aad.length() << 3)
+    lens.write_int_be(n << 3)
+    kk_ghash_update(st, lens, 0, 16)
+    lens.release()
+    pilot s = kk_secret_buffer(16)
+    s.write_int_be(st[0])
+    s.write_int_be(st[1])
+    kk_wipe_list(st)
+    kk_aes_ctr_xor(ctx, KK_GCM_KEYS, ctx[1], n0, n1, n2, 1, s, 0, 16, tag)
+    kk_wipe_bytes(s)
+    s.release()
+}
+
+-- Seal with the nonce at nonce[nfrom ..]: append ciphertext || tag.
+-- Arguments already checked. The ciphertext starts at counter 2 (inc32(J0)).
+task kk_gcm_seal_at(ctx: List<int>, nonce: ByteBuffer, nfrom: int, aad: ByteBuffer, plaintext: ByteBuffer, out: ByteBuffer) -> void {
+    pilot n0 = kk_aead_nonce_word(nonce, nfrom, 0)
+    pilot n1 = kk_aead_nonce_word(nonce, nfrom, 1)
+    pilot n2 = kk_aead_nonce_word(nonce, nfrom, 2)
+    pilot mut o = out
+    pilot start = o.length()
+    pilot n = plaintext.length()
+    kk_aes_ctr_xor(ctx, KK_GCM_KEYS, ctx[1], n0, n1, n2, 2, plaintext, 0, n, o)
+    kk_gcm_tag(ctx, n0, n1, n2, aad, o, start, n, o)
+}
+
+-- Check the tag of sealed[from .. from + len) (ciphertext || tag); only
+-- when it is right, append the plaintext. Arguments already checked.
+task kk_gcm_open_at(ctx: List<int>, nonce: ByteBuffer, nfrom: int, aad: ByteBuffer, sealed: ByteBuffer, from: int, len: int, out: ByteBuffer) -> bool {
+    pilot n0 = kk_aead_nonce_word(nonce, nfrom, 0)
+    pilot n1 = kk_aead_nonce_word(nonce, nfrom, 1)
+    pilot n2 = kk_aead_nonce_word(nonce, nfrom, 2)
+    pilot n = len - KK_GCM_TAG_BYTES
+    pilot want = ByteBuffer::with_capacity(KK_GCM_TAG_BYTES)
+    kk_gcm_tag(ctx, n0, n1, n2, aad, sealed, from, n, want)
+    pilot mut s = sealed
+    pilot given = s.slice(from + n, KK_GCM_TAG_BYTES)
+    pilot fine = kk_ct_bytes_equal(want, given)
+    want.release()
+    given.release()
+    if not fine { give back false }
+    kk_aes_ctr_xor(ctx, KK_GCM_KEYS, ctx[1], n0, n1, n2, 2, sealed, from, n, out)
+    give back true
+}
+
+-- Buffers that are all fine and distinct from out, and an AES key size.
+task kk_gcm_args_ok(key: ByteBuffer, aad: ByteBuffer, input: ByteBuffer, out: ByteBuffer) -> bool {
+    if key.status() != 0 or aad.status() != 0 or input.status() != 0 or out.status() != 0 { give back false }
+    pilot len = key.length()
+    if len != 16 and len != 24 and len != 32 { give back false }
+    if kk_same_buffer(out, key) or kk_same_buffer(out, aad) or kk_same_buffer(out, input) { give back false }
+    give back true
+}
+
+task kk_aes_gcm_seal(key: ByteBuffer, nonce: ByteBuffer, aad: ByteBuffer, plaintext: ByteBuffer, out: ByteBuffer) -> bool {
+    if not kk_gcm_args_ok(key, aad, plaintext, out) { give back false }
+    if nonce.status() != 0 or nonce.length() != KK_GCM_NONCE or kk_same_buffer(out, nonce) { give back false }
+    if plaintext.length() > KK_GCM_MAX { give back false }
+    pilot ctx = kk_gcm_context(key)
+    kk_gcm_seal_at(ctx, nonce, 0, aad, plaintext, out)
+    kk_wipe_list(ctx)
+    give back out.status() == 0
+}
+
+task kk_aes_gcm_open(key: ByteBuffer, nonce: ByteBuffer, aad: ByteBuffer, sealed: ByteBuffer, out: ByteBuffer) -> bool {
+    if not kk_gcm_args_ok(key, aad, sealed, out) { give back false }
+    if nonce.status() != 0 or nonce.length() != KK_GCM_NONCE or kk_same_buffer(out, nonce) { give back false }
+    pilot len = sealed.length()
+    if len < KK_GCM_TAG_BYTES or len - KK_GCM_TAG_BYTES > KK_GCM_MAX { give back false }
+    if not kk_aead_room(out, len - KK_GCM_TAG_BYTES) { give back false }
+    pilot ctx = kk_gcm_context(key)
+    pilot fine = kk_gcm_open_at(ctx, nonce, 0, aad, sealed, 0, len, out)
+    kk_wipe_list(ctx)
+    give back fine and out.status() == 0
+}
+
+-- ---- Sealers ------------------------------------------------------------------
+
+-- A sealer for a 16-, 24- or 32-byte key (its schedule is kept); an empty
+-- list for any other key, a key buffer whose status isn't 0, or a failed
+-- kk_random_fill (an OS failure ends the process: it fails closed).
+task kk_aes_gcm_sealer(key: ByteBuffer) -> List<int> {
+    pilot ctx = kk_gcm_context(key)
+    if ctx.length() == 0 { give back ctx }
+    pilot mut r = ByteBuffer::with_capacity(8)
+    if not kk_random_fill(r, 8) {
+        r.release()
+        kk_wipe_list(ctx)
+        pilot none: List<int> = []
+        give back none
+    }
+    r.seek(0)
+    ctx[4] = r.read_int()
+    r.release()
+    ctx[5] = 0
+    give back ctx
+}
+
+task kk_aes_gcm_sealer_live(st: List<int>) -> bool {
+    if not kk_gcm_live(st) { give back false }
+    give back st[5] >= 0 and st[5] < KK_GCM_END
+}
+
+-- Seal under the next nonce: append nonce || ciphertext || tag to out.
+-- False (nothing appended, counter unchanged) for bad arguments or a
+-- used-up sealer.
+task kk_aes_gcm_seal_next(st: List<int>, aad: ByteBuffer, plaintext: ByteBuffer, out: ByteBuffer) -> bool {
+    if not kk_aes_gcm_sealer_live(st) { give back false }
+    if aad.status() != 0 or plaintext.status() != 0 or out.status() != 0 { give back false }
+    if kk_same_buffer(out, aad) or kk_same_buffer(out, plaintext) { give back false }
+    if plaintext.length() > KK_GCM_MAX { give back false }
+    pilot ctr = st[5]
+    -- Spend the nonce before using it: a failure halfway never reuses it.
+    st[5] = ctr + 1
+    pilot mut o = out
+    pilot start = o.length()
+    o.write_int(st[4])
+    o.write_byte(ctr & 255)
+    o.write_byte((ctr >> 8) & 255)
+    o.write_byte((ctr >> 16) & 255)
+    o.write_byte((ctr >> 24) & 255)
+    -- The nonce is the 12 bytes just written; read them back from out.
+    kk_gcm_seal_at(st, o, start, aad, plaintext, o)
+    give back o.status() == 0
+}
+
+-- Open a message made by kk_aes_gcm_seal_next (nonce || ciphertext || tag).
+task kk_aes_gcm_open_sealed(key: ByteBuffer, aad: ByteBuffer, message: ByteBuffer, out: ByteBuffer) -> bool {
+    if not kk_gcm_args_ok(key, aad, message, out) { give back false }
+    pilot len = message.length()
+    if len < KK_GCM_NONCE + KK_GCM_TAG_BYTES or len - KK_GCM_NONCE - KK_GCM_TAG_BYTES > KK_GCM_MAX { give back false }
+    if not kk_aead_room(out, len - KK_GCM_NONCE - KK_GCM_TAG_BYTES) { give back false }
+    pilot ctx = kk_gcm_context(key)
+    pilot fine = kk_gcm_open_at(ctx, message, 0, aad, message, KK_GCM_NONCE, len - KK_GCM_NONCE, out)
+    kk_wipe_list(ctx)
+    give back fine and out.status() == 0
+}
+
+-- Zero the sealer (its round keys and H) and end it.
+task kk_aes_gcm_sealer_wipe(st: List<int>) -> void {
+    kk_wipe_list(st)
+}

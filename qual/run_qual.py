@@ -9,7 +9,8 @@ matrix, plus the checks that can't run inside a FREAK test:
 * entropy   tests/entropy_test.fk run with the OS generator forced to fail
             (qual/entropy/*.c through LD_PRELOAD) must stop between BEFORE
             and AFTER. Linux only.
-* ct-shape  the branch-free kekkai::core helpers are disassembled from each
+* ct-shape  the branch-free helpers (kekkai::core, mlkem, aesblock; see
+            BRANCH_FREE) are disassembled from each
             config's binary; the only conditional branches allowed are the
             overflow-trap edges the checked arithmetic adds (a jump to a
             call of the runtime's integer-failure exit). x86-64.
@@ -59,6 +60,10 @@ BRANCH_FREE = {
         "kk_q_reduce", "kk_q_add", "kk_q_sub", "kk_q_mul", "kk_q_div",
         "kk_compress", "kk_decompress",
         "kk_pack4", "kk_p_mulz", "kk_p_addw", "kk_p_subw")),
+    # The AES S-box circuit and transposition (SubWord), the round-key
+    # bitslicing, and the unrolled GHASH multiply. The CTR loop around the
+    # same generated circuit loops on public lengths, so it isn't listed.
+    "aesblock": ("gcm", ("kk_aes_sub_word", "kk_aes_round_key", "kk_ghash_mul")),
 }
 # An x86 conditional jump: mnemonic and target address.
 X86_JCC = re.compile(r"^\s*[0-9a-f]+:\s+(j(?!mp\b)[a-z]+)\s+([0-9a-f]+)\b")
@@ -74,7 +79,7 @@ X86_JMP = re.compile(r"^\s*[0-9a-f]+:\s+jmp\s+([0-9a-f]+)\b")
 # Environment variables that put a test into differential mode.
 DIFFERENTIAL_ENV = ("KEKKAI_FIPS202_FILE", "KEKKAI_FIPS203_DIR", "KEKKAI_FIPS180_FILE",
                     "KEKKAI_FIPS198_FILE", "KEKKAI_HKDF_FILE", "KEKKAI_PBKDF2_FILE",
-                    "KEKKAI_AEAD_FILE")
+                    "KEKKAI_AEAD_FILE", "KEKKAI_GCM_FILE", "KEKKAI_ARGON2_FILE")
 # Per-run limits: a hung program fails instead of stalling the run.
 BUILD_TIMEOUT_S = 600
 RUN_TIMEOUT_S = 1800

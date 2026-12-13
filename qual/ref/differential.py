@@ -20,6 +20,16 @@ aead     Random keys, nonces, aad and messages (lengths around the 16- and
          64-byte blocks) sealed by pyca/cryptography (OpenSSL) and
          PyCryptodome; Kekkai opens and re-seals every case and refuses a
          changed tag for every case (tests/aead_test.fk, KEKKAI_AEAD_FILE).
+gcm      The same for AES-GCM: random 16-, 24- or 32-byte keys, 12-byte
+         nonces, against pyca/cryptography and PyCryptodome
+         (tests/gcm_test.fk, KEKKAI_GCM_FILE).
+argon2   Random Argon2id parameters (1-3 passes, 1-4 lanes, up to about
+         1.2 MiB, tags of 4..300 bytes around the 64-byte H' boundary).
+         pyca/cryptography (OpenSSL) for every case; argon2-cffi (the
+         reference C implementation) too for the half without secret and
+         associated data, which its API can't take: the report counts
+         those single-reference cases (tests/argon2_test.fk,
+         KEKKAI_ARGON2_FILE).
 mlkem    Random d, z, m per case for ML-KEM-512/768/1024. Expected answers
          come from kyber-py (pure Python, written from FIPS 203) and are
          cross-checked against pyca/cryptography (OpenSSL / AWS-LC) where it
@@ -38,6 +48,8 @@ The seed is printed and recorded so any run can be replayed:
     python3 -I qual/ref/differential.py mlkem --freak /path/to/freak --cases 300
     python3 -I qual/ref/differential.py sha2 --freak /path/to/freak --cases 1200
     python3 -I qual/ref/differential.py aead --freak /path/to/freak --cases 600
+    python3 -I qual/ref/differential.py gcm --freak /path/to/freak --cases 600
+    python3 -I qual/ref/differential.py argon2 --freak /path/to/freak --cases 200
 """
 import argparse
 import hashlib
@@ -239,10 +251,10 @@ def sha2(args):
     return 0 if verdict == "PASS" else 1
 
 
-def aead(args):
+def aead(args, gcm=False):
     try:
-        from Crypto.Cipher import ChaCha20_Poly1305
-        from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+        from Crypto.Cipher import AES, ChaCha20_Poly1305
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM, ChaCha20Poly1305
     except ImportError:
         sys.exit("not testable: PyCryptodome and pyca/cryptography are needed")
     seed = args.seed if args.seed is not None else random.SystemRandom().randrange(2**32)
@@ -255,12 +267,16 @@ def aead(args):
 
     lines, bad = [], []
     for _ in range(args.cases):
-        key = bytes(rng.getrandbits(8) for _ in range(32))
+        key = bytes(rng.getrandbits(8) for _ in range(rng.choice((16, 24, 32)) if gcm else 32))
         nonce = bytes(rng.getrandbits(8) for _ in range(12))
         aad = bytes(rng.getrandbits(8) for _ in range(length(100)))
         msg = bytes(rng.getrandbits(8) for _ in range(length(2000)))
-        a = ChaCha20Poly1305(key).encrypt(nonce, msg, aad)
-        c = ChaCha20_Poly1305.new(key=key, nonce=nonce)
+        if gcm:
+            a = AESGCM(key).encrypt(nonce, msg, aad)
+            c = AES.new(key, AES.MODE_GCM, nonce=nonce)
+        else:
+            a = ChaCha20Poly1305(key).encrypt(nonce, msg, aad)
+            c = ChaCha20_Poly1305.new(key=key, nonce=nonce)
         c.update(aad)
         ct, tag = c.encrypt_and_digest(msg)
         if a != ct + tag:
@@ -275,15 +291,74 @@ def aead(args):
               "backend": args.backend, "opt": args.opt}
     if bad:
         print(json.dumps(report, indent=2))
-        sys.exit("the references disagree: investigate against RFC 8439 before anything else")
+        sys.exit("the references disagree: investigate against "
+                 + ("SP 800-38D" if gcm else "RFC 8439") + " before anything else")
+    name, env = ("gcm", "KEKKAI_GCM_FILE") if gcm else ("aead", "KEKKAI_AEAD_FILE")
     with tempfile.TemporaryDirectory(prefix="kekkai-diff-") as tmp:
-        vec = Path(tmp) / "aead-diff.txt"
+        vec = Path(tmp) / f"{name}-diff.txt"
         vec.write_text("\n".join(lines) + "\n", encoding="ascii")
-        exe = Path(tmp) / "aead_test"
-        build(args.freak, "tests/aead_test.fk", args.backend, args.opt, exe)
+        exe = Path(tmp) / f"{name}_test"
+        build(args.freak, f"tests/{name}_test.fk", args.backend, args.opt, exe)
         p = subprocess.run([str(exe)], cwd=ROOT, capture_output=True, text=True,
-                           env=dict(os.environ, KEKKAI_AEAD_FILE=str(vec)))
-    want = f"kekkai aead differential: {len(lines)} cases agree"
+                           env=dict(os.environ, **{env: str(vec)}))
+    want = f"kekkai {name} differential: {len(lines)} cases agree"
+    report["kekkai_exit"] = p.returncode
+    report["kekkai_output"] = (p.stdout + p.stderr)[-2000:]
+    report["verdict"] = "PASS" if p.returncode == 0 and want in p.stdout else "FAIL"
+    print(json.dumps(report, indent=2))
+    return 0 if report["verdict"] == "PASS" else 1
+
+
+def argon2(args):
+    try:
+        from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
+        import argon2.low_level as a2
+    except ImportError:
+        sys.exit("not testable: pyca/cryptography and argon2-cffi are needed")
+    seed = args.seed if args.seed is not None else random.SystemRandom().randrange(2**32)
+    rng = random.Random(seed)
+
+    def blob(top):
+        return bytes(rng.getrandbits(8) for _ in range(rng.randint(0, top)))
+
+    lines, bad, single = [], [], 0
+    for _ in range(args.cases):
+        lanes = rng.choice((1, 1, 2, 3, 4))
+        m = rng.randint(8 * lanes, 8 * lanes + 300)
+        t = rng.randint(1, 3)
+        n = rng.choice((4, 16, 32, 63, 64, 65, 96, 128, rng.randint(4, 300)))
+        pw = blob(40)
+        salt = bytes(rng.getrandbits(8) for _ in range(rng.randint(8, 40)))
+        # Half the cases carry a secret and associated data, which only
+        # pyca's API takes; the rest are also checked by argon2-cffi (the
+        # reference C implementation).
+        keyed = rng.random() < 0.5
+        secret = blob(32) if keyed else b""
+        ad = blob(32) if keyed else b""
+        want = Argon2id(salt=salt, length=n, iterations=t, lanes=lanes, memory_cost=m,
+                        secret=secret or None, ad=ad or None).derive(pw)
+        if keyed:
+            single += 1
+        else:
+            other = a2.hash_secret_raw(pw, salt, t, m, lanes, n, a2.Type.ID, version=0x13)
+            if other != want:
+                bad.append({"t": t, "m": m, "lanes": lanes, "n": n, "pw": pw.hex(), "salt": salt.hex()})
+                continue
+        f = lambda b: b.hex() or "-"
+        lines.append(f"{t} {m} {lanes} {n} {f(pw)} {f(salt)} {f(secret)} {f(ad)} {want.hex()}")
+    report = {"seed": seed, "cases": len(lines), "pyca_only_cases": single,
+              "reference_disagreements": bad, "backend": args.backend, "opt": args.opt}
+    if bad:
+        print(json.dumps(report, indent=2))
+        sys.exit("the references disagree: investigate against RFC 9106 before anything else")
+    with tempfile.TemporaryDirectory(prefix="kekkai-diff-") as tmp:
+        vec = Path(tmp) / "argon2-diff.txt"
+        vec.write_text("\n".join(lines) + "\n", encoding="ascii")
+        exe = Path(tmp) / "argon2_test"
+        build(args.freak, "tests/argon2_test.fk", args.backend, args.opt, exe)
+        p = subprocess.run([str(exe)], cwd=ROOT, capture_output=True, text=True,
+                           env=dict(os.environ, KEKKAI_ARGON2_FILE=str(vec)))
+    want = f"kekkai argon2 differential: {len(lines)} cases agree"
     report["kekkai_exit"] = p.returncode
     report["kekkai_output"] = (p.stdout + p.stderr)[-2000:]
     report["verdict"] = "PASS" if p.returncode == 0 and want in p.stdout else "FAIL"
@@ -364,36 +439,60 @@ def mlkem(args):
     return 0 if report["verdict"] == "PASS" else 1
 
 
+def positive_int(text):
+    """--cases: a run with no cases would compare nothing and still pass."""
+    n = int(text)
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return n
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="mode", required=True)
     f = sub.add_parser("fips202", help="SHA-3 / SHAKE against hashlib + PyCryptodome")
     f.add_argument("--freak", required=True)
-    f.add_argument("--cases", type=int, default=1200)
+    f.add_argument("--cases", type=positive_int, default=1200)
     f.add_argument("--seed", type=int)
     f.add_argument("--backend", default="llvm", choices=("llvm", "c"))
     f.add_argument("--opt", type=int, default=2)
     k = sub.add_parser("mlkem", help="ML-KEM against kyber-py + pyca/cryptography")
     k.add_argument("--freak", required=True)
-    k.add_argument("--cases", type=int, default=300)
+    k.add_argument("--cases", type=positive_int, default=300)
     k.add_argument("--seed", type=int)
     k.add_argument("--backend", default="llvm", choices=("llvm", "c"))
     k.add_argument("--opt", type=int, default=2)
     h = sub.add_parser("sha2", help="SHA-2, HMAC, HKDF against hashlib + PyCryptodome + pyca")
     h.add_argument("--freak", required=True)
-    h.add_argument("--cases", type=int, default=1200)
+    h.add_argument("--cases", type=positive_int, default=1200)
     h.add_argument("--seed", type=int)
     h.add_argument("--backend", default="llvm", choices=("llvm", "c"))
     h.add_argument("--opt", type=int, default=2)
     e = sub.add_parser("aead", help="ChaCha20-Poly1305 against pyca + PyCryptodome")
     e.add_argument("--freak", required=True)
-    e.add_argument("--cases", type=int, default=600)
+    e.add_argument("--cases", type=positive_int, default=600)
     e.add_argument("--seed", type=int)
     e.add_argument("--backend", default="llvm", choices=("llvm", "c"))
     e.add_argument("--opt", type=int, default=2)
+    g = sub.add_parser("gcm", help="AES-GCM against pyca + PyCryptodome")
+    g.add_argument("--freak", required=True)
+    g.add_argument("--cases", type=positive_int, default=600)
+    g.add_argument("--seed", type=int)
+    g.add_argument("--backend", default="llvm", choices=("llvm", "c"))
+    g.add_argument("--opt", type=int, default=2)
+    a = sub.add_parser("argon2", help="Argon2id against pyca + argon2-cffi")
+    a.add_argument("--freak", required=True)
+    a.add_argument("--cases", type=positive_int, default=200)
+    a.add_argument("--seed", type=int)
+    a.add_argument("--backend", default="llvm", choices=("llvm", "c"))
+    a.add_argument("--opt", type=int, default=2)
     args = ap.parse_args()
+    if args.mode == "argon2":
+        return argon2(args)
     if args.mode == "aead":
         return aead(args)
+    if args.mode == "gcm":
+        return aead(args, gcm=True)
     if args.mode == "sha2":
         return sha2(args)
     if args.mode == "fips202":
