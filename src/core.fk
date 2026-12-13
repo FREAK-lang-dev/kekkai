@@ -77,10 +77,9 @@ task kk_ct_list_eq_mask(a: List<int>, b: List<int>, n: int) -> int {
 -- True when a and b hold the same bytes. The lengths are public: different
 -- lengths answer false at once, and so does a buffer whose status isn't 0
 -- (its reads answer 0, which must not count as equal bytes). Equal lengths
--- read every byte (no early exit). Each byte is read after a seek to its
--- index, so passing the same buffer twice (copies share one cursor) reads
--- each byte twice instead of running off the end. Both read positions are
--- left at 0.
+-- read every byte (no early exit). Bytes are read by index (byte_at, no
+-- cursor), so passing the same buffer twice is fine. Both read positions
+-- are left at 0.
 task kk_ct_bytes_equal(a: ByteBuffer, b: ByteBuffer) -> bool {
     if a.status() != 0 or b.status() != 0 { give back false }
     if a.length() != b.length() { give back false }
@@ -90,10 +89,7 @@ task kk_ct_bytes_equal(a: ByteBuffer, b: ByteBuffer) -> bool {
     pilot n = x.length()
     pilot mut i = 0
     repeat while i < n {
-        x.seek(i)
-        pilot u = x.read_byte()
-        y.seek(i)
-        diff = diff | (u ^ y.read_byte())
+        diff = diff | (x.byte_at(i) ^ y.byte_at(i))
         i += 1
     }
     x.seek(0)
