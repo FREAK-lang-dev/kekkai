@@ -1,0 +1,246 @@
+-- ===================================================================
+-- kekkai::x25519: X25519 Diffie-Hellman (RFC 7748)
+-- ===================================================================
+--   kk_x25519(scalar, u, out) -> bool          shared secret: 32 bytes
+--   kk_x25519_public(scalar, out) -> bool      public key: scalar * 9
+--   kk_x25519_keypair(secret_out, public_out) -> bool
+--
+-- Scalars and u-coordinates are 32-byte strings (RFC 7748 §5): the
+-- scalar is clamped, the top bit of u is ignored and a u from p to
+-- 2^255 - 1 is taken mod p, as the RFC requires. kk_x25519 refuses an
+-- all-zero result (a low-order u: RFC 7748 §6.1, RFC 8446 §7.4.2), so a
+-- caller never has to check for it.
+--
+-- Every call answers false (and appends nothing) for a bad argument: an
+-- input that isn't exactly 32 bytes, a buffer whose status isn't 0, an
+-- output that aliases an input or would have to grow (it holds a secret:
+-- a move would leave the old storage unwiped). Inputs keep their read
+-- positions.
+--
+-- The Montgomery ladder runs 255 steps for every scalar; the swap is a
+-- mask, the field arithmetic is kekkai::fe25519 (straight-line, no
+-- data-dependent branch or index). The final zero check looks at the
+-- result as a whole, after the secret part is done.
+-- ===================================================================
+
+use self::fe25519::{kk_fe_mul, kk_fe_sq, kk_fe_add, kk_fe_sub, kk_fe_mul_small, kk_fe_frombytes, kk_fe_tolist, kk_fe_cswap, kk_fe_copy, kk_fe_set}
+use self::core::{kk_wipe_list, kk_wipe_bytes, kk_zeros, kk_same_buffer, kk_room_for, kk_ct_nonzero_mask}
+use self::random::{kk_random_fill}
+
+-- (A - 2) / 4 for curve25519's A = 486662 (RFC 7748 §5).
+pilot KK_X25519_A24 = 121665
+
+-- r = a^(2^n) for n >= 1 (r may be a).
+task kk_fe_sq_n(r: List<int>, ro: int, a: List<int>, ao: int, n: int) -> void {
+    kk_fe_sq(r, ro, a, ao)
+    pilot mut i = 1
+    repeat while i < n {
+        kk_fe_sq(r, ro, r, ro)
+        i += 1
+    }
+}
+
+-- r = a^(p - 2) = 1/a (0 for a = 0), by the ref10 addition chain:
+-- 254 squarings, 11 multiplications, the same for every a.
+task kk_fe_invert(r: List<int>, ro: int, a: List<int>, ao: int) -> void {
+    pilot t = kk_zeros(40)
+    kk_fe_sq(t, 0, a, ao)                 -- t0 = a^2
+    kk_fe_sq_n(t, 10, t, 0, 2)            -- t1 = a^8
+    kk_fe_mul(t, 10, a, ao, t, 10)        -- t1 = a^9
+    kk_fe_mul(t, 0, t, 0, t, 10)          -- t0 = a^11
+    kk_fe_sq(t, 20, t, 0)                 -- t2 = a^22
+    kk_fe_mul(t, 10, t, 10, t, 20)        -- t1 = a^(2^5 - 1)
+    kk_fe_sq_n(t, 20, t, 10, 5)
+    kk_fe_mul(t, 10, t, 20, t, 10)        -- a^(2^10 - 1)
+    kk_fe_sq_n(t, 20, t, 10, 10)
+    kk_fe_mul(t, 20, t, 20, t, 10)        -- a^(2^20 - 1)
+    kk_fe_sq_n(t, 30, t, 20, 20)
+    kk_fe_mul(t, 20, t, 30, t, 20)        -- a^(2^40 - 1)
+    kk_fe_sq_n(t, 20, t, 20, 10)
+    kk_fe_mul(t, 10, t, 20, t, 10)        -- a^(2^50 - 1)
+    kk_fe_sq_n(t, 20, t, 10, 50)
+    kk_fe_mul(t, 20, t, 20, t, 10)        -- a^(2^100 - 1)
+    kk_fe_sq_n(t, 30, t, 20, 100)
+    kk_fe_mul(t, 20, t, 30, t, 20)        -- a^(2^200 - 1)
+    kk_fe_sq_n(t, 20, t, 20, 50)
+    kk_fe_mul(t, 10, t, 20, t, 10)        -- a^(2^250 - 1)
+    kk_fe_sq_n(t, 10, t, 10, 5)           -- a^(2^255 - 2^5)
+    kk_fe_mul(r, ro, t, 10, t, 0)         -- a^(2^255 - 21)
+    kk_wipe_list(t)
+}
+
+-- r = a^((p - 5) / 8) = a^(2^252 - 3), for square roots (RFC 8032
+-- §5.1.3), by the ref10 chain.
+task kk_fe_pow22523(r: List<int>, ro: int, a: List<int>, ao: int) -> void {
+    pilot t = kk_zeros(30)
+    kk_fe_sq(t, 0, a, ao)                 -- a^2
+    kk_fe_sq_n(t, 10, t, 0, 2)            -- a^8
+    kk_fe_mul(t, 10, a, ao, t, 10)        -- a^9
+    kk_fe_mul(t, 0, t, 0, t, 10)          -- a^11
+    kk_fe_sq(t, 0, t, 0)                  -- a^22
+    kk_fe_mul(t, 0, t, 10, t, 0)          -- a^(2^5 - 1)
+    kk_fe_sq_n(t, 10, t, 0, 5)
+    kk_fe_mul(t, 0, t, 10, t, 0)          -- a^(2^10 - 1)
+    kk_fe_sq_n(t, 10, t, 0, 10)
+    kk_fe_mul(t, 10, t, 10, t, 0)         -- a^(2^20 - 1)
+    kk_fe_sq_n(t, 20, t, 10, 20)
+    kk_fe_mul(t, 10, t, 20, t, 10)        -- a^(2^40 - 1)
+    kk_fe_sq_n(t, 10, t, 10, 10)
+    kk_fe_mul(t, 0, t, 10, t, 0)          -- a^(2^50 - 1)
+    kk_fe_sq_n(t, 10, t, 0, 50)
+    kk_fe_mul(t, 10, t, 10, t, 0)         -- a^(2^100 - 1)
+    kk_fe_sq_n(t, 20, t, 10, 100)
+    kk_fe_mul(t, 10, t, 20, t, 10)        -- a^(2^200 - 1)
+    kk_fe_sq_n(t, 10, t, 10, 50)
+    kk_fe_mul(t, 0, t, 10, t, 0)          -- a^(2^250 - 1)
+    kk_fe_sq_n(t, 0, t, 0, 2)             -- a^(2^252 - 4)
+    kk_fe_mul(r, ro, t, 0, a, ao)         -- a^(2^252 - 3)
+    kk_wipe_list(t)
+}
+
+-- The ladder workspace: one field element every 10 entries.
+pilot KK_XW_X1 = 0
+pilot KK_XW_X2 = 10
+pilot KK_XW_Z2 = 20
+pilot KK_XW_X3 = 30
+pilot KK_XW_Z3 = 40
+pilot KK_XW_A = 50
+pilot KK_XW_AA = 60
+pilot KK_XW_B = 70
+pilot KK_XW_BB = 80
+pilot KK_XW_E = 90
+pilot KK_XW_C = 100
+pilot KK_XW_D = 110
+pilot KK_XW_DA = 120
+pilot KK_XW_CB = 130
+pilot KK_XW_SIZE = 140
+
+-- The RFC 7748 §5 ladder: k (32 clamped scalar bytes, a list) times the
+-- u held in w[KK_XW_X1]; leaves x2 / z2 in w. 255 steps whatever k is.
+task kk_x25519_ladder(w: List<int>, k: List<int>) -> void {
+    kk_fe_set(w, KK_XW_X2, 1)
+    kk_fe_set(w, KK_XW_Z2, 0)
+    kk_fe_copy(w, KK_XW_X3, w, KK_XW_X1)
+    kk_fe_set(w, KK_XW_Z3, 1)
+    pilot mut swap = 0
+    pilot mut t = 254
+    repeat while t >= 0 {
+        pilot kt = (k[t >> 3] >> (t & 7)) & 1
+        swap = swap ^ kt
+        kk_fe_cswap(w, KK_XW_X2, w, KK_XW_X3, 0 - swap)
+        kk_fe_cswap(w, KK_XW_Z2, w, KK_XW_Z3, 0 - swap)
+        swap = kt
+        kk_fe_add(w, KK_XW_A, w, KK_XW_X2, w, KK_XW_Z2)
+        kk_fe_sq(w, KK_XW_AA, w, KK_XW_A)
+        kk_fe_sub(w, KK_XW_B, w, KK_XW_X2, w, KK_XW_Z2)
+        kk_fe_sq(w, KK_XW_BB, w, KK_XW_B)
+        kk_fe_sub(w, KK_XW_E, w, KK_XW_AA, w, KK_XW_BB)
+        kk_fe_add(w, KK_XW_C, w, KK_XW_X3, w, KK_XW_Z3)
+        kk_fe_sub(w, KK_XW_D, w, KK_XW_X3, w, KK_XW_Z3)
+        kk_fe_mul(w, KK_XW_DA, w, KK_XW_D, w, KK_XW_A)
+        kk_fe_mul(w, KK_XW_CB, w, KK_XW_C, w, KK_XW_B)
+        kk_fe_add(w, KK_XW_X3, w, KK_XW_DA, w, KK_XW_CB)
+        kk_fe_sq(w, KK_XW_X3, w, KK_XW_X3)
+        kk_fe_sub(w, KK_XW_Z3, w, KK_XW_DA, w, KK_XW_CB)
+        kk_fe_sq(w, KK_XW_Z3, w, KK_XW_Z3)
+        kk_fe_mul(w, KK_XW_Z3, w, KK_XW_X1, w, KK_XW_Z3)
+        kk_fe_mul(w, KK_XW_X2, w, KK_XW_AA, w, KK_XW_BB)
+        kk_fe_mul_small(w, KK_XW_Z2, w, KK_XW_E, KK_X25519_A24)
+        kk_fe_add(w, KK_XW_Z2, w, KK_XW_AA, w, KK_XW_Z2)
+        kk_fe_mul(w, KK_XW_Z2, w, KK_XW_E, w, KK_XW_Z2)
+        t -= 1
+    }
+    kk_fe_cswap(w, KK_XW_X2, w, KK_XW_X3, 0 - swap)
+    kk_fe_cswap(w, KK_XW_Z2, w, KK_XW_Z3, 0 - swap)
+}
+
+-- The 32 bytes of a buffer that holds exactly 32, clamped as an X25519
+-- scalar (RFC 7748 §5 decodeScalar25519); empty for any other buffer.
+task kk_x25519_scalar(buf: ByteBuffer) -> List<int> {
+    pilot k: List<int> = []
+    if buf.status() != 0 or buf.length() != 32 { give back k }
+    pilot b = buf
+    pilot mut i = 0
+    repeat while i < 32 {
+        k.push(b.byte_at(i))
+        i += 1
+    }
+    k[0] = k[0] & 248
+    k[31] = (k[31] & 127) | 64
+    give back k
+}
+
+-- scalar * u into out (no checks beyond the scalar's): the u-coordinate
+-- bytes, or false (nothing appended) for the all-zero result.
+task kk_x25519_core(k: List<int>, u: ByteBuffer, out: ByteBuffer) -> bool {
+    pilot w = kk_zeros(KK_XW_SIZE)
+    kk_fe_frombytes(w, KK_XW_X1, u, 0)
+    kk_x25519_ladder(w, k)
+    -- x2 / z2 (z2 = 0 for a low-order u: 1/0 = 0, so the result is 0).
+    kk_fe_invert(w, KK_XW_Z3, w, KK_XW_Z2)
+    kk_fe_mul(w, KK_XW_X2, w, KK_XW_X2, w, KK_XW_Z3)
+    pilot bytes = kk_zeros(32)
+    kk_fe_tolist(bytes, 0, w, KK_XW_X2)
+    kk_wipe_list(w)
+    pilot mut acc = 0
+    for each b in bytes { acc = acc | b }
+    pilot zero = kk_ct_nonzero_mask(acc) == 0
+    pilot mut fine = false
+    if not zero {
+        pilot mut o = out
+        for each b in bytes { o.write_byte(b) }
+        fine = o.status() == 0
+    }
+    kk_wipe_list(bytes)
+    give back fine
+}
+
+-- X25519(scalar, u) (RFC 7748 §5): appends the 32-byte shared secret.
+-- False for an all-zero result (u of low order) or a bad argument.
+task kk_x25519(scalar: ByteBuffer, u: ByteBuffer, out: ByteBuffer) -> bool {
+    if u.status() != 0 or u.length() != 32 or out.status() != 0 { give back false }
+    if kk_same_buffer(out, scalar) or kk_same_buffer(out, u) or not kk_room_for(out, 32) { give back false }
+    pilot k = kk_x25519_scalar(scalar)
+    if k.length() != 32 { give back false }
+    pilot fine = kk_x25519_core(k, u, out)
+    kk_wipe_list(k)
+    give back fine
+}
+
+-- The public key for scalar: X25519(scalar, 9) (RFC 7748 §6.1).
+task kk_x25519_public(scalar: ByteBuffer, out: ByteBuffer) -> bool {
+    if out.status() != 0 or kk_same_buffer(out, scalar) { give back false }
+    pilot k = kk_x25519_scalar(scalar)
+    if k.length() != 32 { give back false }
+    pilot mut nine = ByteBuffer::with_capacity(32)
+    nine.write_byte(9)
+    repeat 31 times { nine.write_byte(0) }
+    pilot fine = kk_x25519_core(k, nine, out)
+    nine.release()
+    kk_wipe_list(k)
+    give back fine
+}
+
+-- A fresh key pair: 32 OS-random bytes appended to secret_out (fails
+-- closed) and their public key to public_out.
+task kk_x25519_keypair(secret_out: ByteBuffer, public_out: ByteBuffer) -> bool {
+    if secret_out.status() != 0 or public_out.status() != 0 { give back false }
+    if kk_same_buffer(secret_out, public_out) or not kk_room_for(secret_out, 32) { give back false }
+    pilot s = kk_secret_buffer_32()
+    pilot mut fine = kk_random_fill(s, 32)
+    if fine {
+        pilot mut so = secret_out
+        pilot mut i = 0
+        repeat while i < 32 {
+            so.write_byte(s.byte_at(i))
+            i += 1
+        }
+        fine = so.status() == 0 and kk_x25519_public(s, public_out)
+    }
+    kk_wipe_bytes(s)
+    give back fine
+}
+
+task kk_secret_buffer_32() -> ByteBuffer {
+    give back ByteBuffer::with_capacity(32)
+}
