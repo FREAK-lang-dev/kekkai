@@ -7,8 +7,8 @@
 --       appends ciphertext || 16-byte tag
 --   kk_chacha20_poly1305_open(key, nonce, aad, sealed, out) -> bool
 --       checks the tag first; only then appends the plaintext
--- A sealer (nonces handled: a 4-byte random prefix, then a 64-bit
--- counter, never reused, refused when used up):
+-- A sealer (nonces handled: an 8-byte random prefix, then a 32-bit
+-- counter, never reused, refused after 2^32 messages):
 --   pilot s = kk_aead_sealer(key)            the key is copied in
 --   kk_aead_seal_next(s, aad, plaintext, out) -> bool
 --       appends nonce (12 bytes) || ciphertext || tag
