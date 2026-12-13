@@ -24,6 +24,8 @@ aesblock = "src/aesblock.fk"
 gcm = "src/gcm.fk"
 blake2block = "src/blake2block.fk"
 argon2 = "src/argon2.fk"
+fe25519 = "src/fe25519.fk"
+x25519 = "src/x25519.fk"
 
 [exports]
 kk_lsr = "core::kk_lsr"
@@ -117,6 +119,7 @@ aead = "tests/aead_test.fk"
 gcm = "tests/gcm_test.fk"
 argon2 = "tests/argon2_test.fk"
 mlkem = "tests/mlkem_test.fk"
+x25519 = "tests/x25519_test.fk"
 readme = "tests/readme_example.fk"
 bench = "bench/bench.fk"
 

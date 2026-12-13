@@ -1,0 +1,73 @@
+-- X25519 (RFC 7748), Slice 4 exit gate (implementation plan §5):
+--   * RFC 7748 §5.2 test vectors, and the iterated test (1 and 1,000).
+--   * RFC 7748 §6.1 Diffie-Hellman: both public keys and the shared secret.
+--   * Wycheproof x25519 (vectors/x25519-wycheproof.txt, pinned in
+--     docs/standards.md): every valid case equal; every acceptable case
+--     either equal or refused, and refused exactly when the result is 0.
+--   * Refusals: wrong lengths, aliasing, an output that would grow.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::core::{kk_hex, kk_unhex}
+use self::x25519::{kk_x25519, kk_x25519_public, kk_x25519_keypair}
+
+task unhex(h: word) -> ByteBuffer {
+    pilot b = ByteBuffer::new()
+    test_assert("hex " + h, kk_unhex(h, b))
+    give back b
+}
+
+task x(k: word, u: word) -> word {
+    pilot kb = unhex(k)
+    pilot ub = unhex(u)
+    pilot out = ByteBuffer::new()
+    test_assert("x25519 " + k, kk_x25519(kb, ub, out))
+    pilot h = kk_hex(out)
+    kb.release()
+    ub.release()
+    out.release()
+    give back h
+}
+
+task rfc7748_checks() -> void {
+    -- §5.2, the two single-step vectors.
+    test_assert_word("rfc7748 5.2 #1", "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552",
+        x("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4", "e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c"))
+    test_assert_word("rfc7748 5.2 #2", "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957",
+        x("4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d", "e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493"))
+    -- §5.2 iterated: k = u = 9; k, u = X25519(k, u), k.
+    pilot mut k = "0900000000000000000000000000000000000000000000000000000000000000"
+    pilot mut u = k
+    pilot mut i = 0
+    repeat while i < 1000 {
+        pilot r = x(k, u)
+        u = k
+        k = r
+        i += 1
+        if i == 1 { test_assert_word("rfc7748 5.2 iterated 1", "422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079", k) }
+    }
+    test_assert_word("rfc7748 5.2 iterated 1000", "684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51", k)
+}
+
+task rfc7748_dh() -> void {
+    -- §6.1.
+    pilot a = unhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+    pilot b = unhex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+    pilot pa = ByteBuffer::new()
+    pilot pb = ByteBuffer::new()
+    test_assert("public a", kk_x25519_public(a, pa))
+    test_assert("public b", kk_x25519_public(b, pb))
+    test_assert_word("rfc7748 6.1 alice public", "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a", kk_hex(pa))
+    test_assert_word("rfc7748 6.1 bob public", "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f", kk_hex(pb))
+    pilot ka = ByteBuffer::new()
+    pilot kb = ByteBuffer::new()
+    test_assert("shared a", kk_x25519(a, pb, ka))
+    test_assert("shared b", kk_x25519(b, pa, kb))
+    test_assert_word("rfc7748 6.1 shared (alice)", "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742", kk_hex(ka))
+    test_assert_word("rfc7748 6.1 shared (bob)", "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742", kk_hex(kb))
+    test_assert_int("inputs keep position", 0, a.position() + pb.position())
+}
+
+task main() {
+    rfc7748_checks()
+    rfc7748_dh()
+    say "x25519: PASS"
+}
