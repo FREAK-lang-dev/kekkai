@@ -682,27 +682,31 @@ def gen_ctr():
     ortho(E, q)
 
     def rk(B, r):
-        # Round keys come from a buffer copy, in order: one read_int each,
-        # one per statement (ark), where a list element would be three
-        # runtime calls (docs/audit L5).
-        return ["kbuf.read_int()"] * 8
+        # Round keys live in locals, loaded once per call: no runtime call
+        # per use. The last round's keys are picked for the key size.
+        if r == "last":
+            return [f"fk{i}" for i in range(8)]
+        return [f"k{8 * r + i}" for i in range(8)]
 
     def loop(body):
-        E.lines.append(f"{ind}kr = 1")
-        E.lines.append(f"{ind}repeat while kr < rounds {{")
-        saved = E.indent
-        E.indent = ind + "    "
-        body(None)
-        E.lines.append(f"{E.indent}kr += 1")
-        E.indent = saved
-        E.lines.append(f"{ind}}}")
-    E.lines.append(f"{ind}kbuf.seek(0)")
+        # Rounds 1 .. 9 always run; 10 .. 11 for AES-192 and -256, 12 .. 13
+        # for AES-256. `rounds` is public (it follows from the key length).
+        for r in range(1, 10):
+            body(r)
+        for lo, hi, need in ((10, 12, 10), (12, 14, 12)):
+            E.lines.append(f"{E.indent}if rounds > {need} {{")
+            saved = E.indent
+            E.indent = saved + "    "
+            for r in range(lo, hi):
+                body(r)
+            E.indent = saved
+            E.lines.append(f"{E.indent}}}")
     encrypt4(E, q, rk, loop)
     ortho(E, q)
     ks = []
     for b in range(4):
         ks += interleave_out(E, q[b], q[b + 4], [f"x{4 * b + i}" for i in range(4)])
-    names = [n for n in E.names if n not in ("kr",)]
+    names = list(E.names)
     out = ["",
            "-- dst gets src[from .. from + n) xor the AES-CTR keystream: block i is",
            "-- E(K, n0 n1 n2 || BE32(counter + i mod 2^32)), the GCM layout of",
@@ -714,13 +718,13 @@ def gen_ctr():
            "    pilot mut s = src",
            "    pilot mut o = dst",
            "    pilot ones = 0 - 1",
-           "    pilot mut kr = 0",
-           "    -- The round keys, copied to a secret buffer for sequential reads.",
-           "    pilot kbuf = kk_secret_buffer(64 * (rounds + 1))",
-           "    repeat while kr < 8 * (rounds + 1) {",
-           "        kbuf.write_int(sk[kb + kr])",
-           "        kr += 1",
-           "    }",
+           "    -- The round keys, in locals for the whole call."]
+    out += [f"    pilot mut k{i} = sk[kb + {i}]" for i in range(80)]
+    out += [f"    pilot mut k{i} = 0" for i in range(80, 112)]
+    out += ["    if rounds > 10 {"] + [f"        k{i} = sk[kb + {i}]" for i in range(80, 96)] + ["    }",
+            "    if rounds > 12 {"] + [f"        k{i} = sk[kb + {i}]" for i in range(96, 112)] + ["    }"]
+    out += [f"    pilot mut fk{i} = sk[kb + 8 * rounds + {i}]" for i in range(8)]
+    out += [
            "    pilot mut cb = 0",
            "    pilot mut ctr = counter",
            "    pilot mut moved = 0"]
@@ -749,7 +753,9 @@ def gen_ctr():
             "    }",
             "    -- Don't leave keystream or state in the locals."]
     out += [f"    {n} = 0" for n in names]
-    out += ["    kk_wipe_bytes(kbuf)", "    kbuf.release()", "    s.seek(0)", "}"]
+    out += [f"    k{i} = 0" for i in range(112)]
+    out += [f"    fk{i} = 0" for i in range(8)]
+    out += ["    s.seek(0)", "}"]
     return out
 
 
