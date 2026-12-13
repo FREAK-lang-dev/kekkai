@@ -164,9 +164,9 @@ pilot KK_SEALER_SIZE = 11
 pilot KK_SEALER_TAG = 0x4B4B4145   -- "KKAE"
 pilot KK_SEALER_END = 0x100000000  -- counters 0 .. 2^32 - 1
 
--- A sealer for a 32-byte key (copied in); an empty list for any other key
--- or a key buffer whose status isn't 0. Stops the process if the OS has no
--- randomness (kk_random_fill fails closed).
+-- A sealer for a 32-byte key (copied in); an empty list for any other key,
+-- a key buffer whose status isn't 0, or a failed kk_random_fill (an OS
+-- failure ends the process: it fails closed).
 task kk_aead_sealer(key: ByteBuffer) -> List<int> {
     pilot st: List<int> = []
     if key.status() != 0 or key.length() != 32 { give back st }
@@ -174,7 +174,12 @@ task kk_aead_sealer(key: ByteBuffer) -> List<int> {
     for each w in kw { st.push(w) }
     kk_wipe_list(kw)
     pilot mut r = ByteBuffer::with_capacity(8)
-    kk_random_fill(r, 8)
+    if not kk_random_fill(r, 8) {
+        r.release()
+        kk_wipe_list(st)
+        pilot none: List<int> = []
+        give back none
+    }
     r.seek(0)
     st.push(r.read_int())
     r.release()

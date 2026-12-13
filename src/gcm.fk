@@ -278,13 +278,18 @@ task kk_aes_gcm_open(key: ByteBuffer, nonce: ByteBuffer, aad: ByteBuffer, sealed
 -- ---- Sealers ------------------------------------------------------------------
 
 -- A sealer for a 16-, 24- or 32-byte key (its schedule is kept); an empty
--- list for any other key or a key buffer whose status isn't 0. Stops the
--- process if the OS has no randomness (kk_random_fill fails closed).
+-- list for any other key, a key buffer whose status isn't 0, or a failed
+-- kk_random_fill (an OS failure ends the process: it fails closed).
 task kk_aes_gcm_sealer(key: ByteBuffer) -> List<int> {
     pilot ctx = kk_gcm_context(key)
     if ctx.length() == 0 { give back ctx }
     pilot mut r = ByteBuffer::with_capacity(8)
-    kk_random_fill(r, 8)
+    if not kk_random_fill(r, 8) {
+        r.release()
+        kk_wipe_list(ctx)
+        pilot none: List<int> = []
+        give back none
+    }
     r.seek(0)
     ctx[4] = r.read_int()
     r.release()
