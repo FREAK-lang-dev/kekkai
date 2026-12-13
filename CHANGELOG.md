@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased (performance)
+
+- Needs a FREAK compiler from Freak-lang main on or after 2026-12-13
+  (runtime API 11): wrapping and logical integer operations (#469),
+  `ByteBuffer.byte_at` (#470), full-width hex literals (#471).
+- `aesblock` / `gcm`: GHASH is BearSSL's `ghash_ctmul64` (carry-less
+  products from `wrapping_mul` of operands with holes) and runs over whole
+  blocks in one call (`kk_ghash_blocks`); the CTR loop keeps the round keys
+  in locals, rounds unrolled by key size. AES-GCM over 16 KiB: 2.2x fewer
+  instructions.
+- `blake2block` / `argon2`: BLAKE2b and fBlaMka use `wrapping_add`,
+  `wrapping_mul` and `rotate_right` instead of split 62-bit adds; Argon2's
+  G is generated whole (`kk_argon2_g`, `kk_argon2_gx`) with the block in
+  locals, and memory starts from `List::filled`. Argon2id: 2.8x fewer
+  instructions. The ct-shape gate now covers BLAKE2b and G.
+- `sha2block`: SHA-512 uses `wrapping_add`, `rotate_right`, `shr_logical`
+  and 64-bit constants instead of 32-bit halves: 1.75x fewer instructions.
+- `keccak`, `chachablock`, `core`: rotations and logical shifts are the
+  new intrinsics (`kk_lsr`, `kk_rotl` keep their names), ChaCha sums are
+  `wrapping_add`, `kk_ct_bytes_equal` reads with `byte_at`, `kk_zeros`
+  is `List::filled`.
+
 ## Unreleased (Slice 3, part 2)
 
 - `aesblock` / `gcm`: AES-128/192/256-GCM (FIPS 197, SP 800-38D) on a
