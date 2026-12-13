@@ -136,16 +136,22 @@ Slice 3 exit item; not a measurement):
   ct-shape gate checks `kk_aes_sub_word` (transposition + S-box) and
   `kk_aes_round_key`; the CTR loop around the same generated rounds
   branches on public lengths only.
-- **GHASH** has no table: `kk_ghash_mul` is SP 800-38D Algorithm 1
-  unrolled, with "if x_i = 1" and "if LSB(V) = 1" turned into masks; the
-  ct-shape gate checks it. Round keys and H live in a list (no wipe
-  guarantee, Freak-lang #463) and a wiped buffer copy during CTR.
+- **GHASH** has no table and no data-dependent branch: `kk_ghash_mul` is
+  BearSSL's `ghash_ctmul64`, carry-less products built from integer
+  `wrapping_mul`s of operands with holes (every fourth bit), so the
+  carries land in the holes and are masked off. This is constant-time
+  where the 64 x 64-bit multiply is (x86-64, ARMv8; not some older 32-bit
+  cores). The ct-shape gate checks it. Round keys and H live in a list
+  (no wipe guarantee, Freak-lang #463); during CTR the round keys are
+  loaded into locals and zeroed at the end.
   **`kk_aes_gcm_open`** checks the tag in constant time before it decrypts.
 
-- **Argon2id** (`blake2block` generated, `argon2`): BLAKE2b and the
-  permutation are split 64-bit adds, one bounded multiply, xors and
-  rotations on locals, with no data-dependent branch or index; the Python
-  model in the generator raises on any add or multiply that would trap.
+- **Argon2id** (`blake2block` generated, `argon2`): BLAKE2b and Argon2's
+  G are `wrapping_add`, one `wrapping_mul` (fBlaMka's 32 x 32-bit
+  product), xors and `rotate_right` on locals, with no data-dependent
+  branch or index; G holds the whole 1024-byte block in locals. The
+  ct-shape gate checks `kk_blake2b_compress`, `kk_argon2_g` and
+  `kk_argon2_gx`.
   By design (RFC 9106 §3.4.1.3), only the first half of the first pass
   chooses reference blocks independently of the password; after that the
   memory index depends on memory contents, which a cache-timing observer
