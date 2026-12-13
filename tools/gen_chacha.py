@@ -33,7 +33,7 @@ def rotl(x, n):
 def quarter(emit, ind, a, b, c, d):
     """§2.1: a += b; d ^= a; d <<<= 16; c += d; b ^= c; b <<<= 12; ... 8, 7."""
     for (x, y, z, n) in ((a, b, d, 16), (c, d, b, 12), (a, b, d, 8), (c, d, b, 7)):
-        emit(f"{ind}x{x} = (x{x} + x{y}) & {M32}")
+        emit(f"{ind}x{x} = x{x}.wrapping_add(x{y}) & {M32}")
         emit(f"{ind}t = x{z} ^ x{x}")
         emit(f"{ind}x{z} = {rotl('t', n)}")
 
@@ -82,13 +82,13 @@ def generate():
     emit("        }")
     emit("        -- Add the input state back (§2.3 step 3).")
     for i, c in enumerate(CONSTANTS):
-        emit(f"        x{i} = (x{i} + 0x{c:08X}) & {M32}")
+        emit(f"        x{i} = x{i}.wrapping_add(0x{c:08X}) & {M32}")
     for i in range(8):
-        emit(f"        x{4 + i} = (x{4 + i} + k{i}) & {M32}")
-    emit(f"        x12 = (x12 + ctr) & {M32}")
-    emit(f"        x13 = (x13 + n0) & {M32}")
-    emit(f"        x14 = (x14 + n1) & {M32}")
-    emit(f"        x15 = (x15 + n2) & {M32}")
+        emit(f"        x{4 + i} = x{4 + i}.wrapping_add(k{i}) & {M32}")
+    emit(f"        x12 = x12.wrapping_add(ctr) & {M32}")
+    emit(f"        x13 = x13.wrapping_add(n0) & {M32}")
+    emit(f"        x14 = x14.wrapping_add(n1) & {M32}")
+    emit(f"        x15 = x15.wrapping_add(n2) & {M32}")
     emit("        if n - done_bytes >= 64 {")
     for i in range(8):
         emit(f"            o.write_int(s.read_int() ^ (x{2 * i} | (x{2 * i + 1} << 32)))")
