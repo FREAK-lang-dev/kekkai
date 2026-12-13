@@ -143,7 +143,47 @@ task tampering() -> void {
     test_assert("other key refused", not kk_ed25519_verify(pk, m, sg))
 }
 
+-- Every case: <seed> <public> <msg> <sig> <bad msg> <bad sig>, from
+-- qual/ref/differential.py: the same public key and signature, the
+-- signature verifies, the changed pair (one bit flipped) is refused.
+task differential_checks(path: word) -> int {
+    pilot text = fs::read(path)
+    test_assert("vector file read: " + path, text.byte_length() > 0)
+    pilot mut count = 0
+    for each line in text.split("\n") {
+        if line == "" { continue }
+        pilot f = line.split(" ")
+        test_assert_int("vector fields", 6, f.length())
+        pilot seed = unhex(f[0])
+        pilot m = unhex(f[2])
+        pilot pk = ByteBuffer::new()
+        pilot sig = ByteBuffer::new()
+        test_assert("public", kk_ed25519_public(seed, pk))
+        test_assert_word("differential public " + f[0], f[1], kk_hex(pk))
+        test_assert("sign", kk_ed25519_sign(seed, m, sig))
+        test_assert_word("differential signature " + f[0], f[3], kk_hex(sig))
+        test_assert("differential verifies " + f[0], kk_ed25519_verify(pk, m, sig))
+        pilot bm = unhex(f[4])
+        pilot bs = unhex(f[5])
+        test_assert("differential changed pair refused " + f[0], not kk_ed25519_verify(pk, bm, bs))
+        seed.release()
+        m.release()
+        pk.release()
+        sig.release()
+        bm.release()
+        bs.release()
+        count += 1
+    }
+    give back count
+}
+
 task main() {
+    pilot diff_file = process::env("KEKKAI_ED25519_FILE")
+    if diff_file != "" {
+        pilot cases = differential_checks(diff_file)
+        say "kekkai ed25519 differential: " + cases.to_word() + " cases agree"
+        give back
+    }
     rfc8032_checks()
     tampering()
     test_assert_int("wycheproof ed25519 cases", 210, wycheproof_checks("vectors/ed25519-wycheproof.txt"))

@@ -137,6 +137,13 @@ task refusals() -> void {
 }
 
 task main() {
+    -- qual/ref/differential.py points this at its own randomized file.
+    pilot diff_file = process::env("KEKKAI_X25519_FILE")
+    if diff_file != "" {
+        pilot cases = wycheproof_checks(diff_file)
+        say "kekkai x25519 differential: " + cases.to_word() + " cases agree"
+        give back
+    }
     rfc7748_checks()
     rfc7748_dh()
     refusals()
