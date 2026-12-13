@@ -25,6 +25,11 @@ trusting for this):
   vectors/fips203-encap.txt  <set> <ek> <m> <c> <k>
   vectors/fips203-decap.txt  <set> <dk> <c> <k>
   vectors/fips203-check.txt  <set> <ek|dk> <key_hex> <1 valid / 0 invalid>
+  vectors/x25519-wycheproof.txt
+                             <private> <public> <shared> <valid|acceptable|invalid> <flags,>
+  vectors/ed25519-wycheproof.txt
+                             <public> <msg> <sig> <valid|acceptable|invalid> <flags,>
+                             (empty fields are -)
 
 Bit-oriented cases (message or output not a whole number of bytes) are
 outside Kekkai's byte API; they are counted and reported, never silently
@@ -83,6 +88,12 @@ WYCHEPROOF_PINS = {
     "pbkdf2_hmacsha512_test": "6a764a448b7a283478340d58f5dc20455524e8589a935fb0d66fb851e997b1c8",
     "chacha20_poly1305_test": "fe61d25f90e1bde4461d00eafe61049e5f29bd999f36b766df9cda90906ad53d",
     "aes_gcm_test": "985e5ecc172e181eaf49e89508b9470dcf478002eb7e8559c707eb42dc97dfe7",
+}
+# Slice 4 curves: kept apart from WYCHEPROOF_PINS because their results
+# include "acceptable", which the Slice 3 converter refuses.
+WYCHEPROOF_CURVE_PINS = {
+    "x25519_test": "35c3f5231cf25cc640b524d403461deee9e49441d5d915a3a25b2c8ff5adbe7d",
+    "ed25519_test": "ea80ffebac085e21cb9d3e903e7fa2b448d96702da5b31f061d0b83b430b74b3",
 }
 HASH_NAMES = {"SHA3-224": "sha3-224", "SHA3-256": "sha3-256", "SHA3-384": "sha3-384",
               "SHA3-512": "sha3-512", "SHAKE-128": "shake128", "SHAKE-256": "shake256"}
@@ -171,15 +182,16 @@ def fips198(local, report):
     (ROOT / "vectors" / "fips198-acvp.txt").write_text("\n".join(lines) + "\n", encoding="ascii")
 
 
-def load_wycheproof(name, local):
+def load_wycheproof(name, local, pins=None):
+    pins = pins or WYCHEPROOF_PINS
     if local:
         data = (Path(local) / f"{name}.json").read_bytes()
     else:
         with urllib.request.urlopen(f"{WYCHEPROOF_BASE}/{name}.json", timeout=120) as r:
             data = r.read()
     digest = hashlib.sha256(data).hexdigest()
-    if digest != WYCHEPROOF_PINS[name]:
-        sys.exit(f"{name}: SHA-256 {digest} does not match the pin {WYCHEPROOF_PINS[name]}; refusing it")
+    if digest != pins[name]:
+        sys.exit(f"{name}: SHA-256 {digest} does not match the pin {pins[name]}; refusing it")
     return json.loads(data)
 
 
@@ -223,6 +235,29 @@ def wycheproof(local, report):
                   f"{len(pbkdf)} PBKDF2 cases, {len(aead)} ChaCha20-Poly1305 cases, "
                   f"{len(gcm)} AES-GCM cases ({gcm_other} with other nonce or tag sizes not in the file)")
     return pbkdf
+
+
+def curves(local, report):
+    def f(h):
+        return h.lower() or "-"
+    x = []
+    doc = load_wycheproof("x25519_test", local, WYCHEPROOF_CURVE_PINS)
+    for g in doc["testGroups"]:
+        assert g["curve"] == "curve25519", g["curve"]
+        for t in g["tests"]:
+            x.append(f"{f(t['private'])} {f(t['public'])} {f(t['shared'])} {t['result']} "
+                     f"{','.join(t['flags']) or '-'}")
+    ed = []
+    doc = load_wycheproof("ed25519_test", local, WYCHEPROOF_CURVE_PINS)
+    for g in doc["testGroups"]:
+        pk = g["publicKey"]
+        assert pk["curve"] == "edwards25519", pk["curve"]
+        for t in g["tests"]:
+            ed.append(f"{f(pk['pk'])} {f(t['msg'])} {f(t['sig'])} {t['result']} "
+                      f"{','.join(t['flags']) or '-'}")
+    (ROOT / "vectors" / "x25519-wycheproof.txt").write_text("\n".join(x) + "\n", encoding="ascii")
+    (ROOT / "vectors" / "ed25519-wycheproof.txt").write_text("\n".join(ed) + "\n", encoding="ascii")
+    report.append(f"Wycheproof curves: {len(x)} X25519 cases, {len(ed)} Ed25519 cases")
 
 
 def pbkdf(local, report, wycheproof_rows):
@@ -309,6 +344,7 @@ def main():
     pbkdf(args.local, report, wycheproof(args.wycheproof, report))
     aes(args.local, report)
     fips203(args.local, report)
+    curves(args.wycheproof, report)
     print("\n".join(report))
 
 
