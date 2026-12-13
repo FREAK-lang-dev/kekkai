@@ -8,8 +8,8 @@
 --   kk_aes_gcm_open(key, nonce, aad, sealed, out) -> bool
 --       checks the tag first; only then appends the plaintext
 -- A sealer (nonces handled, SP 800-38D §8.2.1 deterministic construction:
--- a 4-byte random fixed field, then a 64-bit invocation counter, never
--- reused, refused when used up):
+-- an 8-byte random fixed field, then a 32-bit little-endian invocation
+-- counter, never reused, refused after 2^32 messages: rotate keys before):
 --   pilot s = kk_aes_gcm_sealer(key)          the key schedule is kept
 --   kk_aes_gcm_seal_next(s, aad, plaintext, out) -> bool
 --       appends nonce (12 bytes) || ciphertext || tag
