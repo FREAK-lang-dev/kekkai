@@ -9,7 +9,7 @@ matrix, plus the checks that can't run inside a FREAK test:
 * entropy   tests/entropy_test.fk run with the OS generator forced to fail
             (qual/entropy/*.c through LD_PRELOAD) must stop between BEFORE
             and AFTER. Linux only.
-* ct-shape  the branch-free helpers (kekkai::core, mlkem, aesblock; see
+* ct-shape  the branch-free helpers (kekkai::core, mlkem, aesblock, blake2block; see
             BRANCH_FREE) are disassembled from each
             config's binary; the only conditional branches allowed are the
             overflow-trap edges the checked arithmetic adds (a jump to a
@@ -64,6 +64,9 @@ BRANCH_FREE = {
     # bitslicing, and the unrolled GHASH multiply. The CTR loop around the
     # same generated circuit loops on public lengths, so it isn't listed.
     "aesblock": ("gcm", ("kk_aes_sub_word", "kk_aes_round_key", "kk_ghash_mul")),
+    # BLAKE2b compression and Argon2's G, generated whole (the list reads
+    # and writes are at public offsets).
+    "blake2block": ("argon2", ("kk_blake2b_compress", "kk_argon2_g", "kk_argon2_gx")),
 }
 # An x86 conditional jump: mnemonic and target address.
 X86_JCC = re.compile(r"^\s*[0-9a-f]+:\s+(j(?!mp\b)[a-z]+)\s+([0-9a-f]+)\b")
@@ -312,8 +315,29 @@ def reaches_trap(body, by_address, target):
     return False
 
 
+# A list parameter is retained on entry and released on exit; the exit
+# tests the handle (a public value: which list, never what it holds) for
+# null before the release call.
+RELEASE_CALL = re.compile(r"\b(call|jmp)\b.*<freak_v3_array_release>")
+HANDLE_TEST = re.compile(r"^\s*[0-9a-f]+:\s+test\s+(%\w+),\1\s*$")
+RELEASE_WINDOW = 10
+
+
+def is_handle_release_edge(body, by_address, index, target):
+    """A je/jne right after `test %r,%r` with the array-release call on one
+    side within RELEASE_WINDOW instructions."""
+    if index == 0 or not HANDLE_TEST.match(body[index - 1]):
+        return False
+    sides = [index + 1]
+    if target in by_address:
+        sides.append(by_address[target])
+    return any(RELEASE_CALL.search(line)
+               for start in sides for line in body[start:start + RELEASE_WINDOW])
+
+
 def classify_branches(body):
-    """Conditional jumps of one function: (overflow-trap edges, others)."""
+    """Conditional jumps of one function: (overflow-trap edges, others).
+    Handle-release edges (is_handle_release_edge) count as neither."""
     by_address = {}
     for index, line in enumerate(body):
         m = re.match(r"^\s*([0-9a-f]+):", line)
@@ -323,6 +347,8 @@ def classify_branches(body):
     for index, line in enumerate(body):
         m = X86_JCC.match(line)
         if not m:
+            continue
+        if m.group(1) in ("je", "jne") and is_handle_release_edge(body, by_address, index, m.group(2)):
             continue
         hit = reaches_trap(body, by_address, m.group(2))
         if not hit and m.group(1) == "jno":
