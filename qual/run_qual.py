@@ -317,22 +317,66 @@ def reaches_trap(body, by_address, target):
 
 # A list parameter is retained on entry and released on exit; the exit
 # tests the handle (a public value: which list, never what it holds) for
-# null before the release call.
-RELEASE_CALL = re.compile(r"\b(call|jmp)\b.*<freak_v3_array_release>")
+# null before the release call. Only that exact shape is exempt:
+#   test %R,%R ; je SKIP ; mov %R,%rdi ; <epilogue> ; call/jmp release
+# (or jne to the release side), where <epilogue> is only stack-pointer
+# adds and pops, and the skip side doesn't release within the window.
+RELEASE_CALL = re.compile(r"^\s*[0-9a-f]+:\s+(call|jmp)\s+[0-9a-f]+\s+<freak_v3_array_release>\s*$")
 HANDLE_TEST = re.compile(r"^\s*[0-9a-f]+:\s+test\s+(%\w+),\1\s*$")
+EPILOGUE = re.compile(r"^\s*[0-9a-f]+:\s+(pop\s+%\w+|add\s+\$0x[0-9a-f]+,%rsp)\s*$")
 RELEASE_WINDOW = 10
 
 
-def is_handle_release_edge(body, by_address, index, target):
-    """A je/jne right after `test %r,%r` with the array-release call on one
-    side within RELEASE_WINDOW instructions."""
-    if index == 0 or not HANDLE_TEST.match(body[index - 1]):
+def releases_handle(body, start, reg):
+    """body[start] is `mov reg,%rdi`, then only epilogue instructions, then
+    the array-release call or tail jump, within RELEASE_WINDOW lines."""
+    if start >= len(body) or not re.match(rf"^\s*[0-9a-f]+:\s+mov\s+{re.escape(reg)},%rdi\s*$", body[start]):
         return False
-    sides = [index + 1]
-    if target in by_address:
-        sides.append(by_address[target])
-    return any(RELEASE_CALL.search(line)
-               for start in sides for line in body[start:start + RELEASE_WINDOW])
+    for line in body[start + 1:start + RELEASE_WINDOW]:
+        if RELEASE_CALL.match(line):
+            return True
+        if not EPILOGUE.match(line):
+            return False
+    return False
+
+
+def is_handle_release_edge(body, by_address, index, target):
+    """A je/jne right after `test %R,%R` whose release side passes exactly %R
+    to the array release (releases_handle) and whose other side doesn't
+    release within the window."""
+    m = HANDLE_TEST.match(body[index - 1]) if index > 0 else None
+    if m is None or target not in by_address:
+        return False
+    jcc = X86_JCC.match(body[index]).group(1)
+    taken, fall = by_address[target], index + 1
+    release_side, skip_side = (fall, taken) if jcc == "je" else (taken, fall)
+    if not releases_handle(body, release_side, m.group(1)):
+        return False
+    return not any(RELEASE_CALL.match(line) for line in body[skip_side:skip_side + RELEASE_WINDOW])
+
+
+def self_check_branch_classifier():
+    """The exemption must take the C backend's handle-release exit and
+    nothing that only looks like it."""
+    def body(*lines):
+        return [f"   {0x100 + 4 * k:x}:\t{text}" for k, text in enumerate(lines)]
+    release = "jmp    9000 <freak_v3_array_release>"
+    good = body("test   %rbx,%rbx", "je     118", "mov    %rbx,%rdi", "add    $0x18,%rsp",
+                "pop    %rbx", release, "pop    %rbx", "ret")
+    assert classify_branches(good) == ([], []), "handle-release exit must be exempt"
+    # CodeRabbit's counterexample: the tested scalar isn't the released handle.
+    other_reg = body("test   %eax,%eax", "je     108", "xor    %edx,%edx", "mov    %rbx,%rdi",
+                     "call   9000 <freak_v3_array_release>", "ret")
+    assert classify_branches(other_reg)[1] == ["je"], "a different tested register must count"
+    wrong_reg = body("test   %rcx,%rcx", "je     118", "mov    %rbx,%rdi", "add    $0x18,%rsp",
+                     "pop    %rbx", release, "pop    %rbx", "ret")
+    assert classify_branches(wrong_reg)[1] == ["je"], "the released handle must be the tested one"
+    work = body("test   %rbx,%rbx", "je     118", "mov    %rbx,%rdi", "xor    %rax,%r12",
+                "pop    %rbx", release, "pop    %rbx", "ret")
+    assert classify_branches(work)[1] == ["je"], "only epilogue instructions may sit before the release"
+    both = body("test   %rbx,%rbx", "je     110", "mov    %rbx,%rdi", release,
+                "mov    %rbx,%rdi", release)
+    assert classify_branches(both)[1] == ["je"], "the skip side must not release"
 
 
 def classify_branches(body):
@@ -446,6 +490,7 @@ def main():
     ap.add_argument("--allow-untestable", action="store_true")
     ap.add_argument("--out", help="report directory (default qual/out/<stamp>)")
     args = ap.parse_args()
+    self_check_branch_classifier()
     args.freak = str(Path(args.freak).resolve())
     # These switch the hash, MAC, KDF and mlkem tests into differential mode
     # (qual/ref/differential.py sets them on purpose). Inherited here they
