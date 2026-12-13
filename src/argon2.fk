@@ -27,7 +27,7 @@
 -- (kekkai::blake2block).
 -- ===================================================================
 
-use self::blake2block::{kk_blake2b_init, kk_blake2b_compress, kk_argon2_rows, kk_argon2_cols}
+use self::blake2block::{kk_blake2b_init, kk_blake2b_compress, kk_argon2_g, kk_argon2_gx}
 use self::core::{kk_wipe_list, kk_wipe_bytes, kk_secret_buffer, kk_same_buffer, kk_room_for}
 
 pilot KK_ARGON2_MAX_T = 16777216
@@ -128,38 +128,9 @@ task kk_argon2_hprime(n: int, x: ByteBuffer, out: ByteBuffer) -> void {
     inp.release()
 }
 
--- floor(a * b / 2^32) for 0 <= a, b < 2^32 with every product below 2^48.
+-- floor(a * b / 2^32) for 0 <= a, b < 2^32 (the product is below 2^64).
 task kk_argon2_mulhi32(a: int, b: int) -> int {
-    pilot lo = (a & 0xFFFF) * b
-    pilot hi = (a >> 16) * b
-    give back (hi >> 16) + ((lo + ((hi & 0xFFFF) << 16)) >> 32)
-}
-
--- G of §3.5: mem[dst ..] gets G(mem[x ..], mem[y ..]), xored into the old
--- block when keep (passes after the first, version 0x13). r and rr are
--- 128-entry scratch lists. dst may equal x or y.
-task kk_argon2_g(mem: List<int>, x: int, y: int, dst: int, keep: bool, r: List<int>, rr: List<int>) -> void {
-    pilot mut i = 0
-    repeat 128 times {
-        pilot w = mem[x + i] ^ mem[y + i]
-        r[i] = w
-        rr[i] = w
-        i += 1
-    }
-    kk_argon2_rows(r, 0)
-    kk_argon2_cols(r, 0)
-    i = 0
-    if keep {
-        repeat 128 times {
-            mem[dst + i] = mem[dst + i] ^ r[i] ^ rr[i]
-            i += 1
-        }
-    } else {
-        repeat 128 times {
-            mem[dst + i] = r[i] ^ rr[i]
-            i += 1
-        }
-    }
+    give back a.wrapping_mul(b).shr_logical(32)
 }
 
 -- The 1024-byte value in buf (little-endian words) into mem[at ..].
@@ -243,15 +214,9 @@ task kk_argon2id(password: ByteBuffer, salt: ByteBuffer, secret: ByteBuffer, ad:
     kk_wipe_bytes(h0)
     h0.release()
     seed.release()
-    -- Scratch for G, and the address-block lists of §3.4.1.2:
-    -- ab[0 ..] zero block, ab[128 ..] input Z, ab[256 ..] the addresses.
-    pilot r: List<int> = []
-    pilot rr: List<int> = []
+    -- The address-block list of §3.4.1.2: ab[0 ..] zero block, ab[128 ..]
+    -- input Z, ab[256 ..] the addresses.
     pilot ab: List<int> = []
-    repeat 128 times {
-        r.push(0)
-        rr.push(0)
-    }
     repeat 384 times { ab.push(0) }
     pilot mut pass = 0
     repeat while pass < t {
@@ -278,15 +243,15 @@ task kk_argon2id(password: ByteBuffer, salt: ByteBuffer, secret: ByteBuffer, ad:
                             ab[132] = t
                             ab[133] = KK_ARGON2_ID
                             ab[134] = counter
-                            kk_argon2_g(ab, 0, 128, 256, false, r, rr)
-                            kk_argon2_g(ab, 0, 256, 256, false, r, rr)
+                            kk_argon2_g(ab, 0, 128, 256)
+                            kk_argon2_g(ab, 0, 256, 256)
                         }
                         pr = ab[256 + (i & 127)]
                     } else {
                         pr = mem[(lane * q + prev) * 128]
                     }
                     pilot j1 = pr & 0xFFFFFFFF
-                    pilot j2 = (pr >> 32) & 0xFFFFFFFF
+                    pilot j2 = pr.shr_logical(32)
                     pilot mut ref_lane = j2 % lanes
                     if pass == 0 and s == 0 { ref_lane = lane }
                     pilot same = ref_lane == lane
@@ -313,7 +278,11 @@ task kk_argon2id(password: ByteBuffer, salt: ByteBuffer, secret: ByteBuffer, ad:
                     if pass > 0 and s < 3 { begin = (s + 1) * sl }
                     pilot mut refc = begin + rel
                     if refc >= q { refc -= q }
-                    kk_argon2_g(mem, (lane * q + prev) * 128, (ref_lane * q + refc) * 128, (lane * q + col) * 128, pass > 0, r, rr)
+                    if pass > 0 {
+                        kk_argon2_gx(mem, (lane * q + prev) * 128, (ref_lane * q + refc) * 128, (lane * q + col) * 128)
+                    } else {
+                        kk_argon2_g(mem, (lane * q + prev) * 128, (ref_lane * q + refc) * 128, (lane * q + col) * 128)
+                    }
                     i += 1
                 }
                 lane += 1
@@ -341,8 +310,6 @@ task kk_argon2id(password: ByteBuffer, salt: ByteBuffer, secret: ByteBuffer, ad:
     kk_wipe_bytes(blk)
     blk.release()
     kk_wipe_list(mem)
-    kk_wipe_list(r)
-    kk_wipe_list(rr)
     kk_wipe_list(ab)
     give back out.status() == 0
 }
