@@ -78,6 +78,9 @@ def reference_numbers():
             lambda: Argon2id(salt=msg, length=32, iterations=3, lanes=4, memory_cost=65536).derive(key), 1)}
     except ImportError:
         pass
+    except Exception as e:  # UnsupportedAlgorithm: the OpenSSL build has no Argon2id
+        if type(e).__name__ != "UnsupportedAlgorithm":
+            raise
     refs["pbkdf2-sha256/iteration"] = {"hashlib (OpenSSL)": timed(
         lambda: hashlib.pbkdf2_hmac("sha256", key, msg, 100000, 32), 1) / 100000}
     try:
