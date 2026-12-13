@@ -28,7 +28,7 @@
 -- ===================================================================
 
 use self::blake2block::{kk_blake2b_init, kk_blake2b_compress, kk_argon2_g, kk_argon2_gx}
-use self::core::{kk_wipe_list, kk_wipe_bytes, kk_secret_buffer, kk_same_buffer, kk_room_for}
+use self::core::{kk_zeros, kk_wipe_list, kk_wipe_bytes, kk_secret_buffer, kk_same_buffer, kk_room_for}
 
 pilot KK_ARGON2_MAX_T = 16777216
 pilot KK_ARGON2_MAX_KIB = 4194304
@@ -189,9 +189,7 @@ task kk_argon2id(password: ByteBuffer, salt: ByteBuffer, secret: ByteBuffer, ad:
     pilot mp = 4 * lanes * (m / (4 * lanes))
     pilot q = mp / lanes
     pilot sl = q / 4
-    pilot mem: List<int> = []
-    mem.reserve(mp * 128)
-    repeat mp * 128 times { mem.push(0) }
+    pilot mem = kk_zeros(mp * 128)
     pilot blk = kk_secret_buffer(1024)
     pilot seed = kk_secret_buffer(72)
     pilot mut lane = 0
@@ -216,8 +214,7 @@ task kk_argon2id(password: ByteBuffer, salt: ByteBuffer, secret: ByteBuffer, ad:
     seed.release()
     -- The address-block list of §3.4.1.2: ab[0 ..] zero block, ab[128 ..]
     -- input Z, ab[256 ..] the addresses.
-    pilot ab: List<int> = []
-    repeat 384 times { ab.push(0) }
+    pilot ab = kk_zeros(384)
     pilot mut pass = 0
     repeat while pass < t {
         pilot mut s = 0
