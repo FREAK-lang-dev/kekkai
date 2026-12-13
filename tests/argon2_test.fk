@@ -190,6 +190,7 @@ task vector_checks(path: word) -> int {
         ad.release()
         count += 1
     }
+    test_assert("vector file has at least one case: " + path, count > 0)
     give back count
 }
 

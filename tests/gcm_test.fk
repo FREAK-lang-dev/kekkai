@@ -143,6 +143,7 @@ task gcm_vectors(path: word, label: word) -> int {
         opened.release()
         count += 1
     }
+    test_assert("vector file has at least one case: " + path, count > 0)
     give back count
 }
 
