@@ -1,10 +1,14 @@
--- The ML-KEM example of README.md, with the import spelled for code inside
--- the package and the printed answer asserted. Keep the two in step.
+-- The ML-KEM, HMAC/HKDF and sealer examples of README.md, with the imports spelled
+-- for code inside the package and the printed answers asserted. Keep them
+-- in step.
 use std::test::{test_assert}
 use self::mlkem::{kk_mlkem_keygen, kk_mlkem_encaps, kk_mlkem_decaps}
-use self::core::{kk_secret_buffer, kk_wipe_bytes, kk_ct_bytes_equal}
+use self::core::{kk_secret_buffer, kk_wipe_bytes, kk_ct_bytes_equal, kk_hex}
+use self::hmac::{kk_hmac_sha256, kk_hmac_verify}
+use self::hkdf::{kk_hkdf}
+use self::aead::{kk_aead_sealer, kk_aead_seal_next, kk_aead_open_sealed, kk_aead_sealer_wipe}
 
-task main() {
+task mlkem_example() -> void {
     -- Alice: a key pair. dk is secret.
     pilot ek = ByteBuffer::new()
     pilot dk = kk_secret_buffer(2400)
@@ -30,4 +34,56 @@ task main() {
     kk_wipe_bytes(dk)
     kk_wipe_bytes(bob_key)
     kk_wipe_bytes(alice_key)
+}
+
+task mac_example() -> void {
+    pilot key = kk_secret_buffer(32)
+    -- ... fill key ... (here: 32 bytes 0x0b)
+    repeat 32 times { key.write_byte(11) }
+    pilot msg = ByteBuffer::new()
+    msg.write_word("attack at dawn")
+    pilot tag = ByteBuffer::new()
+    kk_hmac_sha256(key, msg, tag)
+    say kk_hmac_verify(256, key, msg, tag).to_word()   -- true; a changed bit: false
+    test_assert("README example: tag verifies", kk_hmac_verify(256, key, msg, tag))
+
+    -- 32 bytes of key material for "my-protocol v1" from a shared secret.
+    pilot salt = ByteBuffer::new()
+    pilot info = ByteBuffer::new()
+    info.write_word("my-protocol v1")
+    pilot okm = kk_secret_buffer(32)
+    test_assert("README example: hkdf", kk_hkdf(256, salt, key, info, 32, okm))
+    test_assert("README example: 32 bytes", okm.length() == 32)
+    kk_wipe_bytes(okm)
+    kk_wipe_bytes(key)
+}
+
+-- key: 32 secret bytes shared by both sides (from ML-KEM + HKDF, say).
+task send(sealer: List<int>, text: word) -> ByteBuffer {
+    pilot aad = ByteBuffer::new()
+    pilot msg = ByteBuffer::new()
+    msg.write_word(text)
+    pilot out = ByteBuffer::new()
+    kk_aead_seal_next(sealer, aad, msg, out)   -- nonce || ciphertext || tag
+    give back out
+}
+
+task sealer_example() -> void {
+    pilot key = kk_secret_buffer(32)
+    repeat 32 times { key.write_byte(7) }
+    pilot s = kk_aead_sealer(key)
+    pilot message = send(s, "hello")
+    pilot aad = ByteBuffer::new()
+    pilot plain = kk_secret_buffer(5)
+    test_assert("README example: opens", kk_aead_open_sealed(key, aad, message, plain))
+    test_assert("README example: hello", kk_hex(plain) == "68656c6c6f")
+    kk_aead_sealer_wipe(s)
+    kk_wipe_bytes(plain)
+    kk_wipe_bytes(key)
+}
+
+task main() {
+    mlkem_example()
+    mac_example()
+    sealer_example()
 }

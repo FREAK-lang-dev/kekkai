@@ -7,6 +7,19 @@ fips202  Random messages and output lengths, hashed by two independent
          The references must agree with each other first: a disagreement is
          reported as such and investigated against FIPS 202, never settled
          by majority vote.
+sha2     Random messages, keys, salts, infos and lengths for SHA-224/256/
+         384/512, HMAC-SHA-2, HKDF-SHA-2 and PBKDF2-HMAC-SHA-2. References: CPython hashlib /
+         hmac (OpenSSL) and PyCryptodome (its own C SHA-2) for the hashes
+         and MACs; pyca/cryptography (OpenSSL / AWS-LC) and PyCryptodome
+         for HKDF. They must agree first, as for fips202. Kekkai checks the
+         cases through tests/sha2_test.fk, hmac_test.fk and hkdf_test.fk
+         (KEKKAI_FIPS180_FILE, KEKKAI_FIPS198_FILE, KEKKAI_HKDF_FILE), and
+         PBKDF2 from hashlib.pbkdf2_hmac and PyCryptodome through
+         tests/pbkdf2_test.fk (KEKKAI_PBKDF2_FILE).
+aead     Random keys, nonces, aad and messages (lengths around the 16- and
+         64-byte blocks) sealed by pyca/cryptography (OpenSSL) and
+         PyCryptodome; Kekkai opens and re-seals every case and refuses a
+         changed tag for every case (tests/aead_test.fk, KEKKAI_AEAD_FILE).
 mlkem    Random d, z, m per case for ML-KEM-512/768/1024. Expected answers
          come from kyber-py (pure Python, written from FIPS 203) and are
          cross-checked against pyca/cryptography (OpenSSL / AWS-LC) where it
@@ -23,6 +36,8 @@ The seed is printed and recorded so any run can be replayed:
     python3 -I qual/ref/differential.py fips202 --freak /path/to/freak --cases 2000
     python3 -I qual/ref/differential.py fips202 --freak ... --seed 1234 --backend c --opt 3
     python3 -I qual/ref/differential.py mlkem --freak /path/to/freak --cases 300
+    python3 -I qual/ref/differential.py sha2 --freak /path/to/freak --cases 1200
+    python3 -I qual/ref/differential.py aead --freak /path/to/freak --cases 600
 """
 import argparse
 import hashlib
@@ -106,6 +121,169 @@ def fips202(args):
         p = subprocess.run([str(exe)], cwd=ROOT, capture_output=True, text=True,
                            env=dict(os.environ, KEKKAI_FIPS202_FILE=str(vec)))
     want = f"kekkai sha3 differential: {len(lines)} cases agree"
+    report["kekkai_exit"] = p.returncode
+    report["kekkai_output"] = (p.stdout + p.stderr)[-2000:]
+    report["verdict"] = "PASS" if p.returncode == 0 and want in p.stdout else "FAIL"
+    print(json.dumps(report, indent=2))
+    return 0 if report["verdict"] == "PASS" else 1
+
+
+SHA2_BLOCKS = (64, 128)
+
+
+def sha2_length(rng, top=MAX_LEN):
+    if rng.random() < 0.6:
+        block = rng.choice(SHA2_BLOCKS)
+        return max(0, block * rng.randint(0, 3) + rng.randint(-17, 2))
+    return rng.randint(0, top)
+
+
+def sha2_references(rng, n_cases):
+    """Three vector files' lines (sha2, hmac, hkdf) plus disagreements."""
+    from Crypto.Hash import SHA224, SHA256, SHA384, SHA512, HMAC
+    from Crypto.Protocol.KDF import HKDF as CryptoHKDF
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF as PycaHKDF
+    import hmac as std_hmac
+    dome = {224: SHA224, 256: SHA256, 384: SHA384, 512: SHA512}
+    pyca = {224: hashes.SHA224, 256: hashes.SHA256, 384: hashes.SHA384, 512: hashes.SHA512}
+    from Crypto.Protocol.KDF import PBKDF2 as CryptoPBKDF2
+    sha, mac, kdf, pbk, bad = [], [], [], [], []
+    for i in range(n_cases):
+        bits = (224, 256, 384, 512)[i % 4]
+        msg = bytes(rng.getrandbits(8) for _ in range(sha2_length(rng)))
+        a = hashlib.new(f"sha{bits}", msg).digest()
+        b = dome[bits].new(msg).digest()
+        if a != b:
+            bad.append({"alg": f"sha{bits}", "msg": msg.hex()})
+        else:
+            sha.append(f"sha{bits} {msg.hex() or '-'} {a.hex()}")
+        key = bytes(rng.getrandbits(8) for _ in range(sha2_length(rng, 300)))
+        a = std_hmac.new(key, msg, f"sha{bits}").digest()
+        b = HMAC.new(key, msg, digestmod=dome[bits]).digest()
+        if a != b:
+            bad.append({"alg": f"hmac-sha{bits}", "key": key.hex(), "msg": msg.hex()})
+        else:
+            mac.append(f"hmac-sha{bits} {key.hex() or '-'} {msg.hex() or '-'} {a.hex()}")
+        if i % 8 < 4:
+            # PBKDF2 for every other round of sizes: iterations are the cost.
+            pw = bytes(rng.getrandbits(8) for _ in range(rng.randint(0, 150)))
+            salt = bytes(rng.getrandbits(8) for _ in range(rng.randint(0, 40)))
+            c = rng.choice((1, 2, rng.randint(1, 300), 1000))
+            n = rng.choice((0, 1, bits // 8, bits // 8 + 1, rng.randint(1, 200)))
+            a = hashlib.pbkdf2_hmac(f"sha{bits}", pw, salt, c, n) if n else b""
+            b = CryptoPBKDF2(pw, salt, n, count=c, hmac_hash_module=dome[bits]) if n else b""
+            if a != b:
+                bad.append({"alg": f"pbkdf2-sha{bits}", "pw": pw.hex(), "salt": salt.hex(),
+                            "c": c, "n": n})
+            else:
+                pbk.append(f"pbkdf2-sha{bits} {pw.hex() or '-'} {salt.hex() or '-'} {c} {n} "
+                           f"{a.hex() or '-'}")
+        if bits == 224:
+            continue  # PyCryptodome's HKDF takes any hash; keep the set to Wycheproof's sizes
+        hl = bits // 8
+        ikm = bytes(rng.getrandbits(8) for _ in range(rng.randint(0, 200)))
+        salt = bytes(rng.getrandbits(8) for _ in range(rng.choice((0, rng.randint(1, 300)))))
+        info = bytes(rng.getrandbits(8) for _ in range(rng.randint(0, 100)))
+        n = rng.choice((0, 1, hl, hl + 1, rng.randint(1, 255 * hl), 255 * hl))
+        if n == 0:
+            a = b = b""  # pyca refuses length 0; RFC 5869 allows it
+        else:
+            a = PycaHKDF(algorithm=pyca[bits](), length=n, salt=salt or None, info=info).derive(ikm)
+            b = CryptoHKDF(ikm, n, salt, dome[bits], context=info)
+        if a != b:
+            bad.append({"alg": f"hkdf-sha{bits}", "ikm": ikm.hex(), "salt": salt.hex(),
+                        "info": info.hex(), "n": n})
+        else:
+            kdf.append(f"hkdf-sha{bits} {ikm.hex() or '-'} {salt.hex() or '-'} "
+                       f"{info.hex() or '-'} {n} {a.hex() or '-'} 1")
+    return sha, mac, kdf, pbk, bad
+
+
+def sha2(args):
+    try:
+        import Crypto  # noqa: F401
+        import cryptography  # noqa: F401
+    except ImportError:
+        sys.exit("not testable: PyCryptodome and pyca/cryptography are needed")
+    seed = args.seed if args.seed is not None else random.SystemRandom().randrange(2**32)
+    rng = random.Random(seed)
+    sha, mac, kdf, pbk, bad = sha2_references(rng, args.cases)
+    report = {"seed": seed, "cases": {"sha2": len(sha), "hmac": len(mac), "hkdf": len(kdf),
+                                      "pbkdf2": len(pbk)},
+              "reference_disagreements": bad, "backend": args.backend, "opt": args.opt,
+              "runs": {}}
+    if bad:
+        print(json.dumps(report, indent=2))
+        sys.exit("the references disagree: investigate against the standard before anything else")
+    verdict = "PASS"
+    with tempfile.TemporaryDirectory(prefix="kekkai-diff-") as tmp:
+        for name, var, lines, want in (
+                ("sha2", "KEKKAI_FIPS180_FILE", sha, f"kekkai sha2 differential: {len(sha)} cases agree"),
+                ("hmac", "KEKKAI_FIPS198_FILE", mac, f"kekkai hmac differential: {len(mac)} cases agree"),
+                ("hkdf", "KEKKAI_HKDF_FILE", kdf, f"kekkai hkdf differential: {len(kdf)} cases agree"),
+                ("pbkdf2", "KEKKAI_PBKDF2_FILE", pbk, f"kekkai pbkdf2 differential: {len(pbk)} cases agree")):
+            vec = Path(tmp) / f"{name}-diff.txt"
+            vec.write_text("\n".join(lines) + "\n", encoding="ascii")
+            exe = Path(tmp) / f"{name}_test"
+            build(args.freak, f"tests/{name}_test.fk", args.backend, args.opt, exe)
+            p = subprocess.run([str(exe)], cwd=ROOT, capture_output=True, text=True,
+                               env=dict(os.environ, **{var: str(vec)}))
+            ok = p.returncode == 0 and want in p.stdout
+            report["runs"][name] = {"exit": p.returncode, "output": (p.stdout + p.stderr)[-1500:],
+                                    "verdict": "PASS" if ok else "FAIL"}
+            if not ok:
+                verdict = "FAIL"
+    report["verdict"] = verdict
+    print(json.dumps(report, indent=2))
+    return 0 if verdict == "PASS" else 1
+
+
+def aead(args):
+    try:
+        from Crypto.Cipher import ChaCha20_Poly1305
+        from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+    except ImportError:
+        sys.exit("not testable: PyCryptodome and pyca/cryptography are needed")
+    seed = args.seed if args.seed is not None else random.SystemRandom().randrange(2**32)
+    rng = random.Random(seed)
+
+    def length(top):
+        if rng.random() < 0.6:
+            return max(0, rng.choice((16, 64)) * rng.randint(0, 4) + rng.randint(-2, 2))
+        return rng.randint(0, top)
+
+    lines, bad = [], []
+    for _ in range(args.cases):
+        key = bytes(rng.getrandbits(8) for _ in range(32))
+        nonce = bytes(rng.getrandbits(8) for _ in range(12))
+        aad = bytes(rng.getrandbits(8) for _ in range(length(100)))
+        msg = bytes(rng.getrandbits(8) for _ in range(length(2000)))
+        a = ChaCha20Poly1305(key).encrypt(nonce, msg, aad)
+        c = ChaCha20_Poly1305.new(key=key, nonce=nonce)
+        c.update(aad)
+        ct, tag = c.encrypt_and_digest(msg)
+        if a != ct + tag:
+            bad.append({"key": key.hex(), "nonce": nonce.hex(), "aad": aad.hex(), "msg": msg.hex()})
+            continue
+        f = lambda b: b.hex() or "-"
+        lines.append(f"{f(key)} {f(nonce)} {f(aad)} {f(msg)} {f(ct)} {tag.hex()} 1")
+        flip = bytearray(tag)
+        flip[rng.randrange(16)] ^= 1 << rng.randrange(8)
+        lines.append(f"{f(key)} {f(nonce)} {f(aad)} {f(msg)} {f(ct)} {bytes(flip).hex()} 0")
+    report = {"seed": seed, "cases": len(lines), "reference_disagreements": bad,
+              "backend": args.backend, "opt": args.opt}
+    if bad:
+        print(json.dumps(report, indent=2))
+        sys.exit("the references disagree: investigate against RFC 8439 before anything else")
+    with tempfile.TemporaryDirectory(prefix="kekkai-diff-") as tmp:
+        vec = Path(tmp) / "aead-diff.txt"
+        vec.write_text("\n".join(lines) + "\n", encoding="ascii")
+        exe = Path(tmp) / "aead_test"
+        build(args.freak, "tests/aead_test.fk", args.backend, args.opt, exe)
+        p = subprocess.run([str(exe)], cwd=ROOT, capture_output=True, text=True,
+                           env=dict(os.environ, KEKKAI_AEAD_FILE=str(vec)))
+    want = f"kekkai aead differential: {len(lines)} cases agree"
     report["kekkai_exit"] = p.returncode
     report["kekkai_output"] = (p.stdout + p.stderr)[-2000:]
     report["verdict"] = "PASS" if p.returncode == 0 and want in p.stdout else "FAIL"
@@ -201,7 +379,23 @@ def main():
     k.add_argument("--seed", type=int)
     k.add_argument("--backend", default="llvm", choices=("llvm", "c"))
     k.add_argument("--opt", type=int, default=2)
+    h = sub.add_parser("sha2", help="SHA-2, HMAC, HKDF against hashlib + PyCryptodome + pyca")
+    h.add_argument("--freak", required=True)
+    h.add_argument("--cases", type=int, default=1200)
+    h.add_argument("--seed", type=int)
+    h.add_argument("--backend", default="llvm", choices=("llvm", "c"))
+    h.add_argument("--opt", type=int, default=2)
+    e = sub.add_parser("aead", help="ChaCha20-Poly1305 against pyca + PyCryptodome")
+    e.add_argument("--freak", required=True)
+    e.add_argument("--cases", type=int, default=600)
+    e.add_argument("--seed", type=int)
+    e.add_argument("--backend", default="llvm", choices=("llvm", "c"))
+    e.add_argument("--opt", type=int, default=2)
     args = ap.parse_args()
+    if args.mode == "aead":
+        return aead(args)
+    if args.mode == "sha2":
+        return sha2(args)
     if args.mode == "fips202":
         return fips202(args)
     if args.mode == "mlkem":

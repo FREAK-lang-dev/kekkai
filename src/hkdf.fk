@@ -1,0 +1,109 @@
+-- ===================================================================
+-- kekkai::hkdf: HKDF with HMAC-SHA-224/256/384/512 (RFC 5869, SP 800-56C)
+-- ===================================================================
+--   kk_hkdf(bits, salt, ikm, info, n, out) -> bool     extract, then expand
+--   kk_hkdf_extract(bits, salt, ikm, prk) -> bool      PRK: bits / 8 bytes
+--   kk_hkdf_expand(bits, prk, info, n, out) -> bool    n bytes of OKM
+-- bits = 224, 256, 384 or 512 picks the hash. An empty salt means a block
+-- of zeros (RFC 5869 §2.2); info may be empty. n runs from 0 to
+-- 255 * bits / 8 (§2.3); a longer request is refused.
+--
+-- The outputs are secret, so they are appended only where they never make
+-- the buffer move (which would leave a copy behind unwiped): `out` must be
+-- empty or already have room for them (kk_room_for). out must not be the
+-- prk or info buffer, and a prk shorter than bits / 8 bytes is refused
+-- (§2.3: "at least HashLen octets").
+--
+-- Every call answers false and appends nothing for a bad argument (a
+-- buffer whose status isn't 0, any of the above). Input buffers are left
+-- at read position 0. Timing depends only on lengths.
+-- ===================================================================
+
+use self::hmac::{kk_hmac, kk_hmac_init, kk_hmac_absorb, kk_hmac_final, kk_hmac_wipe}
+use self::core::{kk_wipe_list, kk_wipe_bytes, kk_secret_buffer, kk_same_buffer, kk_room_for}
+
+-- The digest size in bytes, or 0 for an unknown size.
+task kk_hkdf_hash_bytes(bits: int) -> int {
+    if bits == 224 or bits == 256 or bits == 384 or bits == 512 { give back bits >> 3 }
+    give back 0
+}
+
+-- Make room for n more secret bytes in out before any are written: an
+-- empty out may be reserved; a non-empty one must have the room already.
+task kk_hkdf_room(out: ByteBuffer, n: int) -> bool {
+    if not kk_room_for(out, n) { give back false }
+    pilot mut o = out
+    if o.capacity() - o.length() < n { o.reserve(o.length() + n) }
+    give back o.capacity() - o.length() >= n
+}
+
+-- PRK = HMAC-Hash(salt, IKM) (§2.2), appended to prk.
+task kk_hkdf_extract(bits: int, salt: ByteBuffer, ikm: ByteBuffer, prk: ByteBuffer) -> bool {
+    pilot hl = kk_hkdf_hash_bytes(bits)
+    if hl == 0 or salt.status() != 0 or ikm.status() != 0 or prk.status() != 0 { give back false }
+    if kk_same_buffer(prk, salt) or kk_same_buffer(prk, ikm) { give back false }
+    if not kk_hkdf_room(prk, hl) { give back false }
+    give back kk_hmac(bits, salt, ikm, prk)
+}
+
+-- OKM = the first n bytes of T(1) | T(2) | ..., T(i) = HMAC-Hash(PRK,
+-- T(i-1) | info | i) (§2.3), appended to out.
+task kk_hkdf_expand(bits: int, prk: ByteBuffer, info: ByteBuffer, n: int, out: ByteBuffer) -> bool {
+    pilot hl = kk_hkdf_hash_bytes(bits)
+    if hl == 0 or n < 0 or n > 255 * hl { give back false }
+    if prk.status() != 0 or info.status() != 0 or out.status() != 0 { give back false }
+    if prk.length() < hl { give back false }
+    if kk_same_buffer(out, prk) or kk_same_buffer(out, info) { give back false }
+    if not kk_hkdf_room(out, n) { give back false }
+    pilot mut o = out
+    -- The keyed HMAC state is made once and copied for every block.
+    pilot base = kk_hmac_init(bits, prk)
+    pilot mut t = kk_secret_buffer(64)
+    pilot mut counter = ByteBuffer::with_capacity(1)
+    pilot mut st: List<int> = []
+    st.reserve(base.length())
+    pilot mut made = 0
+    pilot mut i = 1
+    repeat while made < n {
+        st.clear()
+        for each v in base { st.push(v) }
+        kk_hmac_absorb(st, t)
+        kk_hmac_absorb(st, info)
+        counter.clear()
+        counter.write_byte(i)
+        kk_hmac_absorb(st, counter)
+        kk_wipe_bytes(t)
+        kk_hmac_final(st, t)
+        pilot mut take = hl
+        if take > n - made { take = n - made }
+        t.seek(0)
+        repeat take times { o.write_byte(t.read_byte()) }
+        t.seek(0)
+        made += take
+        i += 1
+    }
+    kk_wipe_list(st)
+    kk_hmac_wipe(base)
+    kk_wipe_bytes(t)
+    t.release()
+    counter.release()
+    -- n == 0 never absorbs info; leave it at position 0 all the same.
+    pilot mut inf = info
+    inf.seek(0)
+    give back o.status() == 0
+}
+
+-- Extract then expand: n bytes of OKM from (salt, ikm, info), appended to
+-- out. The PRK lives in a wiped scratch buffer.
+task kk_hkdf(bits: int, salt: ByteBuffer, ikm: ByteBuffer, info: ByteBuffer, n: int, out: ByteBuffer) -> bool {
+    pilot hl = kk_hkdf_hash_bytes(bits)
+    if hl == 0 or n < 0 or n > 255 * hl { give back false }
+    if out.status() != 0 or info.status() != 0 { give back false }
+    if kk_same_buffer(out, info) or not kk_room_for(out, n) { give back false }
+    pilot mut prk = kk_secret_buffer(64)
+    pilot mut fine = kk_hkdf_extract(bits, salt, ikm, prk)
+    if fine { fine = kk_hkdf_expand(bits, prk, info, n, out) }
+    kk_wipe_bytes(prk)
+    prk.release()
+    give back fine
+}

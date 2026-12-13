@@ -72,7 +72,9 @@ TRAP_HOPS = 3
 X86_CONTROL = re.compile(r"^\s*[0-9a-f]+:\s+(j[a-z]+|call|ret)\b")
 X86_JMP = re.compile(r"^\s*[0-9a-f]+:\s+jmp\s+([0-9a-f]+)\b")
 # Environment variables that put a test into differential mode.
-DIFFERENTIAL_ENV = ("KEKKAI_FIPS202_FILE", "KEKKAI_FIPS203_DIR")
+DIFFERENTIAL_ENV = ("KEKKAI_FIPS202_FILE", "KEKKAI_FIPS203_DIR", "KEKKAI_FIPS180_FILE",
+                    "KEKKAI_FIPS198_FILE", "KEKKAI_HKDF_FILE", "KEKKAI_PBKDF2_FILE",
+                    "KEKKAI_AEAD_FILE")
 # Per-run limits: a hung program fails instead of stalling the run.
 BUILD_TIMEOUT_S = 600
 RUN_TIMEOUT_S = 1800
@@ -414,7 +416,7 @@ def main():
     ap.add_argument("--out", help="report directory (default qual/out/<stamp>)")
     args = ap.parse_args()
     args.freak = str(Path(args.freak).resolve())
-    # These switch the sha3 and mlkem tests into differential mode
+    # These switch the hash, MAC, KDF and mlkem tests into differential mode
     # (qual/ref/differential.py sets them on purpose). Inherited here they
     # would replace the pinned vectors with whatever the files hold.
     for var in DIFFERENTIAL_ENV:

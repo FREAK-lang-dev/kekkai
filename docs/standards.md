@@ -5,7 +5,7 @@ below. The hashes pin the bytes we read; a new revision, errata sheet or
 vector set is a deliberate change: update this file, re-run the vectors, and
 say so in the changelog.
 
-Frozen on 2026-12-09.
+Frozen on 2026-12-09; Slice 3 rows added 2026-12-12.
 
 ## Implemented or in progress
 
@@ -13,9 +13,57 @@ Frozen on 2026-12-09.
 |---|---|---|---|
 | Keccak-f[1600], SHA3-224/256/384/512, SHAKE128/256 | [FIPS 202](https://doi.org/10.6028/NIST.FIPS.202) | August 2015 (final, published 2015-08-04) | `1592607831ff0908cc590632ce371c6c95e94025bb1a0c8ae90a4d0ec1ed025e` |
 | ML-KEM-512/768/1024 | [FIPS 203](https://doi.org/10.6028/NIST.FIPS.203) | August 13, 2024 (final) | `fe1f12f32a7e44ec9fdebbf400cda843a40b506dee676725234dc6f7923b6cac` |
+| SHA-224/256/384/512 | [FIPS 180-4](https://doi.org/10.6028/NIST.FIPS.180-4) | August 2015 | `0455b406d89648d20cbde375561e19c245b9815e894164c2670772e3d54deb82` |
+| HMAC | [FIPS 198-1](https://doi.org/10.6028/NIST.FIPS.198-1) | July 2008 | `67661ba1407b391c799ff407471de18f36697af51d78a777e817c067ac30da23` |
+| PBKDF2 (guidance) | [SP 800-132](https://doi.org/10.6028/NIST.SP.800-132) | December 2010 | `ddeb9007f37f952744f3ce177f1c8cd09f6ad7600786c1713d2bbfc0f2ed6a89` |
 
-PDFs as served by `https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.20{2,3}.pdf`
-on 2026-12-09.
+PDFs as served by `https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.<n>.pdf`
+on 2026-12-09 (202, 203) and 2026-12-12 (180-4, 198-1); SP 800-132 from
+`https://nvlpubs.nist.gov/nistpubs/Legacy/SP/nistspecialpublication800-132.pdf`
+on 2026-12-12.
+
+| Algorithm | Document | Text SHA-256 (rfc-editor.org .txt) |
+|---|---|---|
+| HMAC (original) | [RFC 2104](https://www.rfc-editor.org/rfc/rfc2104) | `64d5245a9101929025336e470e3737f118704001249d503c85a86e19fe9fbb01` |
+| HMAC-SHA-2 test cases | [RFC 4231](https://www.rfc-editor.org/rfc/rfc4231) | `72178527ce93500e730bc8eb182b857e583096d652b64ece0879c52ba1df973b` |
+| HKDF | [RFC 5869](https://www.rfc-editor.org/rfc/rfc5869) | `7a40eb3835b35fc947eb12a2ed614db079d43b26e50dbc537c31fba16397089c` |
+| PBKDF2 | [RFC 8018](https://www.rfc-editor.org/rfc/rfc8018) §5.2 | `cf96b02e68216f618ea33b20b49d476edba9d70f2333597ec516629d22971cda` |
+| ChaCha20, Poly1305, ChaCha20-Poly1305 | [RFC 8439](https://www.rfc-editor.org/rfc/rfc8439) | `25bef70fbf7a07ff45c2fe4cb7c6ce954eac687413d8610603268b4e4415324c` |
+| PBKDF2-HMAC-SHA256 vector | [RFC 7914](https://www.rfc-editor.org/rfc/rfc7914) §11 | `df55932f8b6a5d271f36a634d91a25903724e189ba6c120bf7257cd47f10b197` |
+
+### FIPS 180-4, FIPS 198-1 and the RFCs: errata and status (checked 2026-12-12)
+
+- **FIPS 180-4:** NIST decided (2023) to revise it as FIPS 180-5, removing
+  SHA-1; the CSRC page (updated 2025-02-03) says drafting hasn't begun.
+  Kekkai has no SHA-1. SHA-512/224 and SHA-512/256 aren't implemented yet.
+- **FIPS 198-1:** NIST proposed withdrawing it (Federal Register 2025-11497,
+  comments closed 2025-07-23) and moving HMAC into SP 800-224, whose initial
+  public draft (2024-06-28) adds truncation guidance. Neither is final; the
+  computation doesn't change. Kekkai's verify refuses tags under 112 bits
+  (`KK_HMAC_MIN_TAG`), the smallest security strength SP 800-131A Rev. 2
+  allows.
+- **RFC 5869:** erratum 5161 (editorial, reported, not verified): §2.3
+  should say the counter octet is `n mod 256`. No effect: n never passes
+  255 (outputs beyond 255 × HashLen are refused).
+- **RFC 4231:** erratum 3853 (editorial, held): a missing `=` in §4.4.
+  No effect.
+- **RFC 2104:** no errata that change HMAC.
+- **RFC 8018:** four verified errata, all in the ASN.1 modules or naming
+  (5808, 5809, 6156, 8318). None touch §5.2's computation. Kekkai has no
+  ASN.1 parameter encoding.
+- **RFC 8439** (obsoletes RFC 7539), errata checked 2026-12-12. Verified
+  5689 and 7880 fix the pseudocode's final partial block (Poly1305 §2.5.1,
+  ChaCha20 §2.4.1): Kekkai processes exactly the message's bytes, and the
+  "every length 0..80" prefix test and Wycheproof pin that. 5989, 6025 and
+  6257 are clarity or wording fixes. Held 6569 (§2.3: the counter as a
+  word, not little-endian bytes) is how Kekkai already treats it: the
+  counter is state word 12 (§2.3.2's vector agrees). Rejected 5675 and
+  6989 change nothing. Kekkai implements the 96-bit nonce, 32-bit counter
+  variant (§2.3) only; no XChaCha20.
+- **SP 800-132:** NIST decided (2023-05-11) to revise it: add a memory-hard
+  password KDF and more PBKDF2 guidance. No draft found on 2026-12-12.
+  Kekkai doesn't enforce its parameter floors (16-byte salt, 1000
+  iterations) so published vectors still run; the API doc says so.
 
 ### FIPS 202 errata and status
 
@@ -75,6 +123,15 @@ set (prompts plus expected answers):
 | SHAKE-256-FIPS202 | `a9348d17e009cad62a2baa70160353f5bca936a27116f60dd5811f39b91c6991` |
 | ML-KEM-keyGen-FIPS203 | `1708c2d54d17a53577cd56694c002ef7a6687baaf05d567a077fee770a56d713` |
 | ML-KEM-encapDecap-FIPS203 | `42d4cf0816c9998fd43259ffd28773944be096a94dff2140346fa3f6de75f055` |
+| PBKDF-1.0 | `09d0742e01e1ddfa484eeb1cbae3d2061620ebd6dc85fdabdbb2679713a6269f` |
+| SHA2-224-1.0 | `288d0a4dbec49759c63462ca9e4bd82b794e27f50605c8fca7fad0a415649ca9` |
+| SHA2-256-1.0 | `a7e0bf4f5c661f1787b343bf3ae1a809b1e62f8fb2c8a627791510d03a570a6c` |
+| SHA2-384-1.0 | `b22d80da99444af78feecaaae49493ee6189f1e6675e49db8764fb77bf16e847` |
+| SHA2-512-1.0 | `2b514c517a2ef150d240efc52fdb2c4127925f0b4291b5a5b9153515e0ec7478` |
+| HMAC-SHA2-224-1.0 | `71e85e571da7d30e8125c719799012991167b04b29d04ffe3a956b69b377ae0a` |
+| HMAC-SHA2-256-1.0 | `6823ea87534e3d1317acaebb29110a0535fcc3a6d2621ca5ec6e14563bbbdbd4` |
+| HMAC-SHA2-384-1.0 | `47a2937d640dd0bc06770c6f42ccf34b5c66d3ee14de788166e5858992c2ff11` |
+| HMAC-SHA2-512-1.0 | `7ec25d51a11b12531c92e8b8e21bc5317546e1ce931e2a670db2573bd5664fbf` |
 
 `qual/ref/fetch_vectors.py` downloads exactly these files, refuses any whose
 hash differs, and converts them to the line format in `vectors/`. Passing them
@@ -87,7 +144,41 @@ two kinds of case: bit-oriented inputs (SHA-3 messages and SHAKE outputs
 whose length isn't a whole number of bytes), which are outside Kekkai's
 byte API, and every MCT (Monte Carlo) and LDT (large data) group, byte
 oriented or not, which need ACVP's iterated procedures. The 828 cases are
-therefore AFT coverage only.
+therefore AFT coverage only. The same holds for SHA-2: 1747 byte-oriented
+AFT cases (SHA-224 and SHA-384 sets are mostly bit-oriented), MCT and LDT
+groups counted and left out. All 3900 HMAC-SHA2 AFT cases are byte
+oriented; their tags are often truncated (`macLen`), and the test compares
+the prefix.
+
+NIST's KDA-HKDF sets (SP 800-56C) need the fixed-info builder of SP
+800-56C, which Kekkai doesn't have, so HKDF uses Project Wycheproof
+(`https://github.com/C2SP/wycheproof`, `testvectors_v1`) pinned at commit
+`c0cfeee0654850a5f407628a00381e6e685227cd`. Wycheproof also adds HMAC tags
+that must be refused:
+
+| File | SHA-256 |
+|---|---|
+| hkdf_sha256_test.json | `bb2b462a38b251cb52a2aede706d6d4b62b26864f4e80c95497507ddb07c5f1e` |
+| hkdf_sha384_test.json | `69ff6ea3657bb9c1b8cdffbbb4e7832353d08fd15c0d9997b03f7a6b180e3678` |
+| hkdf_sha512_test.json | `bb9a21f4e86041caf5d7792b030349f8ff289087f195b2fbc0fc0afc39deca6f` |
+| hmac_sha224_test.json | `9b3a2470fe5bc8aa2d3e55f19772dc1f88fda897863ed4eaa4d8536c244c320b` |
+| hmac_sha256_test.json | `2d201cfa61d1bf95e6f5d07d96634b4a348b31e8eaa277ad7c8d09677b7a743f` |
+| hmac_sha384_test.json | `28b9776e979dd755d852ca471043ea6cedce8b15f7a28abdf6ea9efd982b43c0` |
+| hmac_sha512_test.json | `b6c90477bdb4a6fc8ee3d1f7b2c0b69a8dfffab34718abaa6cabd71cc2ba1207` |
+| pbkdf2_hmacsha224_test.json | `e6c835600fe798c5da9ee33cf4f17ca9ceff520d492529b2e190a2c774f2fe9b` |
+| pbkdf2_hmacsha256_test.json | `1bf37af2cefe40c829ee9ecebb3505bb6424be8824bc97aa3e1c2076e860d192` |
+| pbkdf2_hmacsha384_test.json | `892613e78d38f1b81df77f1321a59a9fbf6d5c5d1c702126b9f709d7fd242483` |
+| pbkdf2_hmacsha512_test.json | `6a764a448b7a283478340d58f5dc20455524e8589a935fb0d66fb851e997b1c8` |
+| chacha20_poly1305_test.json | `fe61d25f90e1bde4461d00eafe61049e5f29bd999f36b766df9cda90906ad53d` |
+
+252 HKDF cases (243 valid, 9 asking for more than 255 × HashLen bytes,
+which must be refused), 694 HMAC cases (264 valid, 430 modified tags) and
+234 PBKDF2 cases (all valid; RFC 7914 §11 among them) and 325
+ChaCha20-Poly1305 cases (256 valid, RFC 7539/8439 §2.8.2 first; 69
+invalid: changed tags and ciphertexts, and 11 nonces that aren't 96 bits,
+which Kekkai refuses by size). NIST has no ChaCha20-Poly1305 ACVP set. The 50 ACVP PBKDF
+cases (one group, HMAC-SHA2-224, up to 10000 iterations) give their
+passwords as text; the converter writes their UTF-8 bytes.
 
 ## Referenced, not yet implemented
 
@@ -97,13 +188,8 @@ when work on the slice starts; nothing below has been checked yet.
 
 | Slice | Algorithm / protocol | Authority |
 |---|---|---|
-| 3 | SHA-256, SHA-512 | FIPS 180-4 (August 2015) |
-| 3 | HMAC | FIPS 198-1, RFC 2104 |
-| 3 | HKDF | RFC 5869 |
-| 3 | PBKDF2 | RFC 8018 |
 | 3 | Argon2id | RFC 9106 |
 | 3 | AES-GCM | FIPS 197 (2023 update), SP 800-38D |
-| 3 | ChaCha20-Poly1305 | RFC 8439 |
 | 4 | X25519 | RFC 7748 |
 | 4 | Ed25519 | RFC 8032 |
 | 4 | P-256, P-384, ECDSA | FIPS 186-5, SP 800-186 |

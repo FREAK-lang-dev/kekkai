@@ -1,0 +1,172 @@
+-- ===================================================================
+-- kekkai::hmac: HMAC-SHA-224/256/384/512 (FIPS 198-1, RFC 2104)
+-- ===================================================================
+-- One-shot (append the full tag, bits / 8 bytes, to out):
+--   kk_hmac(bits, key, msg, out) -> bool     bits = 224, 256, 384 or 512
+--   kk_hmac_sha256(key, msg, out) / kk_hmac_sha512(key, msg, out)
+-- Checking a tag (constant time; the whole tag or a truncation of it):
+--   kk_hmac_verify(bits, key, msg, tag) -> bool
+-- Incremental:
+--   pilot s = kk_hmac_init(bits, key)
+--   kk_hmac_absorb(s, chunk) / kk_hmac_absorb_range(s, buf, from, n)
+--   kk_hmac_final(s, out)                     once; the state is wiped
+--   kk_hmac_wipe(s)                           to drop a state unfinished
+--
+-- Every call answers false (and leaves `out` untouched) for a bad
+-- argument: a buffer whose status isn't 0, a range outside its buffer, a
+-- state that isn't a live HMAC state, absorbing after the final, or a
+-- message past the SHA-2 limit. A refused call leaves the state as it
+-- was. Input buffers are left at read position 0.
+--
+-- kk_hmac_verify refuses tags shorter than KK_HMAC_MIN_TAG bytes: each
+-- guess at a λ-bit tag succeeds with probability 2^-λ (SP 800-107 Rev. 1
+-- §5.3), and Kekkai doesn't count guesses for you.
+--
+-- Keys of any length are taken (FIPS 198-1 §4: longer than the block,
+-- they are hashed first). A key shorter than bits / 16 bytes gives less
+-- than the hash's security strength (SP 800-107 Rev. 1 §5.3): that is
+-- the caller's choice. The state holds key-derived values: it is wiped by
+-- kk_hmac_final and kk_hmac_wipe. Timing depends only on lengths.
+-- ===================================================================
+
+use self::sha2::{kk_sha2_init, kk_sha2_absorb, kk_sha2_final, kk_sha2_block_bytes, kk_sha2_init_at, kk_sha2_absorbing_at, kk_sha2_absorb_at, kk_sha2_absorb_key_block, kk_sha2_final_at}
+use self::core::{kk_wipe_list, kk_wipe_bytes, kk_secret_buffer, kk_ct_bytes_equal, kk_same_buffer}
+
+-- State layout: one List<int> holding two SHA-2 states side by side
+-- (kekkai::sha2 works on them in place).
+--   0..31   the inner SHA-2 state, after absorbing K0 xor ipad (§4 steps 4-6)
+--   32..63  the outer SHA-2 state, after absorbing K0 xor opad (steps 7, 9)
+pilot KK_HMAC_OUTER = 32        -- = the SHA-2 state size
+pilot KK_HMAC_MAGIC = 64        -- KK_HMAC_TAG while the state is live
+pilot KK_HMAC_BITS = 65
+pilot KK_HMAC_SIZE = 66
+pilot KK_HMAC_TAG = 0x4B4B484D  -- "KKHM"
+-- ipad / opad (§3) repeated over an 8-byte lane.
+pilot KK_HMAC_IPAD = 0x3636363636363636
+pilot KK_HMAC_OPAD = 0x5C5C5C5C5C5C5C5C
+-- The shortest tag kk_hmac_verify takes (bytes): 112 bits, the smallest
+-- security strength NIST still approves (SP 800-131A Rev. 2), and
+-- half of an HMAC-SHA-224 tag. A forgery guess succeeds with 2^-112.
+pilot KK_HMAC_MIN_TAG = 14
+
+-- A fresh HMAC-bits state for key; an empty list for an unknown size or a
+-- key buffer whose status isn't 0 (every other call refuses it).
+task kk_hmac_init(bits: int, key: ByteBuffer) -> List<int> {
+    pilot st: List<int> = []
+    if bits != 224 and bits != 256 and bits != 384 and bits != 512 { give back st }
+    if key.status() != 0 { give back st }
+    pilot block = kk_sha2_block_bytes(bits)
+    -- K0 (§4 steps 1-3): the key, or its hash when longer than a block,
+    -- zero-padded to one block.
+    pilot mut k0 = kk_secret_buffer(block)
+    if key.length() > block {
+        pilot hs = kk_sha2_init(bits)
+        kk_sha2_absorb(hs, key)
+        kk_sha2_final(hs, k0)
+    } else {
+        pilot mut k = key
+        k.seek(0)
+        repeat k.length() times { k0.write_byte(k.read_byte()) }
+        k.seek(0)
+    }
+    repeat block - k0.length() times { k0.write_byte(0) }
+    st.reserve(KK_HMAC_SIZE)
+    repeat KK_HMAC_SIZE times { st.push(0) }
+    kk_sha2_init_at(st, 0, bits)
+    kk_sha2_absorb_key_block(st, 0, k0, KK_HMAC_IPAD)
+    kk_sha2_init_at(st, KK_HMAC_OUTER, bits)
+    kk_sha2_absorb_key_block(st, KK_HMAC_OUTER, k0, KK_HMAC_OPAD)
+    kk_wipe_bytes(k0)
+    k0.release()
+    st[KK_HMAC_MAGIC] = KK_HMAC_TAG
+    st[KK_HMAC_BITS] = bits
+    give back st
+}
+
+-- A live state: right size and tag, two live SHA-2 halves of the recorded
+-- size that are still absorbing, and an outer half holding one keyed block.
+task kk_hmac_live(st: List<int>) -> bool {
+    if st.length() != KK_HMAC_SIZE { give back false }
+    if st[KK_HMAC_MAGIC] != KK_HMAC_TAG { give back false }
+    pilot bits = st[KK_HMAC_BITS]
+    if not kk_sha2_absorbing_at(st, 0) or not kk_sha2_absorbing_at(st, KK_HMAC_OUTER) { give back false }
+    -- SHA-2 state slot 26 holds its size.
+    if st[26] != bits or st[KK_HMAC_OUTER + 26] != bits { give back false }
+    -- The outer half holds exactly the one keyed block (slot 25 = length,
+    -- 24 = pending bytes), so the inner digest always fits after it.
+    pilot mut block = 64
+    if bits > 256 { block = 128 }
+    give back st[KK_HMAC_OUTER + 25] == block and st[KK_HMAC_OUTER + 24] == 0
+}
+
+-- Absorb data[from .. from + count) into the inner hash. False (state
+-- untouched) for anything kk_sha2_absorb_range refuses or a state that
+-- isn't live.
+task kk_hmac_absorb_range(st: List<int>, data: ByteBuffer, from: int, count: int) -> bool {
+    if not kk_hmac_live(st) { give back false }
+    give back kk_sha2_absorb_at(st, 0, data, from, count)
+}
+
+-- Absorb every byte of data.
+task kk_hmac_absorb(st: List<int>, data: ByteBuffer) -> bool {
+    give back kk_hmac_absorb_range(st, data, 0, data.length())
+}
+
+-- Append the tag (bits / 8 bytes) to out, then wipe the state. False, with
+-- nothing appended, for a state that isn't live or an out whose status
+-- isn't 0.
+task kk_hmac_final(st: List<int>, out: ByteBuffer) -> bool {
+    if not kk_hmac_live(st) or out.status() != 0 { give back false }
+    pilot mut ih = kk_secret_buffer(64)
+    kk_sha2_final_at(st, 0, ih)
+    kk_sha2_absorb_at(st, KK_HMAC_OUTER, ih, 0, ih.length())
+    kk_wipe_bytes(ih)
+    ih.release()
+    kk_sha2_final_at(st, KK_HMAC_OUTER, out)
+    kk_hmac_wipe(st)
+    give back out.status() == 0
+}
+
+-- Zero the whole state (it is no longer live).
+task kk_hmac_wipe(st: List<int>) -> void {
+    kk_wipe_list(st)
+}
+
+-- One-shot HMAC-bits of msg under key, appended to out. out may be the key
+-- buffer only when it already has room for the tag.
+task kk_hmac(bits: int, key: ByteBuffer, msg: ByteBuffer, out: ByteBuffer) -> bool {
+    if out.status() != 0 or msg.status() != 0 { give back false }
+    -- out may be the key buffer only if the tag fits without growing it: a
+    -- grown buffer can move and leave an unwiped copy of the key behind.
+    if kk_same_buffer(out, key) and out.capacity() - out.length() < (bits >> 3) { give back false }
+    pilot st = kk_hmac_init(bits, key)
+    if not kk_hmac_live(st) { give back false }
+    pilot mut fine = kk_hmac_absorb(st, msg)
+    if fine { fine = kk_hmac_final(st, out) }
+    kk_hmac_wipe(st)
+    give back fine
+}
+
+task kk_hmac_sha256(key: ByteBuffer, msg: ByteBuffer, out: ByteBuffer) -> bool { give back kk_hmac(256, key, msg, out) }
+task kk_hmac_sha512(key: ByteBuffer, msg: ByteBuffer, out: ByteBuffer) -> bool { give back kk_hmac(512, key, msg, out) }
+
+-- True when tag is HMAC-bits(key, msg), or its first tag.length() bytes
+-- (KK_HMAC_MIN_TAG .. bits / 8). The comparison reads every byte whatever
+-- they hold; false for any refused argument.
+task kk_hmac_verify(bits: int, key: ByteBuffer, msg: ByteBuffer, tag: ByteBuffer) -> bool {
+    if tag.status() != 0 { give back false }
+    pilot n = tag.length()
+    if n < KK_HMAC_MIN_TAG or n > (bits >> 3) { give back false }
+    pilot mut mac = kk_secret_buffer(64)
+    if not kk_hmac(bits, key, msg, mac) {
+        mac.release()
+        give back false
+    }
+    pilot mut head = mac.slice(0, n)
+    pilot same = kk_ct_bytes_equal(head, tag)
+    kk_wipe_bytes(head)
+    head.release()
+    kk_wipe_bytes(mac)
+    mac.release()
+    give back same
+}

@@ -1,0 +1,236 @@
+-- ===================================================================
+-- kekkai::aead: ChaCha20-Poly1305 (RFC 8439 §2.8), and sealers that
+-- manage nonces for you
+-- ===================================================================
+-- One message (you pick the nonce; it must never repeat under a key):
+--   kk_chacha20_poly1305_seal(key, nonce, aad, plaintext, out) -> bool
+--       appends ciphertext || 16-byte tag
+--   kk_chacha20_poly1305_open(key, nonce, aad, sealed, out) -> bool
+--       checks the tag first; only then appends the plaintext
+-- A sealer (nonces handled: an 8-byte random prefix, then a 32-bit
+-- counter, never reused, refused after 2^32 messages):
+--   pilot s = kk_aead_sealer(key)            the key is copied in
+--   kk_aead_seal_next(s, aad, plaintext, out) -> bool
+--       appends nonce (12 bytes) || ciphertext || tag
+--   kk_aead_open_sealed(key, aad, message, out) -> bool
+--       for a message made by kk_aead_seal_next
+--   kk_aead_sealer_wipe(s)                   when done
+--
+-- key: 32 bytes, nonce: 12 bytes. Authentication failure answers false
+-- and releases nothing: kk_*_open never writes plaintext it hasn't
+-- authenticated, compares the tag in constant time and appends no bytes on
+-- failure. Plaintext outputs are secret: out must be empty or already have
+-- room (it never moves). out must not be any of the input buffers. Every
+-- other bad argument (sizes, failed buffers, a message longer than the 32-
+-- bit block counter allows: 2^38 - 64 bytes) also answers false with
+-- nothing appended. Inputs are left at read position 0.
+-- ===================================================================
+
+use self::chachablock::{kk_chacha20_xor}
+use self::poly1305::{kk_poly1305_init, kk_poly1305_update, kk_poly1305_lengths, kk_poly1305_finish}
+use self::random::{kk_random_fill}
+use self::core::{kk_wipe_list, kk_wipe_bytes, kk_secret_buffer, kk_same_buffer, kk_room_for, kk_ct_bytes_equal}
+
+-- RFC 8439 §2.8: the plaintext may be up to 2^38 - 64 bytes (counter
+-- 1 .. 2^32 - 1, 64 bytes each).
+pilot KK_AEAD_MAX = 274877906880
+pilot KK_AEAD_TAG = 16
+pilot KK_AEAD_NONCE = 12
+
+-- The key's eight little-endian words, into a fresh list.
+task kk_aead_key_words(key: ByteBuffer) -> List<int> {
+    pilot mut k = key
+    pilot w: List<int> = []
+    w.reserve(8)
+    k.seek(0)
+    repeat 4 times {
+        pilot lane = k.read_int()
+        w.push(lane & 0xFFFFFFFF)
+        w.push((lane >> 32) & 0xFFFFFFFF)
+    }
+    k.seek(0)
+    give back w
+}
+
+-- Nonce word i (little-endian) of nonce[from .. from + 12).
+task kk_aead_nonce_word(nonce: ByteBuffer, from: int, i: int) -> int {
+    pilot mut n = nonce
+    n.seek(from + 4 * i)
+    pilot b0 = n.read_byte()
+    pilot b1 = n.read_byte()
+    pilot b2 = n.read_byte()
+    pilot b3 = n.read_byte()
+    n.seek(0)
+    give back b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+-- The Poly1305 tag over aad and data[from .. from + n) with the one-time
+-- key from block 0 (§2.6, §2.8), appended to tag.
+task kk_aead_tag(kw: List<int>, n0: int, n1: int, n2: int, aad: ByteBuffer, data: ByteBuffer, from: int, n: int, tag: ByteBuffer) -> void {
+    pilot zeros = kk_secret_buffer(32)
+    repeat 32 times { zeros.write_byte(0) }
+    pilot otk = kk_secret_buffer(32)
+    kk_chacha20_xor(kw, 0, n0, n1, n2, 0, zeros, 0, 32, otk)
+    pilot st = kk_poly1305_init(otk, 0)
+    kk_wipe_bytes(otk)
+    otk.release()
+    zeros.release()
+    kk_poly1305_update(st, aad, 0, aad.length(), true)
+    kk_poly1305_update(st, data, from, n, true)
+    kk_poly1305_lengths(st, aad.length(), n)
+    kk_poly1305_finish(st, tag)
+}
+
+-- Seal with the nonce at nonce[nfrom .. nfrom + 12): append
+-- ciphertext || tag to out. Arguments already checked.
+task kk_aead_seal_at(kw: List<int>, nonce: ByteBuffer, nfrom: int, aad: ByteBuffer, plaintext: ByteBuffer, out: ByteBuffer) -> void {
+    pilot n0 = kk_aead_nonce_word(nonce, nfrom, 0)
+    pilot n1 = kk_aead_nonce_word(nonce, nfrom, 1)
+    pilot n2 = kk_aead_nonce_word(nonce, nfrom, 2)
+    pilot mut o = out
+    pilot start = o.length()
+    pilot n = plaintext.length()
+    kk_chacha20_xor(kw, 0, n0, n1, n2, 1, plaintext, 0, n, o)
+    -- The tag covers the ciphertext just written (out[start .. start + n)).
+    kk_aead_tag(kw, n0, n1, n2, aad, o, start, n, o)
+}
+
+-- Check the tag of sealed[from .. from + len) (ciphertext || tag) with the
+-- nonce at nonce[nfrom ..]; only when it is right, append the plaintext to
+-- out. Arguments already checked.
+task kk_aead_open_at(kw: List<int>, nonce: ByteBuffer, nfrom: int, aad: ByteBuffer, sealed: ByteBuffer, from: int, len: int, out: ByteBuffer) -> bool {
+    pilot n0 = kk_aead_nonce_word(nonce, nfrom, 0)
+    pilot n1 = kk_aead_nonce_word(nonce, nfrom, 1)
+    pilot n2 = kk_aead_nonce_word(nonce, nfrom, 2)
+    pilot n = len - KK_AEAD_TAG
+    pilot want = ByteBuffer::with_capacity(KK_AEAD_TAG)
+    kk_aead_tag(kw, n0, n1, n2, aad, sealed, from, n, want)
+    pilot mut s = sealed
+    pilot got_tag = s.slice(from + n, KK_AEAD_TAG)
+    pilot fine = kk_ct_bytes_equal(want, got_tag)
+    want.release()
+    got_tag.release()
+    if not fine { give back false }
+    kk_chacha20_xor(kw, 0, n0, n1, n2, 1, sealed, from, n, out)
+    give back true
+}
+
+-- A 32-byte key and buffers that are all fine and distinct from out.
+task kk_aead_args_ok(key: ByteBuffer, aad: ByteBuffer, input: ByteBuffer, out: ByteBuffer) -> bool {
+    if key.status() != 0 or aad.status() != 0 or input.status() != 0 or out.status() != 0 { give back false }
+    if key.length() != 32 { give back false }
+    if kk_same_buffer(out, key) or kk_same_buffer(out, aad) or kk_same_buffer(out, input) { give back false }
+    give back true
+}
+
+-- Make room for n secret bytes before writing any (see kekkai::hkdf).
+task kk_aead_room(out: ByteBuffer, n: int) -> bool {
+    if not kk_room_for(out, n) { give back false }
+    pilot mut o = out
+    if o.capacity() - o.length() < n { o.reserve(o.length() + n) }
+    give back o.capacity() - o.length() >= n
+}
+
+task kk_chacha20_poly1305_seal(key: ByteBuffer, nonce: ByteBuffer, aad: ByteBuffer, plaintext: ByteBuffer, out: ByteBuffer) -> bool {
+    if not kk_aead_args_ok(key, aad, plaintext, out) { give back false }
+    if nonce.status() != 0 or nonce.length() != KK_AEAD_NONCE or kk_same_buffer(out, nonce) { give back false }
+    if plaintext.length() > KK_AEAD_MAX { give back false }
+    pilot kw = kk_aead_key_words(key)
+    kk_aead_seal_at(kw, nonce, 0, aad, plaintext, out)
+    kk_wipe_list(kw)
+    give back out.status() == 0
+}
+
+task kk_chacha20_poly1305_open(key: ByteBuffer, nonce: ByteBuffer, aad: ByteBuffer, sealed: ByteBuffer, out: ByteBuffer) -> bool {
+    if not kk_aead_args_ok(key, aad, sealed, out) { give back false }
+    if nonce.status() != 0 or nonce.length() != KK_AEAD_NONCE or kk_same_buffer(out, nonce) { give back false }
+    pilot len = sealed.length()
+    if len < KK_AEAD_TAG or len - KK_AEAD_TAG > KK_AEAD_MAX { give back false }
+    if not kk_aead_room(out, len - KK_AEAD_TAG) { give back false }
+    pilot kw = kk_aead_key_words(key)
+    pilot fine = kk_aead_open_at(kw, nonce, 0, aad, sealed, 0, len, out)
+    kk_wipe_list(kw)
+    give back fine and out.status() == 0
+}
+
+-- ---- Sealers ------------------------------------------------------------
+-- Sealer layout (List<int>): 0..7 key words, 8 random 64-bit nonce prefix,
+-- 9 next counter (0 .. 2^32 - 1), 10 tag. Nonce = prefix (8 bytes LE) ||
+-- counter (4 bytes LE). The counter makes every nonce of one sealer
+-- distinct; the 64-bit random prefix keeps sealers that share a key apart:
+-- q sealers on one key collide with probability below q^2 / 2^65 (2^-25
+-- for a million sealers). A sealer refuses to seal after 2^32 messages.
+pilot KK_SEALER_SIZE = 11
+pilot KK_SEALER_TAG = 0x4B4B4145   -- "KKAE"
+pilot KK_SEALER_END = 0x100000000  -- counters 0 .. 2^32 - 1
+
+-- A sealer for a 32-byte key (copied in); an empty list for any other key
+-- or a key buffer whose status isn't 0. Stops the process if the OS has no
+-- randomness (kk_random_fill fails closed).
+task kk_aead_sealer(key: ByteBuffer) -> List<int> {
+    pilot st: List<int> = []
+    if key.status() != 0 or key.length() != 32 { give back st }
+    pilot kw = kk_aead_key_words(key)
+    for each w in kw { st.push(w) }
+    kk_wipe_list(kw)
+    pilot mut r = ByteBuffer::with_capacity(8)
+    kk_random_fill(r, 8)
+    r.seek(0)
+    st.push(r.read_int())
+    r.release()
+    st.push(0)
+    st.push(KK_SEALER_TAG)
+    give back st
+}
+
+task kk_aead_sealer_live(st: List<int>) -> bool {
+    if st.length() != KK_SEALER_SIZE or st[10] != KK_SEALER_TAG { give back false }
+    give back st[9] >= 0 and st[9] < KK_SEALER_END
+}
+
+-- Seal under the next nonce: append nonce || ciphertext || tag to out.
+-- False (nothing appended, counter unchanged) for bad arguments or a
+-- used-up sealer.
+task kk_aead_seal_next(st: List<int>, aad: ByteBuffer, plaintext: ByteBuffer, out: ByteBuffer) -> bool {
+    if not kk_aead_sealer_live(st) { give back false }
+    if aad.status() != 0 or plaintext.status() != 0 or out.status() != 0 { give back false }
+    if kk_same_buffer(out, aad) or kk_same_buffer(out, plaintext) { give back false }
+    if plaintext.length() > KK_AEAD_MAX { give back false }
+    pilot ctr = st[9]
+    -- Spend the nonce before using it: a failure halfway never reuses it.
+    st[9] = ctr + 1
+    pilot mut o = out
+    pilot start = o.length()
+    o.write_int(st[8])
+    o.write_byte(ctr & 255)
+    o.write_byte((ctr >> 8) & 255)
+    o.write_byte((ctr >> 16) & 255)
+    o.write_byte((ctr >> 24) & 255)
+    pilot kw: List<int> = []
+    pilot mut i = 0
+    repeat 8 times {
+        kw.push(st[i])
+        i += 1
+    }
+    -- The nonce is the 12 bytes just written; read them back from out.
+    kk_aead_seal_at(kw, o, start, aad, plaintext, o)
+    kk_wipe_list(kw)
+    give back o.status() == 0
+}
+
+-- Open a message made by kk_aead_seal_next (nonce || ciphertext || tag).
+task kk_aead_open_sealed(key: ByteBuffer, aad: ByteBuffer, message: ByteBuffer, out: ByteBuffer) -> bool {
+    if not kk_aead_args_ok(key, aad, message, out) { give back false }
+    pilot len = message.length()
+    if len < KK_AEAD_NONCE + KK_AEAD_TAG or len - KK_AEAD_NONCE - KK_AEAD_TAG > KK_AEAD_MAX { give back false }
+    if not kk_aead_room(out, len - KK_AEAD_NONCE - KK_AEAD_TAG) { give back false }
+    pilot kw = kk_aead_key_words(key)
+    pilot fine = kk_aead_open_at(kw, message, 0, aad, message, KK_AEAD_NONCE, len - KK_AEAD_NONCE, out)
+    kk_wipe_list(kw)
+    give back fine and out.status() == 0
+}
+
+-- Zero the sealer (its key) and end it.
+task kk_aead_sealer_wipe(st: List<int>) -> void {
+    kk_wipe_list(st)
+}

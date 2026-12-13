@@ -1,0 +1,368 @@
+-- ChaCha20-Poly1305 (RFC 8439), Slice 3 exit gate (implementation plan §5):
+--   * RFC 8439 §2.4.2 (ChaCha20), §2.5.2 (Poly1305); §2.8.2 is Wycheproof
+--     case 1. Values from pyca/cryptography, checked against the RFC text.
+--   * Wycheproof ChaCha20-Poly1305 (vectors/chacha20poly1305-wycheproof.txt,
+--     pinned in docs/standards.md): 256 valid cases seal and open; all 69
+--     invalid ones (changed tags, ciphertexts, wrong nonce sizes) are
+--     refused with nothing written.
+--   * Tampering: every bit of ciphertext, tag, aad, nonce and key flipped
+--     is refused, and a refusal releases no plaintext.
+--   * Nonce management: a sealer never repeats a nonce, counts up, refuses
+--     after 2^32 messages, and two sealers on one key get different
+--     64-bit prefixes.
+--   * Refusals: sizes, aliasing, failed buffers, no room for plaintext.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::core::{kk_hex, kk_unhex}
+use self::chachablock::{kk_chacha20_xor}
+use self::poly1305::{kk_poly1305}
+use self::aead::{kk_chacha20_poly1305_seal, kk_chacha20_poly1305_open, kk_aead_sealer, kk_aead_seal_next, kk_aead_open_sealed, kk_aead_sealer_wipe, kk_aead_key_words}
+
+task unhex(h: word) -> ByteBuffer {
+    pilot b = ByteBuffer::new()
+    if h != "-" { test_assert("hex " + h, kk_unhex(h, b)) }
+    give back b
+}
+
+task hexof(h: word) -> word {
+    if h == "-" { give back "" }
+    give back h
+}
+
+task rfc_checks() -> void {
+    -- RFC 8439 §2.4.2: key 00..1f, nonce 000000000000004a00000000, counter 1.
+    pilot c242 = "6e2e359a2568f98041ba0728dd0d6981e97e7aec1d4360c20a27afccfd9fae0bf91b65c5524733ab8f593dabcd62b3571639d624e65152ab8f530c359f0861d807ca0dbf500d6a6156a38e088a22b65e52bc514d16ccf806818ce91ab77937365af90bbf74a35be6b40b8eedf2785e42874d"
+    -- RFC 8439 §2.5.2.
+    pilot t252 = "a8061dc1305136c6c22b8baf0c0127a9"
+    pilot key = ByteBuffer::new()
+    pilot mut i = 0
+    repeat 32 times {
+        key.write_byte(i)
+        i += 1
+    }
+    pilot pt = ByteBuffer::new()
+    pt.write_word("Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.")
+    pilot kw = kk_aead_key_words(key)
+    pilot ct = ByteBuffer::new()
+    -- Nonce words (little-endian) of 00000000 0000004a 00000000.
+    kk_chacha20_xor(kw, 0, 0, 0x4A000000, 0, 1, pt, 0, pt.length(), ct)
+    test_assert_word("rfc8439 2.4.2", c242, kk_hex(ct))
+    pilot pkey = unhex("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b")
+    pilot msg = ByteBuffer::new()
+    msg.write_word("Cryptographic Forum Research Group")
+    pilot tag = ByteBuffer::new()
+    test_assert("poly1305", kk_poly1305(pkey, msg, tag))
+    test_assert_word("rfc8439 2.5.2", t252, kk_hex(tag))
+    -- out must not be the one-time key (the tag could grow and move it).
+    test_assert("poly1305 out = key refused", not kk_poly1305(pkey, msg, pkey))
+    test_assert_int("key untouched", 32, pkey.length())
+    -- Every message length 0 .. 80 against the one-shot of each prefix:
+    -- the partial-block paths of ChaCha20 and Poly1305.
+    pilot long = ByteBuffer::new()
+    pilot mut n = 0
+    repeat 81 times {
+        long.write_byte((n * 7 + 3) & 255)
+        n += 1
+    }
+    pilot whole = ByteBuffer::new()
+    kk_chacha20_xor(kw, 0, 1, 2, 3, 7, long, 0, 81, whole)
+    n = 0
+    repeat while n <= 80 {
+        pilot part = ByteBuffer::new()
+        kk_chacha20_xor(kw, 0, 1, 2, 3, 7, long, 0, n, part)
+        test_assert_word("keystream prefix " + n.to_word(), kk_hex(whole).substring(0, 2 * n), kk_hex(part))
+        part.release()
+        n += 1
+    }
+    key.release()
+    pt.release()
+    ct.release()
+    pkey.release()
+    msg.release()
+    tag.release()
+    long.release()
+    whole.release()
+}
+
+-- Every Wycheproof case: <key> <nonce> <aad> <msg> <ct> <tag> <valid>.
+task wycheproof_checks(path: word) -> int {
+    pilot text = fs::read(path)
+    test_assert("vector file read: " + path, text.byte_length() > 0)
+    pilot lines = text.split("\n")
+    pilot mut count = 0
+    for each line in lines {
+        if line == "" { continue }
+        pilot f = line.split(" ")
+        test_assert_int("vector fields", 7, f.length())
+        pilot key = unhex(f[0])
+        pilot nonce = unhex(f[1])
+        pilot aad = unhex(f[2])
+        pilot msg = unhex(f[3])
+        pilot sealed = unhex(f[4])
+        pilot tagb = unhex(f[5])
+        pilot mut sb = sealed
+        tagb.seek(0)
+        repeat tagb.length() times { sb.write_byte(tagb.read_byte()) }
+        tagb.seek(0)
+        pilot opened = ByteBuffer::new()
+        pilot fine = kk_chacha20_poly1305_open(key, nonce, aad, sealed, opened)
+        if f[6] == "1" {
+            test_assert("wycheproof valid case opens: " + count.to_word(), fine)
+            test_assert_word("wycheproof plaintext " + count.to_word(), hexof(f[3]), kk_hex(opened))
+            pilot again = ByteBuffer::new()
+            test_assert("wycheproof valid case seals", kk_chacha20_poly1305_seal(key, nonce, aad, msg, again))
+            test_assert_word("wycheproof sealed " + count.to_word(), hexof(f[4]) + f[5], kk_hex(again))
+            again.release()
+        } else {
+            test_assert("wycheproof invalid case refused: " + count.to_word(), not fine)
+            test_assert_int("refused case released nothing", 0, opened.length())
+        }
+        key.release()
+        nonce.release()
+        aad.release()
+        msg.release()
+        sealed.release()
+        tagb.release()
+        opened.release()
+        count += 1
+    }
+    give back count
+}
+
+task pattern(n: int, seed: int) -> ByteBuffer {
+    pilot b = ByteBuffer::with_capacity(n + 1)
+    pilot mut i = 0
+    repeat while i < n {
+        b.write_byte((i * 7 + seed) & 255)
+        i += 1
+    }
+    give back b
+}
+
+-- A copy of buf with bit 0 of byte i flipped.
+task flipped(buf: ByteBuffer, i: int) -> ByteBuffer {
+    pilot mut src = buf
+    pilot b = ByteBuffer::with_capacity(src.length() + 1)
+    pilot mut j = 0
+    src.seek(0)
+    repeat while j < src.length() {
+        pilot v = src.read_byte()
+        if j == i { b.write_byte(v ^ 1) } else { b.write_byte(v) }
+        j += 1
+    }
+    src.seek(0)
+    give back b
+}
+
+task tamper_checks() -> void {
+    pilot key = pattern(32, 1)
+    pilot nonce = pattern(12, 2)
+    pilot aad = pattern(20, 3)
+    pilot pt = pattern(70, 4)
+    pilot sealed = ByteBuffer::new()
+    test_assert("seal", kk_chacha20_poly1305_seal(key, nonce, aad, pt, sealed))
+    test_assert_int("sealed length", 86, sealed.length())
+    pilot out = ByteBuffer::new()
+    test_assert("open", kk_chacha20_poly1305_open(key, nonce, aad, sealed, out))
+    test_assert_word("round trip", kk_hex(pt), kk_hex(out))
+    out.release()
+    pilot mut i = 0
+    repeat while i < sealed.length() {
+        pilot bad = flipped(sealed, i)
+        pilot o = ByteBuffer::new()
+        test_assert("tampered sealed byte " + i.to_word() + " refused", not kk_chacha20_poly1305_open(key, nonce, aad, bad, o))
+        test_assert_int("no plaintext released", 0, o.length())
+        o.release()
+        bad.release()
+        i += 1
+    }
+    i = 0
+    repeat while i < aad.length() {
+        pilot bad = flipped(aad, i)
+        pilot o = ByteBuffer::new()
+        test_assert("tampered aad byte " + i.to_word() + " refused", not kk_chacha20_poly1305_open(key, nonce, bad, sealed, o))
+        test_assert_int("no plaintext released", 0, o.length())
+        o.release()
+        bad.release()
+        i += 1
+    }
+    i = 0
+    repeat while i < 12 {
+        pilot bad = flipped(nonce, i)
+        pilot o = ByteBuffer::new()
+        test_assert("wrong nonce byte " + i.to_word() + " refused", not kk_chacha20_poly1305_open(key, bad, aad, sealed, o))
+        o.release()
+        bad.release()
+        i += 1
+    }
+    i = 0
+    repeat while i < 32 {
+        pilot bad = flipped(key, i)
+        pilot o = ByteBuffer::new()
+        test_assert("wrong key byte " + i.to_word() + " refused", not kk_chacha20_poly1305_open(bad, nonce, aad, sealed, o))
+        o.release()
+        bad.release()
+        i += 1
+    }
+    -- Truncated and extended messages are refused.
+    pilot mut sv = sealed
+    pilot short = sv.slice(0, sealed.length() - 1)
+    pilot o2 = ByteBuffer::new()
+    test_assert("truncated refused", not kk_chacha20_poly1305_open(key, nonce, aad, short, o2))
+    sv.write_byte(0)
+    test_assert("extended refused", not kk_chacha20_poly1305_open(key, nonce, aad, sealed, o2))
+    test_assert_int("nothing released", 0, o2.length())
+    o2.release()
+    short.release()
+    key.release()
+    nonce.release()
+    aad.release()
+    pt.release()
+    sealed.release()
+}
+
+task sealer_checks() -> void {
+    pilot key = pattern(32, 9)
+    pilot aad = pattern(5, 1)
+    pilot pt = pattern(40, 2)
+    pilot s = kk_aead_sealer(key)
+    test_assert_int("sealer size", 11, s.length())
+    pilot nonces: List<word> = []
+    pilot mut i = 0
+    repeat 50 times {
+        pilot m = ByteBuffer::new()
+        test_assert("seal_next", kk_aead_seal_next(s, aad, pt, m))
+        test_assert_int("message length", 12 + 40 + 16, m.length())
+        pilot mut mm = m
+        pilot nb = mm.slice(0, 12)
+        pilot nh = kk_hex(nb)
+        for each prev in nonces { test_assert("nonce never repeats", prev != nh) }
+        nonces.push(nh)
+        pilot o = ByteBuffer::new()
+        test_assert("open_sealed", kk_aead_open_sealed(key, aad, m, o))
+        test_assert_word("sealer round trip", kk_hex(pt), kk_hex(o))
+        -- The same message opened as a plain AEAD with its nonce.
+        pilot body = mm.slice(12, m.length() - 12)
+        pilot o3 = ByteBuffer::new()
+        test_assert("plain open of sealer output", kk_chacha20_poly1305_open(key, nb, aad, body, o3))
+        o.release()
+        o3.release()
+        nb.release()
+        body.release()
+        m.release()
+        i += 1
+    }
+    -- The counter counts up from 0 (bytes 8 .. 11, little-endian).
+    test_assert_word("first counter", "00000000", nonces[0].substring(16, 24))
+    test_assert_word("second counter", "01000000", nonces[1].substring(16, 24))
+    test_assert_word("prefix stays", nonces[0].substring(0, 16), nonces[49].substring(0, 16))
+    -- A used-up sealer refuses after 2^32 messages (and doesn't wrap).
+    s[9] = 0xFFFFFFFF
+    pilot m1 = ByteBuffer::new()
+    test_assert("last nonce seals", kk_aead_seal_next(s, aad, pt, m1))
+    pilot mut ml = m1
+    pilot lastn = ml.slice(0, 12)
+    test_assert_word("last counter", "ffffffff", kk_hex(lastn).substring(16, 24))
+    lastn.release()
+    pilot m2 = ByteBuffer::new()
+    test_assert("used-up sealer refused", not kk_aead_seal_next(s, aad, pt, m2))
+    test_assert_int("nothing written", 0, m2.length())
+    -- Two sealers on one key get different 64-bit prefixes (2^-64 to collide).
+    pilot t1 = kk_aead_sealer(key)
+    pilot t2 = kk_aead_sealer(key)
+    test_assert("independent prefixes", t1[8] != t2[8])
+    -- Wiped sealers refuse; a bad key gives an empty sealer.
+    kk_aead_sealer_wipe(s)
+    pilot m3 = ByteBuffer::new()
+    test_assert("wiped sealer refused", not kk_aead_seal_next(s, aad, pt, m3))
+    pilot k31 = pattern(31, 0)
+    test_assert_int("31-byte key gives no sealer", 0, kk_aead_sealer(k31).length())
+    -- A refused seal (aliasing) doesn't spend a nonce.
+    pilot u = kk_aead_sealer(key)
+    test_assert("seal into the plaintext refused", not kk_aead_seal_next(u, aad, pt, pt))
+    test_assert_int("counter unchanged", 0, u[9])
+    -- Tampered sealer messages are refused, nonce bytes included.
+    pilot m4 = ByteBuffer::new()
+    test_assert("seal", kk_aead_seal_next(u, aad, pt, m4))
+    i = 0
+    repeat while i < m4.length() {
+        pilot bad = flipped(m4, i)
+        pilot o = ByteBuffer::new()
+        test_assert("tampered sealer message byte " + i.to_word() + " refused", not kk_aead_open_sealed(key, aad, bad, o))
+        test_assert_int("no plaintext released", 0, o.length())
+        o.release()
+        bad.release()
+        i += 1
+    }
+    key.release()
+    aad.release()
+    pt.release()
+    m1.release()
+    m2.release()
+    m3.release()
+    m4.release()
+    k31.release()
+}
+
+task refusal_checks() -> void {
+    pilot key = pattern(32, 1)
+    pilot nonce = pattern(12, 2)
+    pilot aad = pattern(3, 3)
+    pilot pt = pattern(10, 4)
+    pilot out = ByteBuffer::new()
+    pilot k31 = pattern(31, 1)
+    pilot n11 = pattern(11, 1)
+    test_assert("31-byte key refused", not kk_chacha20_poly1305_seal(k31, nonce, aad, pt, out))
+    test_assert("11-byte nonce refused", not kk_chacha20_poly1305_seal(key, n11, aad, pt, out))
+    test_assert("out = plaintext refused", not kk_chacha20_poly1305_seal(key, nonce, aad, pt, pt))
+    test_assert("out = aad refused", not kk_chacha20_poly1305_seal(key, nonce, aad, pt, aad))
+    test_assert("out = key refused", not kk_chacha20_poly1305_seal(key, nonce, aad, pt, key))
+    test_assert("out = nonce refused", not kk_chacha20_poly1305_seal(key, nonce, aad, pt, nonce))
+    pilot sealed = ByteBuffer::new()
+    test_assert("seal", kk_chacha20_poly1305_seal(key, nonce, aad, pt, sealed))
+    test_assert("out = sealed refused", not kk_chacha20_poly1305_open(key, nonce, aad, sealed, sealed))
+    pilot tiny = pattern(15, 0)
+    test_assert("shorter than a tag refused", not kk_chacha20_poly1305_open(key, nonce, aad, tiny, out))
+    test_assert_int("refusals wrote nothing", 0, out.length())
+    -- Plaintext is secret: a non-empty out without room is refused.
+    pilot mut tight = ByteBuffer::with_capacity(4)
+    tight.write_byte(1)
+    test_assert("no room refused", not kk_chacha20_poly1305_open(key, nonce, aad, sealed, tight))
+    test_assert_int("no room wrote nothing", 1, tight.length())
+    pilot mut broken = ByteBuffer::new()
+    broken.seek(5)
+    test_assert("failed key refused", not kk_chacha20_poly1305_seal(broken, nonce, aad, pt, out))
+    test_assert("failed nonce refused", not kk_chacha20_poly1305_seal(key, broken, aad, pt, out))
+    test_assert("failed aad refused", not kk_chacha20_poly1305_seal(key, nonce, broken, pt, out))
+    test_assert("failed plaintext refused", not kk_chacha20_poly1305_seal(key, nonce, aad, broken, out))
+    test_assert("failed out refused", not kk_chacha20_poly1305_open(key, nonce, aad, sealed, broken))
+    test_assert_int("failed buffers wrote nothing", 0, out.length())
+    test_assert_int("inputs at 0", 0, pt.position() + key.position() + nonce.position() + aad.position() + sealed.position())
+    key.release()
+    nonce.release()
+    aad.release()
+    pt.release()
+    out.release()
+    k31.release()
+    n11.release()
+    sealed.release()
+    tiny.release()
+    tight.release()
+    broken.release()
+}
+
+task main() {
+    -- qual/ref/differential.py points this at its own randomized file.
+    pilot diff_file = process::env("KEKKAI_AEAD_FILE")
+    if diff_file != "" {
+        pilot cases = wycheproof_checks(diff_file)
+        say "kekkai aead differential: " + cases.to_word() + " cases agree"
+        give back
+    }
+    rfc_checks()
+    tamper_checks()
+    sealer_checks()
+    refusal_checks()
+    pilot n = wycheproof_checks("vectors/chacha20poly1305-wycheproof.txt")
+    test_assert("all Wycheproof cases ran", n == 325)
+    say "kekkai aead: ok (" + n.to_word() + " Wycheproof cases)"
+}

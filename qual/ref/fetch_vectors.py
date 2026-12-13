@@ -8,6 +8,15 @@ FREAK tests read (FREAK V3.5 has no JSON-to-bytes path that's worth
 trusting for this):
 
   vectors/fips202-acvp.txt   <alg> <out_bytes> <msg_hex or -> <digest_hex>
+  vectors/fips180-acvp.txt   <alg> <msg_hex or -> <digest_hex>
+  vectors/fips198-acvp.txt   <alg> <key_hex> <msg_hex or -> <mac_hex (may be truncated)>
+  vectors/hkdf-wycheproof.txt  <alg> <ikm> <salt> <info> <size> <okm> <1 valid / 0 invalid>
+  vectors/hmac-wycheproof.txt  <alg> <key> <msg> <tag> <1 valid / 0 invalid>
+  vectors/pbkdf2.txt         <alg> <password> <salt> <iterations> <dk_len> <dk>
+                             (ACVP PBKDF and Wycheproof PBKDF2 cases)
+  vectors/chacha20poly1305-wycheproof.txt
+                             <key> <nonce> <aad> <msg> <ct> <tag> <1 valid / 0 invalid>
+                             (empty fields are -)
   vectors/fips203-keygen.txt <set> <d> <z> <ek> <dk>
   vectors/fips203-encap.txt  <set> <ek> <m> <c> <k>
   vectors/fips203-decap.txt  <set> <dk> <c> <k>
@@ -38,8 +47,35 @@ PINS = {
     "SHA3-512-2.0": "b0521468a178f7fd362d63319aa69b708885d08f0c71cee99ac70729f5bdf64b",
     "SHAKE-128-FIPS202": "1cbebb33db1f7e86ca265f89705dfac95cf90e8e0807b378e088af42cd0ae5db",
     "SHAKE-256-FIPS202": "a9348d17e009cad62a2baa70160353f5bca936a27116f60dd5811f39b91c6991",
+    "SHA2-224-1.0": "288d0a4dbec49759c63462ca9e4bd82b794e27f50605c8fca7fad0a415649ca9",
+    "SHA2-256-1.0": "a7e0bf4f5c661f1787b343bf3ae1a809b1e62f8fb2c8a627791510d03a570a6c",
+    "SHA2-384-1.0": "b22d80da99444af78feecaaae49493ee6189f1e6675e49db8764fb77bf16e847",
+    "SHA2-512-1.0": "2b514c517a2ef150d240efc52fdb2c4127925f0b4291b5a5b9153515e0ec7478",
+    "HMAC-SHA2-224-1.0": "71e85e571da7d30e8125c719799012991167b04b29d04ffe3a956b69b377ae0a",
+    "HMAC-SHA2-256-1.0": "6823ea87534e3d1317acaebb29110a0535fcc3a6d2621ca5ec6e14563bbbdbd4",
+    "HMAC-SHA2-384-1.0": "47a2937d640dd0bc06770c6f42ccf34b5c66d3ee14de788166e5858992c2ff11",
+    "HMAC-SHA2-512-1.0": "7ec25d51a11b12531c92e8b8e21bc5317546e1ce931e2a670db2573bd5664fbf",
+    "PBKDF-1.0": "09d0742e01e1ddfa484eeb1cbae3d2061620ebd6dc85fdabdbb2679713a6269f",
     "ML-KEM-keyGen-FIPS203": "1708c2d54d17a53577cd56694c002ef7a6687baaf05d567a077fee770a56d713",
     "ML-KEM-encapDecap-FIPS203": "42d4cf0816c9998fd43259ffd28773944be096a94dff2140346fa3f6de75f055",
+}
+# Wycheproof (C2SP/wycheproof) for HKDF, whose NIST KDA sets need the SP
+# 800-56C fixed-info builder, and for HMAC verification (invalid tags).
+WYCHEPROOF_COMMIT = "c0cfeee0654850a5f407628a00381e6e685227cd"
+WYCHEPROOF_BASE = f"https://raw.githubusercontent.com/C2SP/wycheproof/{WYCHEPROOF_COMMIT}/testvectors_v1"
+WYCHEPROOF_PINS = {
+    "hkdf_sha256_test": "bb2b462a38b251cb52a2aede706d6d4b62b26864f4e80c95497507ddb07c5f1e",
+    "hkdf_sha384_test": "69ff6ea3657bb9c1b8cdffbbb4e7832353d08fd15c0d9997b03f7a6b180e3678",
+    "hkdf_sha512_test": "bb9a21f4e86041caf5d7792b030349f8ff289087f195b2fbc0fc0afc39deca6f",
+    "hmac_sha224_test": "9b3a2470fe5bc8aa2d3e55f19772dc1f88fda897863ed4eaa4d8536c244c320b",
+    "hmac_sha256_test": "2d201cfa61d1bf95e6f5d07d96634b4a348b31e8eaa277ad7c8d09677b7a743f",
+    "hmac_sha384_test": "28b9776e979dd755d852ca471043ea6cedce8b15f7a28abdf6ea9efd982b43c0",
+    "hmac_sha512_test": "b6c90477bdb4a6fc8ee3d1f7b2c0b69a8dfffab34718abaa6cabd71cc2ba1207",
+    "pbkdf2_hmacsha224_test": "e6c835600fe798c5da9ee33cf4f17ca9ceff520d492529b2e190a2c774f2fe9b",
+    "pbkdf2_hmacsha256_test": "1bf37af2cefe40c829ee9ecebb3505bb6424be8824bc97aa3e1c2076e860d192",
+    "pbkdf2_hmacsha384_test": "892613e78d38f1b81df77f1321a59a9fbf6d5c5d1c702126b9f709d7fd242483",
+    "pbkdf2_hmacsha512_test": "6a764a448b7a283478340d58f5dc20455524e8589a935fb0d66fb851e997b1c8",
+    "chacha20_poly1305_test": "fe61d25f90e1bde4461d00eafe61049e5f29bd999f36b766df9cda90906ad53d",
 }
 HASH_NAMES = {"SHA3-224": "sha3-224", "SHA3-256": "sha3-256", "SHA3-384": "sha3-384",
               "SHA3-512": "sha3-512", "SHAKE-128": "shake128", "SHAKE-256": "shake256"}
@@ -59,7 +95,7 @@ def load(name, local):
 
 def fips202(local, report):
     lines = []
-    for name in [n for n in PINS if n.startswith("SHA")]:
+    for name in [n for n in PINS if n.startswith("SHA3") or n.startswith("SHAKE")]:
         doc = load(name, local)
         alg = HASH_NAMES[doc["algorithm"]]
         kept = skipped = other = 0
@@ -81,6 +117,111 @@ def fips202(local, report):
         report.append(f"{name}: {kept} AFT byte cases kept, {skipped} bit-oriented skipped, "
                       f"{other} MCT/LDT cases not in this file")
     (ROOT / "vectors" / "fips202-acvp.txt").write_text("\n".join(lines) + "\n", encoding="ascii")
+
+
+def fips180(local, report):
+    lines = []
+    for name in [n for n in PINS if n.startswith("SHA2-")]:
+        doc = load(name, local)
+        alg = doc["algorithm"].replace("SHA2-", "sha")
+        kept = skipped = other = 0
+        for group in doc["testGroups"]:
+            if group["testType"] != "AFT":
+                # MCT / LDT need the iterated or multi-GiB procedures; see
+                # qual/ref/differential.py.
+                other += len(group["tests"])
+                continue
+            for t in group["tests"]:
+                bits = int(t["len"])
+                if bits % 8:
+                    skipped += 1
+                    continue
+                msg = t["msg"][: bits // 4].lower() or "-"
+                lines.append(f"{alg} {msg} {t['md'].lower()}")
+                kept += 1
+        report.append(f"{name}: {kept} AFT byte cases kept, {skipped} bit-oriented skipped, "
+                      f"{other} MCT/LDT cases not in this file")
+    (ROOT / "vectors" / "fips180-acvp.txt").write_text("\n".join(lines) + "\n", encoding="ascii")
+
+
+def fips198(local, report):
+    lines = []
+    for name in [n for n in PINS if n.startswith("HMAC-")]:
+        doc = load(name, local)
+        alg = doc["algorithm"].replace("HMAC-SHA2-", "hmac-sha")
+        kept = skipped = 0
+        for group in doc["testGroups"]:
+            key_bits, msg_bits, mac_bits = group["keyLen"], group["msgLen"], group["macLen"]
+            for t in group["tests"]:
+                if key_bits % 8 or msg_bits % 8 or mac_bits % 8:
+                    skipped += 1
+                    continue
+                key = t["key"][: key_bits // 4].lower() or "-"
+                msg = t["msg"][: msg_bits // 4].lower() or "-"
+                lines.append(f"{alg} {key} {msg} {t['mac'][: mac_bits // 4].lower()}")
+                kept += 1
+        report.append(f"{name}: {kept} AFT byte cases kept, {skipped} bit-oriented skipped")
+    (ROOT / "vectors" / "fips198-acvp.txt").write_text("\n".join(lines) + "\n", encoding="ascii")
+
+
+def load_wycheproof(name, local):
+    if local:
+        data = (Path(local) / f"{name}.json").read_bytes()
+    else:
+        with urllib.request.urlopen(f"{WYCHEPROOF_BASE}/{name}.json", timeout=120) as r:
+            data = r.read()
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != WYCHEPROOF_PINS[name]:
+        sys.exit(f"{name}: SHA-256 {digest} does not match the pin {WYCHEPROOF_PINS[name]}; refusing it")
+    return json.loads(data)
+
+
+def wycheproof(local, report):
+    def f(h):
+        return h.lower() or "-"
+    hkdf, mac, pbkdf, aead = [], [], [], []
+    for name in WYCHEPROOF_PINS:
+        doc = load_wycheproof(name, local)
+        alg = name.replace("_test", "").replace("_", "-")
+        for g in doc["testGroups"]:
+            for t in g["tests"]:
+                ok = {"valid": 1, "invalid": 0}[t["result"]]
+                if name.startswith("chacha20"):
+                    if ok and len(t["iv"]) != 24:
+                        sys.exit("a valid ChaCha20-Poly1305 case with a non-96-bit nonce")
+                    aead.append(f"{f(t['key'])} {f(t['iv'])} {f(t['aad'])} {f(t['msg'])} "
+                                f"{f(t['ct'])} {f(t['tag'])} {ok}")
+                elif name.startswith("pbkdf2"):
+                    assert ok == 1, name
+                    alg = "pbkdf2-sha" + name[len("pbkdf2_hmacsha"):].replace("_test", "")
+                    pbkdf.append(f"{alg} {f(t['password'])} {f(t['salt'])} {t['iterationCount']} "
+                                 f"{t['dkLen']} {f(t['dk'])}")
+                elif name.startswith("hkdf"):
+                    hkdf.append(f"{alg} {f(t['ikm'])} {f(t['salt'])} {f(t['info'])} {t['size']} {f(t['okm'])} {ok}")
+                else:
+                    mac.append(f"{alg} {f(t['key'])} {f(t['msg'])} {f(t['tag'])} {ok}")
+    (ROOT / "vectors" / "hkdf-wycheproof.txt").write_text("\n".join(hkdf) + "\n", encoding="ascii")
+    (ROOT / "vectors" / "hmac-wycheproof.txt").write_text("\n".join(mac) + "\n", encoding="ascii")
+    (ROOT / "vectors" / "chacha20poly1305-wycheproof.txt").write_text("\n".join(aead) + "\n", encoding="ascii")
+    report.append(f"Wycheproof: {len(hkdf)} HKDF cases, {len(mac)} HMAC cases, "
+                  f"{len(pbkdf)} PBKDF2 cases, {len(aead)} ChaCha20-Poly1305 cases")
+    return pbkdf
+
+
+def pbkdf(local, report, wycheproof_rows):
+    rows = []
+    doc = load("PBKDF-1.0", local)
+    for g in doc["testGroups"]:
+        alg = g["hmacAlg"].replace("SHA2-", "pbkdf2-sha")
+        for t in g["tests"]:
+            if t["keyLen"] % 8:
+                sys.exit("PBKDF: a bit-oriented key length; teach the converter first")
+            # ACVP passwords are text; Kekkai takes bytes (their UTF-8).
+            pw = t["password"].encode("utf-8").hex() or "-"
+            rows.append(f"{alg} {pw} {t['salt'].lower() or '-'} {t['iterationCount']} "
+                        f"{t['keyLen'] // 8} {t['derivedKey'].lower()}")
+    report.append(f"PBKDF-1.0: {len(rows)} AFT cases")
+    (ROOT / "vectors" / "pbkdf2.txt").write_text("\n".join(rows + wycheproof_rows) + "\n", encoding="ascii")
 
 
 def fips203(local, report):
@@ -110,10 +251,14 @@ def fips203(local, report):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--from", dest="local", help="local gen-val/json-files directory")
+    ap.add_argument("--wycheproof", help="local wycheproof testvectors_v1 directory")
     args = ap.parse_args()
     (ROOT / "vectors").mkdir(exist_ok=True)
     report = []
     fips202(args.local, report)
+    fips180(args.local, report)
+    fips198(args.local, report)
+    pbkdf(args.local, report, wycheproof(args.wycheproof, report))
     fips203(args.local, report)
     print("\n".join(report))
 
