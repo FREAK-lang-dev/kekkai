@@ -40,6 +40,16 @@ mlkem    Random d, z, m per case for ML-KEM-512/768/1024. Expected answers
          512 (and for dk bytes) kyber-py is the only reference: the report
          says so per case. Kekkai then checks every case through
          tests/mlkem_test.fk (KEKKAI_FIPS203_DIR).
+x25519   Random scalars and u-coordinates (a quarter with the top bit set,
+         some u at or above p, which RFC 7748 reduces) against
+         pyca/cryptography (OpenSSL) and PyCryptodome. An all-zero result
+         must be refused; Kekkai checks every case through
+         tests/x25519_test.fk (KEKKAI_X25519_FILE).
+ed25519  Random seeds and messages (0..300 bytes): public key and signature
+         from pyca/cryptography and PyCryptodome (deterministic, so they
+         must be equal), and one signature with a random bit flipped that
+         both must refuse. Kekkai derives, signs, verifies and refuses the
+         same (tests/ed25519_test.fk, KEKKAI_ED25519_FILE).
 
 The seed is printed and recorded so any run can be replayed:
 
@@ -50,6 +60,8 @@ The seed is printed and recorded so any run can be replayed:
     python3 -I qual/ref/differential.py aead --freak /path/to/freak --cases 600
     python3 -I qual/ref/differential.py gcm --freak /path/to/freak --cases 600
     python3 -I qual/ref/differential.py argon2 --freak /path/to/freak --cases 200
+    python3 -I qual/ref/differential.py x25519 --freak /path/to/freak --cases 600
+    python3 -I qual/ref/differential.py ed25519 --freak /path/to/freak --cases 600
 """
 import argparse
 import hashlib
@@ -439,6 +451,121 @@ def mlkem(args):
     return 0 if report["verdict"] == "PASS" else 1
 
 
+def run_kekkai(args, source, env_name, rows, name, report):
+    with tempfile.TemporaryDirectory(prefix="kekkai-diff-") as tmp:
+        vec = Path(tmp) / f"{name}-diff.txt"
+        vec.write_text("\n".join(rows) + "\n", encoding="ascii")
+        exe = Path(tmp) / f"{name}_test"
+        build(args.freak, source, args.backend, args.opt, exe)
+        p = subprocess.run([str(exe)], cwd=ROOT, capture_output=True, text=True,
+                           env=dict(os.environ, **{env_name: str(vec)}))
+    want = f"kekkai {name} differential: {len(rows)} cases agree"
+    report["kekkai_exit"] = p.returncode
+    report["kekkai_output"] = (p.stdout + p.stderr)[-2000:]
+    report["verdict"] = "PASS" if p.returncode == 0 and want in p.stdout else "FAIL"
+    print(json.dumps(report, indent=2))
+    return 0 if report["verdict"] == "PASS" else 1
+
+
+P25519 = (1 << 255) - 19
+
+
+def x25519(args):
+    try:
+        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+        from Crypto.Protocol.DH import import_x25519_private_key, import_x25519_public_key, key_agreement
+    except ImportError:
+        sys.exit("not testable: pyca/cryptography and PyCryptodome are needed")
+    seed = args.seed if args.seed is not None else random.SystemRandom().randrange(2**32)
+    rng = random.Random(seed)
+    rows, bad, single = [], [], 0
+    for _ in range(args.cases):
+        k = bytes(rng.getrandbits(8) for _ in range(32))
+        pick = rng.random()
+        if pick < 0.05:
+            # u at or just above p (RFC 7748 §5 reduces it), top bit random.
+            u = (P25519 + rng.randrange(19)).to_bytes(32, "little")
+        else:
+            u = bytes(rng.getrandbits(8) for _ in range(32))
+        if rng.random() < 0.25:
+            u = u[:31] + bytes([u[31] | 0x80])
+        try:
+            a = X25519PrivateKey.from_private_bytes(k).exchange(X25519PublicKey.from_public_bytes(u))
+        except ValueError:
+            a = bytes(32)    # OpenSSL refuses an all-zero result
+        # PyCryptodome refuses some u (non-canonical, low order) outright;
+        # it is a second opinion where it answers.
+        try:
+            b = key_agreement(static_priv=import_x25519_private_key(k),
+                              static_pub=import_x25519_public_key(u), kdf=lambda x: x)
+        except ValueError:
+            b = None
+            single += 1
+        if b is not None and b != a:
+            bad.append({"k": k.hex(), "u": u.hex(), "pyca": a.hex(), "pycryptodome": b.hex()})
+            continue
+        rows.append(f"{k.hex()} {u.hex()} {a.hex()} valid differential")
+    report = {"seed": seed, "cases": len(rows), "pyca_only_cases": single,
+              "reference_disagreements": bad, "backend": args.backend, "opt": args.opt}
+    if bad:
+        print(json.dumps(report, indent=2))
+        sys.exit("the references disagree: investigate against RFC 7748 before anything else")
+    return run_kekkai(args, "tests/x25519_test.fk", "KEKKAI_X25519_FILE", rows, "x25519", report)
+
+
+def ed25519(args):
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.exceptions import InvalidSignature
+        from Crypto.PublicKey import ECC
+        from Crypto.Signature import eddsa
+    except ImportError:
+        sys.exit("not testable: pyca/cryptography and PyCryptodome are needed")
+    seed = args.seed if args.seed is not None else random.SystemRandom().randrange(2**32)
+    rng = random.Random(seed)
+    raw = (serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    rows, bad = [], []
+    for _ in range(args.cases):
+        sk = bytes(rng.getrandbits(8) for _ in range(32))
+        msg = bytes(rng.getrandbits(8) for _ in range(rng.choice((0, 1, 32, 64, 111, 112, 113, rng.randint(0, 300)))))
+        key = Ed25519PrivateKey.from_private_bytes(sk)
+        pk = key.public_key().public_bytes(*raw)
+        sig = key.sign(msg)
+        other = ECC.construct(curve="ed25519", seed=sk)
+        pk2 = other.public_key().export_key(format="raw")
+        sig2 = eddsa.new(other, "rfc8032").sign(msg)
+        flip = rng.randrange(512 + 8 * len(msg))
+        bad_sig, bad_msg = bytearray(sig), bytearray(msg)
+        if flip < 512:
+            bad_sig[flip >> 3] ^= 1 << (flip & 7)
+        else:
+            flip -= 512
+            bad_msg[flip >> 3] ^= 1 << (flip & 7)
+        refused = []
+        try:
+            Ed25519PublicKey.from_public_bytes(pk).verify(bytes(bad_sig), bytes(bad_msg))
+            refused.append(False)
+        except InvalidSignature:
+            refused.append(True)
+        try:
+            eddsa.new(ECC.construct(curve="ed25519", seed=sk).public_key(), "rfc8032").verify(bytes(bad_msg), bytes(bad_sig))
+            refused.append(False)
+        except ValueError:
+            refused.append(True)
+        if pk != pk2 or sig != sig2 or refused != [True, True]:
+            bad.append({"seed": sk.hex(), "msg": msg.hex()})
+            continue
+        f = lambda b: b.hex() or "-"
+        rows.append(f"{sk.hex()} {pk.hex()} {f(msg)} {sig.hex()} {f(bytes(bad_msg))} {bad_sig.hex()}")
+    report = {"seed": seed, "cases": len(rows), "reference_disagreements": bad,
+              "backend": args.backend, "opt": args.opt}
+    if bad:
+        print(json.dumps(report, indent=2))
+        sys.exit("the references disagree: investigate against RFC 8032 before anything else")
+    return run_kekkai(args, "tests/ed25519_test.fk", "KEKKAI_ED25519_FILE", rows, "ed25519", report)
+
+
 def positive_int(text):
     """--cases: a run with no cases would compare nothing and still pass."""
     n = int(text)
@@ -486,7 +613,19 @@ def main():
     a.add_argument("--seed", type=int)
     a.add_argument("--backend", default="llvm", choices=("llvm", "c"))
     a.add_argument("--opt", type=int, default=2)
+    for name, n, what in (("x25519", 600, "X25519 against pyca + PyCryptodome"),
+                          ("ed25519", 600, "Ed25519 against pyca + PyCryptodome")):
+        c = sub.add_parser(name, help=what)
+        c.add_argument("--freak", required=True)
+        c.add_argument("--cases", type=positive_int, default=n)
+        c.add_argument("--seed", type=int)
+        c.add_argument("--backend", default="llvm", choices=("llvm", "c"))
+        c.add_argument("--opt", type=int, default=2)
     args = ap.parse_args()
+    if args.mode == "x25519":
+        return x25519(args)
+    if args.mode == "ed25519":
+        return ed25519(args)
     if args.mode == "argon2":
         return argon2(args)
     if args.mode == "aead":
