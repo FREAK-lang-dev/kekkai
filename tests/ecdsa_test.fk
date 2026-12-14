@@ -67,7 +67,9 @@ task rfc6979_checks() -> void {
     rfc_case(384, 512, k384, q384, "test", "a0d5d090c9980faf3c2ce57b7ae951d31977dd11c775d314af55f76c676447d06fb6495cd21b4b6e340fc236584fb277976984e59b4c77b0e8e4460dca3d9f20e07b9bb1f63beefaf576f6b2e8b224634a2092cd3792e0159ad9cee37659c736")
 }
 
--- Every case: <curve> <hash> <der|p1363> <public> <msg> <sig> <result> <flags>.
+-- Every case: <curve> <hash> <der|p1363> <public> <msg> <sig> <result> <flags>,
+-- and from qual/ref/differential.py sometimes <private>: then the RFC 6979
+-- signature Kekkai makes must be sig byte for byte.
 task wycheproof_checks(path: word) -> int {
     pilot body = fs::read(path)
     test_assert("vector file read: " + path, body.byte_length() > 0)
@@ -75,7 +77,7 @@ task wycheproof_checks(path: word) -> int {
     for each line in body.split("\n") {
         if line == "" { continue }
         pilot f = line.split(" ")
-        test_assert_int("vector fields", 8, f.length())
+        test_assert("vector fields", f.length() == 8 or f.length() == 9)
         test_assert("known result " + f[6], f[6] == "valid" or f[6] == "invalid")
         pilot c = f[0].to_int()
         pilot h = f[1].to_int()
@@ -88,6 +90,18 @@ task wycheproof_checks(path: word) -> int {
             test_assert("wycheproof valid verifies: " + f[7] + " " + f[5], good)
         } else {
             test_assert("wycheproof invalid refused: " + f[7] + " " + f[5], not good)
+        }
+        if f.length() == 9 {
+            pilot d = unhex(f[8])
+            pilot mine = ByteBuffer::new()
+            if f[2] == "der" {
+                test_assert("differential DER sign", kk_ecdsa_sign(c, h, d, m, mine))
+            } else {
+                test_assert("differential raw sign", kk_ecdsa_sign_raw(c, h, d, m, mine))
+            }
+            test_assert_word("differential signature " + f[5], f[5], kk_hex(mine))
+            d.release()
+            mine.release()
         }
         q.release()
         m.release()
