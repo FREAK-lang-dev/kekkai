@@ -107,6 +107,13 @@ kk_mlkem_dk_bytes = "mlkem::kk_mlkem_dk_bytes"
 kk_mlkem_ct_bytes = "mlkem::kk_mlkem_ct_bytes"
 kk_mlkem_keygen_derand = "mlkem::kk_mlkem_keygen_derand"
 kk_mlkem_encaps_derand = "mlkem::kk_mlkem_encaps_derand"
+kk_x25519 = "x25519::kk_x25519"
+kk_x25519_public = "x25519::kk_x25519_public"
+kk_x25519_keypair = "x25519::kk_x25519_keypair"
+kk_ed25519_public = "ed25519::kk_ed25519_public"
+kk_ed25519_keypair = "ed25519::kk_ed25519_keypair"
+kk_ed25519_sign = "ed25519::kk_ed25519_sign"
+kk_ed25519_verify = "ed25519::kk_ed25519_verify"
 
 [tests]
 capability = "tests/capability_test.fk"
