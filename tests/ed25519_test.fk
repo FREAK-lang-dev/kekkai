@@ -141,6 +141,13 @@ task tampering() -> void {
     test_assert("keypair signs", kk_ed25519_sign(s1, m, sg))
     test_assert("keypair verifies", kk_ed25519_verify(p1, m, sg))
     test_assert("other key refused", not kk_ed25519_verify(pk, m, sg))
+    -- An empty seed output is reserved to 32 bytes up front, not grown
+    -- byte by byte (20 bytes of room would double to 40 and leave the
+    -- first 20 seed bytes in freed storage).
+    pilot roomy = ByteBuffer::with_capacity(20)
+    pilot rp = ByteBuffer::new()
+    test_assert("keypair into a 20-byte seed output", kk_ed25519_keypair(roomy, rp))
+    test_assert_int("seed output reserved, not grown", 32, roomy.capacity())
 }
 
 -- Every case: <seed> <public> <msg> <sig> <bad msg> <bad sig>, from

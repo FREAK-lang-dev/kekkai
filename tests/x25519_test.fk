@@ -115,6 +115,16 @@ task refusals() -> void {
     full.write_byte(7)
     test_assert("output that would grow refused", not kk_x25519(k, u, full))
     test_assert_int("full output untouched", 1, full.length())
+    -- An empty secret output is reserved to 32 bytes up front. Left to
+    -- grow byte by byte, 20 bytes of room would double to 40 and leave
+    -- the first 20 secret bytes in freed storage.
+    pilot roomy = ByteBuffer::with_capacity(20)
+    test_assert("empty 20-byte output takes the secret", kk_x25519(k, u, roomy))
+    test_assert_int("secret output reserved, not grown", 32, roomy.capacity())
+    pilot ks = ByteBuffer::with_capacity(20)
+    pilot kp = ByteBuffer::new()
+    test_assert("keypair into a 20-byte secret output", kk_x25519_keypair(ks, kp))
+    test_assert_int("keypair secret reserved, not grown", 32, ks.capacity())
     pilot mut bad = ByteBuffer::new()
     bad.seek(5)
     test_assert("output with a status refused", not kk_x25519(k, u, bad))
