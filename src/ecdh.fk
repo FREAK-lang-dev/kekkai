@@ -1,0 +1,121 @@
+-- ===================================================================
+-- kekkai::ecdh: P-256 / P-384 keys and ECDH (SP 800-56A Rev. 3)
+-- ===================================================================
+--   kk_ec_public(c, priv, out) -> bool        public key: [d]G, SEC1 04 X Y
+--   kk_ec_keypair(c, priv_out, public_out) -> bool
+--   kk_ecdh(c, priv, peer, out) -> bool       shared secret: x of [d]Q
+--   kk_ec_check_public(c, key) -> bool        SEC1 public-key validation
+--
+-- c is the curve size: 256 (P-256, secp256r1) or 384 (P-384,
+-- secp384r1). A private key is c / 8 big-endian bytes holding d with
+-- 1 <= d < n; a public key is a SEC1 point (SEC 1 v2 §2.3.3), 04 X Y
+-- uncompressed (what TLS 1.3 sends, RFC 8446 §4.2.8.2) or 02/03 X
+-- compressed. Every public key that comes in gets full validation
+-- (SP 800-56A Rev. 3 §5.6.2.3.3): coordinates below p, the point on the
+-- curve, not the point at infinity; the curves have cofactor 1, so that
+-- also puts it in the subgroup of order n. The shared secret is the
+-- c / 8-byte x-coordinate of [d]Q (SP 800-56A §5.7.1.2, RFC 8446
+-- §7.4.2), to go through a KDF before use. Key pairs come from OS
+-- randomness by rejection sampling (FIPS 186-5 §A.2.2).
+--
+-- Every call answers false (and appends nothing) for a bad argument: an
+-- unknown curve, a private key of the wrong length or out of range, an
+-- invalid public key, a buffer whose status isn't 0, an output that
+-- aliases an input, or an output for a secret (the shared secret, the
+-- private key) that already holds bytes and would have to grow (an
+-- empty one is reserved to its full size before the first byte goes
+-- in). Inputs keep their read positions (they are read with byte_at).
+--
+-- The scalar multiplication (kekkai::ecp) is constant time in d: fixed
+-- 4-bit windows, complete formulas, table entries picked with masks.
+-- ===================================================================
+
+use self::core::{kk_wipe_list, kk_wipe_bytes, kk_zeros, kk_same_buffer, kk_room_for, kk_secret_buffer}
+use self::random::{kk_random_fill}
+use self::ecp::{kk_ec_ok, kk_ec_bytes, kk_ec_point, kk_ec_decode, kk_ec_scalar, kk_ec_scalarmult, kk_ec_affine, kk_ec_public_point}
+
+-- Rejection-sampling attempts before kk_ec_keypair gives up. A candidate
+-- is refused with probability below 2^-32 (P-256) and 2^-189 (P-384), so
+-- 64 refusals in a row mean the random source is broken.
+pilot KK_EC_KEYGEN_TRIES = 64
+
+-- The public key of priv, appended to out (65 or 97 bytes).
+task kk_ec_public(c: int, priv: ByteBuffer, out: ByteBuffer) -> bool {
+    if not kk_ec_ok(c) or priv.status() != 0 or out.status() != 0 { give back false }
+    if priv.length() != kk_ec_bytes(c) or kk_same_buffer(out, priv) { give back false }
+    pilot d = kk_ec_scalar(c, priv, 0)
+    if d.length() == 0 { give back false }
+    pilot fine = kk_ec_public_point(c, out, d)
+    kk_wipe_list(d)
+    give back fine
+}
+
+-- True when key is a valid public key on curve c (SEC1, validated in full).
+task kk_ec_check_public(c: int, key: ByteBuffer) -> bool {
+    if not kk_ec_ok(c) or key.status() != 0 { give back false }
+    pilot p = kk_zeros(kk_ec_point(c))
+    give back kk_ec_decode(c, p, 0, key, 0, key.length())
+}
+
+-- A fresh key pair: c / 8 private-key bytes appended to priv_out and the
+-- public key to public_out. Fails closed.
+task kk_ec_keypair(c: int, priv_out: ByteBuffer, public_out: ByteBuffer) -> bool {
+    if not kk_ec_ok(c) or priv_out.status() != 0 or public_out.status() != 0 { give back false }
+    pilot nb = kk_ec_bytes(c)
+    if kk_same_buffer(priv_out, public_out) or not kk_room_for(priv_out, nb) { give back false }
+    pilot cand = kk_secret_buffer(nb)
+    pilot mut d: List<int> = []
+    pilot mut tries = 0
+    repeat while d.length() == 0 and tries < KK_EC_KEYGEN_TRIES {
+        kk_wipe_bytes(cand)
+        if not kk_random_fill(cand, nb) {
+            cand.release()
+            give back false
+        }
+        d = kk_ec_scalar(c, cand, 0)
+        tries += 1
+    }
+    kk_wipe_bytes(cand)
+    cand.release()
+    if d.length() == 0 { give back false }
+    pilot mut fine = kk_ec_public_point(c, public_out, d)
+    if fine {
+        pilot mut so = priv_out
+        so.reserve(so.length() + nb)
+        for each b in d { so.write_byte(b) }
+        fine = so.status() == 0
+    }
+    kk_wipe_list(d)
+    give back fine
+}
+
+-- ECDH: the x-coordinate of [d]Q for the private key priv and the peer's
+-- public key peer, appended to out (c / 8 bytes).
+task kk_ecdh(c: int, priv: ByteBuffer, peer: ByteBuffer, out: ByteBuffer) -> bool {
+    if not kk_ec_ok(c) or priv.status() != 0 or peer.status() != 0 or out.status() != 0 { give back false }
+    pilot nb = kk_ec_bytes(c)
+    if priv.length() != nb { give back false }
+    if kk_same_buffer(out, priv) or kk_same_buffer(out, peer) or not kk_room_for(out, nb) { give back false }
+    pilot s = kk_ec_point(c)
+    pilot q = kk_zeros(s)
+    if not kk_ec_decode(c, q, 0, peer, 0, peer.length()) { give back false }
+    pilot d = kk_ec_scalar(c, priv, 0)
+    if d.length() == 0 { give back false }
+    kk_ec_scalarmult(c, q, 0, q, 0, d)
+    pilot x = kk_zeros(nb)
+    pilot y = kk_zeros(nb)
+    -- With Q of order n and 1 <= d < n, [d]Q is never the point at
+    -- infinity (SP 800-56A §5.7.1.2 step 3 still has it checked).
+    pilot mut fine = kk_ec_affine(c, x, y, q, 0)
+    if fine {
+        pilot mut o = out
+        o.reserve(o.length() + nb)
+        for each b in x { o.write_byte(b) }
+        fine = o.status() == 0
+    }
+    kk_wipe_list(d)
+    kk_wipe_list(q)
+    kk_wipe_list(x)
+    kk_wipe_list(y)
+    give back fine
+}
