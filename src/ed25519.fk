@@ -10,9 +10,10 @@
 -- answers false (and appends nothing) for a bad argument: a key or
 -- signature of the wrong length, a buffer whose status isn't 0, an output
 -- that aliases an input, or a seed output that would have to grow.
--- Hashed inputs (seed, message, public key, signature) are hashed whole,
--- whatever their read position, and are left at read position 0, like
--- every other Kekkai input that goes through a hash.
+-- Hashed inputs (seed, message, public key, and the signature, whose R
+-- half is hashed) are hashed whatever their read position, and are left
+-- at read position 0, like every other Kekkai input that goes through a
+-- hash.
 --
 -- Verification (RFC 8032 §5.1.7) is the cofactorless equation
 -- [S]B = R + [k]A, checked by encoding [S]B - [k]A and comparing it with
