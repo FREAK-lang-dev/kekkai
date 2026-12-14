@@ -1,0 +1,125 @@
+-- P-256 / P-384 keys and ECDH (SP 800-56A Rev. 3), Slice 4 exit gate:
+--   * Public keys of d = 1, 2, n - 1 (G, 2G, -G: FIPS 186-5 base points).
+--   * Wycheproof ecdh_secp256r1/secp384r1 ecpoint (vectors/ecdh-wycheproof.txt,
+--     pinned in docs/standards.md): every valid case equal; every invalid
+--     case (off-curve "invalid curve" points, twist points, bad encodings)
+--     refused; the acceptable case (a compressed key) equal.
+--   * Refusals: private keys 0, n, n + 1 and of the wrong length, unknown
+--     curves, aliasing, an output that would grow; key pairs agree.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::core::{kk_hex, kk_unhex}
+use self::ecdh::{kk_ec_public, kk_ec_keypair, kk_ecdh, kk_ec_check_public}
+
+task unhex(h: word) -> ByteBuffer {
+    pilot b = ByteBuffer::new()
+    if h != "-" { test_assert("hex " + h, kk_unhex(h, b)) }
+    give back b
+}
+
+task public_hex(c: int, d: word) -> word {
+    pilot db = unhex(d)
+    pilot out = ByteBuffer::new()
+    test_assert("public " + d, kk_ec_public(c, db, out))
+    give back kk_hex(out)
+}
+
+task base_points() -> void {
+    pilot one256 = "0000000000000000000000000000000000000000000000000000000000000001"
+    test_assert_word("P-256 [1]G", "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5", public_hex(256, one256))
+    test_assert_word("P-256 [2]G", "047cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc4766997807775510db8ed040293d9ac69f7430dbba7dade63ce982299e04b79d227873d1", public_hex(256, "0000000000000000000000000000000000000000000000000000000000000002"))
+    test_assert_word("P-256 [n-1]G", "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296b01cbd1c01e58065711814b583f061e9d431cca994cea1313449bf97c840ae0a", public_hex(256, "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550"))
+    pilot one384 = "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001"
+    test_assert_word("P-384 [1]G", "04aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab73617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f", public_hex(384, one384))
+}
+
+-- Every case: <curve> <private> <public> <shared> <result> <flags>.
+task wycheproof_checks(path: word) -> int {
+    pilot text = fs::read(path)
+    test_assert("vector file read: " + path, text.byte_length() > 0)
+    pilot mut count = 0
+    for each line in text.split("\n") {
+        if line == "" { continue }
+        pilot f = line.split(" ")
+        test_assert_int("vector fields", 6, f.length())
+        pilot c = f[0].to_int()
+        pilot d = unhex(f[1])
+        pilot q = unhex(f[2])
+        pilot out = ByteBuffer::new()
+        pilot fine = kk_ecdh(c, d, q, out)
+        if f[4] == "invalid" {
+            test_assert("wycheproof invalid refused: " + f[5], not fine)
+            test_assert_int("refusal appends nothing", 0, out.length())
+            test_assert("invalid public key fails the check: " + f[5], not kk_ec_check_public(c, q))
+        } else {
+            test_assert("wycheproof case computes: " + f[5], fine)
+            test_assert_word("wycheproof " + f[5], f[3], kk_hex(out))
+            test_assert("valid public key passes the check", kk_ec_check_public(c, q))
+        }
+        d.release()
+        q.release()
+        out.release()
+        count += 1
+    }
+    give back count
+}
+
+task refusals() -> void {
+    pilot g = unhex("046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5")
+    pilot d = unhex("0612465c89a023ab17855b0a6bcebfd3febb53aef84138647b5352e02c10c346")
+    pilot out = ByteBuffer::new()
+    test_assert("zero key refused", not kk_ecdh(256, unhex("0000000000000000000000000000000000000000000000000000000000000000"), g, out))
+    test_assert("key n refused", not kk_ecdh(256, unhex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"), g, out))
+    test_assert("key n + 1 refused", not kk_ecdh(256, unhex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632552"), g, out))
+    test_assert("key of all ones refused", not kk_ecdh(256, unhex("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"), g, out))
+    test_assert("short key refused", not kk_ecdh(256, unhex("12465c89a023ab17855b0a6bcebfd3febb53aef84138647b5352e02c10c346"), g, out))
+    test_assert("unknown curve refused", not kk_ecdh(521, d, g, out))
+    test_assert("P-384 with a P-256 key refused", not kk_ecdh(384, d, g, out))
+    test_assert("zero public key refused", not kk_ec_public(256, unhex("0000000000000000000000000000000000000000000000000000000000000000"), out))
+    test_assert("output aliasing the key refused", not kk_ecdh(256, d, g, d))
+    test_assert("output aliasing the peer refused", not kk_ecdh(256, d, g, g))
+    test_assert_int("nothing appended", 0, out.length())
+    pilot mut full = ByteBuffer::with_capacity(1)
+    full.write_byte(7)
+    test_assert("output that would grow refused", not kk_ecdh(256, d, g, full))
+    pilot roomy = ByteBuffer::with_capacity(20)
+    test_assert("empty 20-byte output takes the secret", kk_ecdh(256, d, g, roomy))
+    test_assert_int("secret output reserved, not grown", 32, roomy.capacity())
+    test_assert_int("inputs keep position", 0, d.position() + g.position())
+    for each c in [256, 384] {
+        pilot s1 = ByteBuffer::new()
+        pilot p1 = ByteBuffer::new()
+        pilot s2 = ByteBuffer::new()
+        pilot p2 = ByteBuffer::new()
+        test_assert("keypair 1", kk_ec_keypair(c, s1, p1))
+        test_assert("keypair 2", kk_ec_keypair(c, s2, p2))
+        test_assert_int("private key size", c / 8, s1.length())
+        test_assert_int("public key size", 1 + c / 4, p1.length())
+        test_assert("keypairs differ", kk_hex(p1) != kk_hex(p2))
+        pilot a = ByteBuffer::new()
+        pilot b = ByteBuffer::new()
+        test_assert("dh 1", kk_ecdh(c, s1, p2, a))
+        test_assert("dh 2", kk_ecdh(c, s2, p1, b))
+        test_assert_word("keypairs agree", kk_hex(a), kk_hex(b))
+        pilot pp = ByteBuffer::new()
+        test_assert("public of keypair", kk_ec_public(c, s1, pp))
+        test_assert_word("public matches keypair", kk_hex(p1), kk_hex(pp))
+    }
+    pilot ks = ByteBuffer::with_capacity(20)
+    pilot kp = ByteBuffer::new()
+    test_assert("keypair into a 20-byte private output", kk_ec_keypair(256, ks, kp))
+    test_assert_int("keypair private reserved, not grown", 32, ks.capacity())
+    test_assert("keypair outputs may not alias", not kk_ec_keypair(256, ks, ks))
+}
+
+task main() {
+    pilot diff_file = process::env("KEKKAI_ECDH_FILE")
+    if diff_file != "" {
+        pilot cases = wycheproof_checks(diff_file)
+        say "kekkai ecdh differential: " + cases.to_word() + " cases agree"
+        give back
+    }
+    base_points()
+    refusals()
+    test_assert_int("wycheproof ecdh cases", 1145, wycheproof_checks("vectors/ecdh-wycheproof.txt"))
+    say "ecdh: PASS"
+}
