@@ -51,6 +51,22 @@ ed25519  Random seeds and messages (0..300 bytes): public key and signature
          both must refuse. Kekkai derives, signs, verifies and refuses the
          same (tests/ed25519_test.fk, KEKKAI_ED25519_FILE).
 
+ecdh     Random P-256 / P-384 key pairs (uncompressed and compressed
+         public keys): the shared secret from pyca/cryptography (OpenSSL)
+         and PyCryptodome must agree; a fifth of the cases get a bit of the
+         peer's y flipped (off the curve), which both must refuse. Kekkai
+         computes or refuses the same (tests/ecdh_test.fk, KEKKAI_ECDH_FILE).
+ecdsa    Random keys, hashes (SHA-256/384/512) and messages on both curves:
+         the RFC 6979 deterministic signature from pyca/cryptography and
+         PyCryptodome must be equal; Kekkai signs the same bytes, verifies
+         the DER and raw forms, and refuses a one-bit change that both
+         references refuse (tests/ecdsa_test.fk, KEKKAI_ECDSA_FILE).
+rsa      RSA-PSS: a few 2048/3072/4096-bit keys from pyca/cryptography,
+         random messages, hashes, MGF1 hashes and salt lengths; signed by
+         pyca/cryptography, verified by PyCryptodome; Kekkai verifies, and
+         refuses a one-bit change of signature or message that both
+         references refuse (tests/rsa_test.fk, KEKKAI_RSA_FILE).
+
 The seed is printed and recorded so any run can be replayed:
 
     python3 -I qual/ref/differential.py fips202 --freak /path/to/freak --cases 2000
@@ -62,6 +78,9 @@ The seed is printed and recorded so any run can be replayed:
     python3 -I qual/ref/differential.py argon2 --freak /path/to/freak --cases 200
     python3 -I qual/ref/differential.py x25519 --freak /path/to/freak --cases 600
     python3 -I qual/ref/differential.py ed25519 --freak /path/to/freak --cases 600
+    python3 -I qual/ref/differential.py ecdh --freak /path/to/freak --cases 400
+    python3 -I qual/ref/differential.py ecdsa --freak /path/to/freak --cases 400
+    python3 -I qual/ref/differential.py rsa --freak /path/to/freak --cases 200
 """
 import argparse
 import hashlib
@@ -566,6 +585,196 @@ def ed25519(args):
     return run_kekkai(args, "tests/ed25519_test.fk", "KEKKAI_ED25519_FILE", rows, "ed25519", report)
 
 
+NIST = {256: ("secp256r1", "P-256"), 384: ("secp384r1", "P-384")}
+
+
+def ecdh(args):
+    try:
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives import serialization
+        from Crypto.PublicKey import ECC
+        from Crypto.Protocol.DH import key_agreement
+    except ImportError:
+        sys.exit("not testable: pyca/cryptography and PyCryptodome are needed")
+    seed = args.seed if args.seed is not None else random.SystemRandom().randrange(2**32)
+    rng = random.Random(seed)
+    curves = {256: ec.SECP256R1(), 384: ec.SECP384R1()}
+    rows, bad = [], []
+    for _ in range(args.cases):
+        c = rng.choice((256, 384))
+        n = curves[c]
+        d = rng.randrange(1, 1 << c)
+        e = rng.randrange(1, 1 << c)
+        try:
+            mine = ec.derive_private_key(d, curves[c])
+            peer = ec.derive_private_key(e, curves[c])
+        except ValueError:
+            continue    # d or e at or above n: kekkai refuses those (tests cover it)
+        fmt = rng.choice((serialization.PublicFormat.UncompressedPoint,
+                          serialization.PublicFormat.CompressedPoint))
+        pub = bytearray(peer.public_key().public_bytes(serialization.Encoding.X962, fmt))
+        broken = rng.random() < 0.2
+        if broken:
+            if fmt == serialization.PublicFormat.CompressedPoint:
+                pub[0] = 0x04 if rng.random() < 0.5 else 0x05     # bad tag
+            else:
+                bit = rng.randrange(8 * (c // 8))
+                pub[1 + c // 8 + bit // 8] ^= 1 << (bit % 8)    # y off the curve
+        pub = bytes(pub)
+        try:
+            a = mine.exchange(ec.ECDH(), ec.EllipticCurvePublicKey.from_encoded_point(n, pub))
+        except ValueError:
+            a = None
+        try:
+            b = key_agreement(static_priv=ECC.construct(curve=NIST[c][1], d=d),
+                              static_pub=ECC.import_key(pub, curve_name=NIST[c][1]),
+                              kdf=lambda x: x)
+        except ValueError:
+            b = None
+        if a != b or (a is None) != broken:
+            bad.append({"curve": c, "d": hex(d), "pub": pub.hex(), "pyca": a and a.hex(), "pycryptodome": b and b.hex()})
+            continue
+        dh = d.to_bytes(c // 8, "big").hex()
+        if a is None:
+            rows.append(f"{c} {dh} {pub.hex()} - invalid differential")
+        else:
+            rows.append(f"{c} {dh} {pub.hex()} {a.hex()} valid differential")
+    report = {"seed": seed, "cases": len(rows), "reference_disagreements": bad,
+              "backend": args.backend, "opt": args.opt}
+    if bad:
+        print(json.dumps(report, indent=2))
+        sys.exit("the references disagree: investigate against SP 800-56A before anything else")
+    return run_kekkai(args, "tests/ecdh_test.fk", "KEKKAI_ECDH_FILE", rows, "ecdh", report)
+
+
+def ecdsa(args):
+    try:
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+        from cryptography.hazmat.primitives import serialization, hashes
+        from cryptography.exceptions import InvalidSignature
+        from Crypto.PublicKey import ECC
+        from Crypto.Signature import DSS
+        from Crypto.Hash import SHA256, SHA384, SHA512
+    except ImportError:
+        sys.exit("not testable: pyca/cryptography and PyCryptodome are needed")
+    seed = args.seed if args.seed is not None else random.SystemRandom().randrange(2**32)
+    rng = random.Random(seed)
+    curves = {256: ec.SECP256R1(), 384: ec.SECP384R1()}
+    pyca_h = {256: hashes.SHA256(), 384: hashes.SHA384(), 512: hashes.SHA512()}
+    dome_h = {256: SHA256, 384: SHA384, 512: SHA512}
+    rows, bad = [], []
+    for _ in range(args.cases):
+        c = rng.choice((256, 384))
+        h = rng.choice((256, 384, 512))
+        d = rng.randrange(1, 1 << c)
+        try:
+            key = ec.derive_private_key(d, curves[c])
+        except ValueError:
+            continue
+        msg = bytes(rng.getrandbits(8) for _ in range(rng.choice((0, 1, 55, 56, 64, 111, 112, rng.randint(0, 300)))))
+        der = key.sign(msg, ec.ECDSA(pyca_h[h], deterministic_signing=True))
+        r, s_ = decode_dss_signature(der)
+        raw = r.to_bytes(c // 8, "big") + s_.to_bytes(c // 8, "big")
+        other = ECC.construct(curve=NIST[c][1], d=d)
+        raw2 = DSS.new(other, "deterministic-rfc6979").sign(dome_h[h].new(msg))
+        pub = key.public_key().public_bytes(serialization.Encoding.X962,
+                                            serialization.PublicFormat.UncompressedPoint)
+        flip = rng.randrange(8 * len(raw))
+        bad_raw = bytearray(raw)
+        bad_raw[flip >> 3] ^= 1 << (flip & 7)
+        refused = []
+        try:
+            from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+            rb, sb = int.from_bytes(bad_raw[:c // 8], "big"), int.from_bytes(bad_raw[c // 8:], "big")
+            key.public_key().verify(encode_dss_signature(rb, sb), msg, ec.ECDSA(pyca_h[h]))
+            refused.append(False)
+        except (InvalidSignature, ValueError):
+            refused.append(True)
+        try:
+            DSS.new(other.public_key(), "fips-186-3").verify(dome_h[h].new(msg), bytes(bad_raw))
+            refused.append(False)
+        except ValueError:
+            refused.append(True)
+        if raw != raw2 or refused != [True, True]:
+            bad.append({"curve": c, "hash": h, "d": hex(d), "msg": msg.hex()})
+            continue
+        f = lambda b: b.hex() or "-"
+        dh = d.to_bytes(c // 8, "big").hex()
+        rows.append(f"{c} {h} p1363 {pub.hex()} {f(msg)} {raw.hex()} valid differential {dh}")
+        rows.append(f"{c} {h} der {pub.hex()} {f(msg)} {der.hex()} valid differential {dh}")
+        rows.append(f"{c} {h} p1363 {pub.hex()} {f(msg)} {bytes(bad_raw).hex()} invalid differential")
+    report = {"seed": seed, "cases": len(rows), "reference_disagreements": bad,
+              "backend": args.backend, "opt": args.opt}
+    if bad:
+        print(json.dumps(report, indent=2))
+        sys.exit("the references disagree: investigate against FIPS 186-5 / RFC 6979 before anything else")
+    return run_kekkai(args, "tests/ecdsa_test.fk", "KEKKAI_ECDSA_FILE", rows, "ecdsa", report)
+
+
+def rsa(args):
+    try:
+        from cryptography.hazmat.primitives.asymmetric import rsa as pyrsa, padding
+        from cryptography.hazmat.primitives import hashes
+        from Crypto.PublicKey import RSA
+        from Crypto.Signature import pss
+        from Crypto.Hash import SHA256, SHA384, SHA512
+        from Crypto.Signature.pss import MGF1
+    except ImportError:
+        sys.exit("not testable: pyca/cryptography and PyCryptodome are needed")
+    seed = args.seed if args.seed is not None else random.SystemRandom().randrange(2**32)
+    rng = random.Random(seed)
+    pyca_h = {256: hashes.SHA256(), 384: hashes.SHA384(), 512: hashes.SHA512()}
+    dome_h = {256: SHA256, 384: SHA384, 512: SHA512}
+    # Key generation draws from the OS (pyca takes no seed): the keys are
+    # recorded in the vector rows, so a failing case still replays.
+    keys = [pyrsa.generate_private_key(public_exponent=e, key_size=bits)
+            for bits, e in ((2048, 65537), (2048, 3), (3072, 65537), (4096, 65537), (2056, 3))]
+    rows, bad = [], []
+    for _ in range(args.cases):
+        key = rng.choice(keys)
+        h, mgf = rng.choice((256, 384, 512)), rng.choice((256, 384, 512))
+        k = (key.key_size + 7) // 8
+        em_len = (key.key_size - 1 + 7) // 8
+        slen = rng.choice((0, h // 8, 20, em_len - h // 8 - 2))
+        msg = bytes(rng.getrandbits(8) for _ in range(rng.randint(0, 200)))
+        sig = key.sign(msg, padding.PSS(mgf=padding.MGF1(pyca_h[mgf]), salt_length=slen), pyca_h[h])
+        pn = key.public_key().public_numbers()
+        dome = RSA.construct((pn.n, pn.e))
+        mgf_fn = lambda x, y, hm=dome_h[mgf]: MGF1(x, y, hm)
+        try:
+            pss.new(dome, mask_func=mgf_fn, salt_bytes=slen).verify(dome_h[h].new(msg), sig)
+            fine = True
+        except (ValueError, TypeError):
+            fine = False
+        flip = rng.randrange(8 * (len(sig) + len(msg)))
+        bad_sig, bad_msg = bytearray(sig), bytearray(msg)
+        if flip < 8 * len(sig):
+            bad_sig[flip >> 3] ^= 1 << (flip & 7)
+        else:
+            flip -= 8 * len(sig)
+            bad_msg[flip >> 3] ^= 1 << (flip & 7)
+        try:
+            pss.new(dome, mask_func=mgf_fn, salt_bytes=slen).verify(dome_h[h].new(bytes(bad_msg)), bytes(bad_sig))
+            refused = False
+        except (ValueError, TypeError):
+            refused = True
+        if not fine or not refused:
+            bad.append({"bits": key.key_size, "hash": h, "mgf": mgf, "salt": slen, "msg": msg.hex()})
+            continue
+        nh = pn.n.to_bytes(k, "big").hex()
+        eh = pn.e.to_bytes((pn.e.bit_length() + 7) // 8, "big").hex()
+        f = lambda b: b.hex() or "-"
+        rows.append(f"{h} {mgf} {slen} {nh} {eh} {f(msg)} {sig.hex()} valid differential")
+        rows.append(f"{h} {mgf} {slen} {nh} {eh} {f(bytes(bad_msg))} {bytes(bad_sig).hex()} invalid differential")
+    report = {"seed": seed, "cases": len(rows), "reference_disagreements": bad,
+              "key_sizes": sorted({k.key_size for k in keys}), "backend": args.backend, "opt": args.opt}
+    if bad:
+        print(json.dumps(report, indent=2))
+        sys.exit("the references disagree: investigate against RFC 8017 before anything else")
+    return run_kekkai(args, "tests/rsa_test.fk", "KEKKAI_RSA_FILE", rows, "rsa", report)
+
+
 def positive_int(text):
     """--cases: a run with no cases would compare nothing and still pass."""
     n = int(text)
@@ -614,7 +823,10 @@ def main():
     a.add_argument("--backend", default="llvm", choices=("llvm", "c"))
     a.add_argument("--opt", type=int, default=2)
     for name, n, what in (("x25519", 600, "X25519 against pyca + PyCryptodome"),
-                          ("ed25519", 600, "Ed25519 against pyca + PyCryptodome")):
+                          ("ed25519", 600, "Ed25519 against pyca + PyCryptodome"),
+                          ("ecdh", 400, "P-256/P-384 ECDH against pyca + PyCryptodome"),
+                          ("ecdsa", 400, "P-256/P-384 ECDSA against pyca + PyCryptodome"),
+                          ("rsa", 200, "RSA-PSS verification against pyca + PyCryptodome")):
         c = sub.add_parser(name, help=what)
         c.add_argument("--freak", required=True)
         c.add_argument("--cases", type=positive_int, default=n)
@@ -626,6 +838,12 @@ def main():
         return x25519(args)
     if args.mode == "ed25519":
         return ed25519(args)
+    if args.mode == "ecdh":
+        return ecdh(args)
+    if args.mode == "ecdsa":
+        return ecdsa(args)
+    if args.mode == "rsa":
+        return rsa(args)
     if args.mode == "argon2":
         return argon2(args)
     if args.mode == "aead":
