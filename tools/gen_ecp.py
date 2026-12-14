@@ -744,7 +744,7 @@ def gen_field(pre, F, what):
             if bit == "1":
                 body.append(f"    {pre}_mul(t, 0, t, 0, a, ao)")
         body.append(f"    {pre}_copy(r, ro, t, 0)")
-        body.append("    kk_wipe_list(t)")
+        body += wipe("t", L)
         out.append(task(f"{pre}_{name}(r: List<int>, ro: int, a: List<int>, ao: int) -> void",
                         f"-- r = {doc}: a fixed chain of squarings and multiplications.", body))
     B = Emit()
@@ -753,6 +753,13 @@ def gen_field(pre, F, what):
     out.append(task(f"{pre}_copy(r: List<int>, ro: int, a: List<int>, ao: int) -> void",
                     "-- r = a.", B.lines))
     return out
+
+
+def wipe(name, n):
+    """Zero a scratch list of n entries with straight-line stores: a call
+    to the kk_wipe_list loop gets inlined at -O3 (C backend), and its loop
+    branch would sit inside a task the ct-shape check holds branch-free."""
+    return [f"    {name}[{k}] = 0" for k in range(n)]
 
 
 def gen_points(pre, C):
@@ -769,7 +776,7 @@ def gen_points(pre, C):
         body += O.lines
         for c, (l, o) in enumerate(res):
             body.append(f"    {pre}_f_copy(r, ro + {L * c}, {l}, {o})")
-        body.append("    kk_wipe_list(w)")
+        body += wipe("w", size)
         return task(sig, doc, body)
 
     pt = lambda lst, off: [(lst, f"{off} + {L * c}") for c in range(3)]
@@ -810,8 +817,6 @@ def generate(bits):
         "-- generator's model checks the int64 bounds and every operation and",
         "-- formula against big integers (tools/gen_ecp.py --self-test).",
         "-- ===================================================================",
-        "",
-        "use self::core::{kk_wipe_list}",
         "",
         "-- Limbs per element.",
         f"pilot KK_P{bits}_L = {F.L}",
