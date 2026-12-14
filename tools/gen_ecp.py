@@ -601,6 +601,51 @@ def canonical(F, h):
     return all(0 <= x <= MASK for x in h) and value(h) < F.m
 
 
+def chain(e):
+    """The fixed square-and-multiply schedule for a^e from the top bit:
+    the ops the generated inv / sqrt tasks emit, in order ("sq" or "mul",
+    a multiplication by a)."""
+    ops = []
+    for bit in bin(e)[3:]:
+        ops.append("sq")
+        if bit == "1":
+            ops.append("mul")
+    return ops
+
+
+def chains(F, what):
+    """(name, exponent, doc) of the fixed-exponent tasks for a field."""
+    out = [("inv", F.m - 2, f"a^({what} - 2) = 1/a (0 for a = 0)")]
+    if what == "p":
+        out.append(("sqrt", (F.m + 1) // 4, f"a^(({what} + 1) / 4), a square root of a when one exists"))
+    return out
+
+
+def chain_test(rng, E, F, what):
+    """Run the emitted inv / sqrt schedules on the model: a^e in Montgomery
+    form for 0, 1, p - 1 and random a; inverses multiply to 1, square roots
+    of squares square back."""
+    n = 0
+    for name, e, _ in chains(F, what):
+        ops = chain(e)
+        for a in [0, 1, F.m - 1] + [rng.randrange(F.m) for _ in range(4)]:
+            if name == "sqrt" and a > 1:
+                a = a * a % F.m
+            fa = to_limbs(F.mont(a), F.L)
+            t = fa
+            for op in ops:
+                t = msq(E, F, t) if op == "sq" else mmul(E, F, t, fa)
+            assert canonical(F, t), (name, a)
+            got = F.unmont(value(t))
+            assert got == pow(a, e, F.m), (name, a)
+            if name == "inv" and a != 0:
+                assert got * a % F.m == 1
+            if name == "sqrt":
+                assert got * got % F.m == a
+            n += 1
+    return n
+
+
 def field_test(rng, E, F):
     L = F.L
     n = 0
@@ -666,6 +711,8 @@ def self_test():
         C = Curve(bits)
         n += field_test(rng, E, C.F)
         n += field_test(rng, E, C.N)
+        n += chain_test(rng, E, C.F, "p")
+        n += chain_test(rng, E, C.N, "n")
         n += curve_test(rng, E, C)
     return f"P-256/P-384 model: {n} checks pass, largest intermediate 2^{E.peak.bit_length()}"
 
@@ -734,14 +781,13 @@ def gen_field(pre, F, what):
                     B.lines))
     # Fixed-exponent power, square and multiply from the top bit: the
     # exponent is a public constant, so its bits may steer the sequence.
-    for name, e, doc in (("inv", F.m - 2, f"a^({what} - 2) = 1/a (0 for a = 0)"),) + (
-            (("sqrt", (F.m + 1) // 4, f"a^(({what} + 1) / 4), a square root of a when one exists"),)
-            if what == "p" else ()):
+    for name, e, doc in chains(F, what):
         B = Emit()
         body = [f"    pilot t = List::filled(0, {L})", f"    {pre}_copy(t, 0, a, ao)"]
-        for bit in bin(e)[3:]:
-            body.append(f"    {pre}_sq(t, 0, t, 0)")
-            if bit == "1":
+        for op in chain(e):
+            if op == "sq":
+                body.append(f"    {pre}_sq(t, 0, t, 0)")
+            else:
                 body.append(f"    {pre}_mul(t, 0, t, 0, a, ao)")
         body.append(f"    {pre}_copy(r, ro, t, 0)")
         body += wipe("t", L)
@@ -839,10 +885,13 @@ def main():
     if args == ["--self-test"]:
         print(self_test())
         return
-    if not args or int(args[0]) not in CURVES:
-        sys.exit("usage: gen_ecp.py 256|384 [--check FILE] | --self-test")
+    usage = "usage: gen_ecp.py 256|384 [--check FILE] | --self-test"
+    if not args or args[0] not in [str(b) for b in CURVES]:
+        sys.exit(usage)
+    if len(args) not in (1, 3) or (len(args) == 3 and args[1] != "--check"):
+        sys.exit(usage)
     text = generate(int(args[0]))
-    if len(args) == 3 and args[1] == "--check":
+    if len(args) == 3:
         with open(args[2], encoding="utf-8") as f:
             if f.read() != text:
                 sys.exit(f"{args[2]} is out of date: run tools/gen_ecp.py {args[0]}")
