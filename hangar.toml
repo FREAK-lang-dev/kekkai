@@ -31,6 +31,7 @@ p256 = "src/p256.fk"
 p384 = "src/p384.fk"
 ecp = "src/ecp.fk"
 ecdh = "src/ecdh.fk"
+ecdsa = "src/ecdsa.fk"
 
 [exports]
 kk_lsr = "core::kk_lsr"
@@ -134,6 +135,7 @@ mlkem = "tests/mlkem_test.fk"
 x25519 = "tests/x25519_test.fk"
 ed25519 = "tests/ed25519_test.fk"
 ecdh = "tests/ecdh_test.fk"
+ecdsa = "tests/ecdsa_test.fk"
 readme = "tests/readme_example.fk"
 bench = "bench/bench.fk"
 
