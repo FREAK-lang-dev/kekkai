@@ -106,36 +106,28 @@ task kk_rsa_n0inv(n0: int) -> int {
     give back (0 - x) & KK_RSA_MASK
 }
 
--- r = a b / 2^(28 nl) mod n (Montgomery multiplication, CIOS), r < n.
+-- r = a b / 2^(28 nl) mod n (Montgomery multiplication, FIOS), r < n.
 task kk_rsa_mont_mul(r: List<int>, a: List<int>, b: List<int>, n: List<int>, n0: int) -> void {
     pilot nl = n.length()
-    pilot t = kk_zeros(nl + 2)
+    pilot t = kk_zeros(nl + 1)
     pilot mut i = 0
     repeat while i < nl {
+        -- One fused pass per word of b (FIOS): t = (t + a b[i] + m n) / 2^28
+        -- with m picked so the low word cancels. A term stays below 2^58.
         pilot bi = b[i]
-        pilot mut carry = 0
-        pilot mut j = 0
+        pilot t0 = t[0] + a[0] * bi
+        pilot m = ((t0 & KK_RSA_MASK) * n0) & KK_RSA_MASK
+        pilot mut carry = (t0 + m * n[0]) >> KK_RSA_W
+        pilot mut j = 1
         repeat while j < nl {
-            pilot s = t[j] + a[j] * bi + carry
-            t[j] = s & KK_RSA_MASK
-            carry = s >> KK_RSA_W
-            j += 1
-        }
-        pilot s1 = t[nl] + carry
-        t[nl] = s1 & KK_RSA_MASK
-        t[nl + 1] = s1 >> KK_RSA_W
-        pilot m = (t[0] * n0) & KK_RSA_MASK
-        carry = (t[0] + m * n[0]) >> KK_RSA_W
-        j = 1
-        repeat while j < nl {
-            pilot s = t[j] + m * n[j] + carry
+            pilot s = t[j] + a[j] * bi + m * n[j] + carry
             t[j - 1] = s & KK_RSA_MASK
             carry = s >> KK_RSA_W
             j += 1
         }
         pilot s2 = t[nl] + carry
         t[nl - 1] = s2 & KK_RSA_MASK
-        t[nl] = t[nl + 1] + (s2 >> KK_RSA_W)
+        t[nl] = s2 >> KK_RSA_W
         i += 1
     }
     -- t < 2n: one subtraction at most.
