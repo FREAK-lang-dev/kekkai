@@ -488,6 +488,16 @@ class LimbOps:
     def sub(self, pre, f, g):
         return into(self.B, self.F, pre, msub(self.B, self.F, f, g))
 
+    def one_if_zero(self, pre, z, f):
+        """f, or 1 (Montgomery form) where z is the zero element, picked
+        with a mask: the limbs of a canonical z are nonnegative, so z = 0
+        exactly when their sum is, and (sum - 1) >> 63 is then -1."""
+        B, F = self.B, self.F
+        m = B.let("zm", B.sar(B.sub(total(B, z), B.const(1)), 63))
+        one = const_limbs(F.mont(1), F.L)
+        return [B.let(f"{pre}{i}", B.bxor(f[i], B.band(B.bxor(f[i], B.const(one[i])), m)))
+                for i in range(F.L)]
+
 
 def pt_add(O, p, q):
     """Renes-Costello-Batina 2016 Algorithm 4: complete addition for
@@ -582,6 +592,57 @@ def pt_double(O, p):
     Z3 = add("z3_", Z3, Z3)
     Z3 = add("z3_", Z3, Z3)
     return [X3, Y3, Z3]
+
+
+def jac_from_proj(O, p):
+    """Homogeneous (X : Y : Z), x = X/Z, y = Y/Z, as Jacobian
+    (XZ, YZ^2, Z), x = X/Z^2, y = Y/Z^3. The point at infinity (0 : Y : 0)
+    becomes (0, 0, 0), which jac_double keeps and jac_to_proj sends back
+    to (0 : 1 : 0)."""
+    X, Y, Z = p
+    zz = O.sq("zz_", Z)
+    return [O.mul("jx_", X, Z), O.mul("jy_", Y, zz), Z]
+
+
+def jac_double(O, p):
+    """Jacobian doubling for a = -3 (dbl-2001-b, Bernstein-Lange EFD
+    g1p/auto-shortw-jacobian-3, with Z3 = 2 Y Z): 4M + 4S. No exception on
+    P-256 / P-384: Z3 = 2 Y Z is 0 only for Z = 0 (the curves have no
+    point of order 2, so Y != 0 elsewhere), and Z = 0 stays the identity."""
+    X, Y, Z = p
+    mul, sq, add, sub = O.mul, O.sq, O.add, O.sub
+    delta = sq("dl_", Z)
+    gamma = sq("gm_", Y)
+    beta = mul("bt_", X, gamma)
+    t = sub("t0_", X, delta)
+    u = add("t1_", X, delta)
+    alpha = mul("al_", t, u)
+    t = add("t0_", alpha, alpha)
+    alpha = add("al_", t, alpha)
+    b2 = add("b2_", beta, beta)
+    b4 = add("b4_", b2, b2)
+    b8 = add("b8_", b4, b4)
+    X3 = sq("x3_", alpha)
+    X3 = sub("x3_", X3, b8)
+    Z3 = mul("z3_", Y, Z)
+    Z3 = add("z3_", Z3, Z3)
+    t = sub("t0_", b4, X3)
+    Y3 = mul("y3_", alpha, t)
+    g = sq("g2_", gamma)
+    g = add("g2_", g, g)
+    g = add("g2_", g, g)
+    g = add("g2_", g, g)
+    Y3 = sub("y3_", Y3, g)
+    return [X3, Y3, Z3]
+
+
+def jac_to_proj(O, p):
+    """Jacobian (X, Y, Z) as homogeneous (XZ : Y : Z^3); Y = 1 when Z = 0,
+    so the identity comes back as a valid (0 : 1 : 0)."""
+    X, Y, Z = p
+    zz = O.sq("zz_", Z)
+    z3 = O.mul("pz_", Z, zz)
+    return [O.mul("px_", X, Z), O.one_if_zero("py_", z3, Y), z3]
 
 
 class Curve:
@@ -752,7 +813,15 @@ def curve_test(rng, E, C):
         assert proj_affine(C, r) == aff_add(C, P, Q), ("add", case)
         d = pt_double(LimbOps(E, C), ep)
         assert proj_affine(C, d) == aff_add(C, P, P), ("double", case)
-        n += 2
+        j = jac_from_proj(LimbOps(E, C), ep)
+        want = P
+        for _ in range(1 + case % 4):
+            j = jac_double(LimbOps(E, C), j)
+            want = aff_add(C, want, want)
+        h = jac_to_proj(LimbOps(E, C), j)
+        assert all(canonical(C.F, x) for x in h)
+        assert proj_affine(C, h) == want, ("jacobian doubling", case)
+        n += 3
     return n
 
 
@@ -760,10 +829,10 @@ def bound_test(C):
     """Bound passes over every circuit the generator prints, for all inputs
     with limbs in [0, 2^28) (a superset of the canonical elements the
     tasks take) and bytes in [0, 256): field and scalar mul / sq / add /
-    sub, frombytes, tolist, and the point formulas whole, as inlined:
-    every operation returns limbs in [0, 2^28) by construction, so the
-    next one starts from the same ranges. Returns (circuits, largest
-    bound)."""
+    sub, frombytes, tolist, and the point formulas (add, double, and the
+    Jacobian conversions and doubling) whole, as inlined: every operation
+    returns limbs in [0, 2^28) by construction, so the next one starts
+    from the same ranges. Returns (circuits, largest bound)."""
     peak, n = 0, 0
     for F in (C.F, C.N):
         B = Bound()
@@ -780,7 +849,10 @@ def bound_test(C):
     P = [[(0, MASK)] * C.F.L for _ in range(3)]
     pt_add(LimbOps(B, C), P, P)
     pt_double(LimbOps(B, C), P)
-    return n + 2, max(peak, B.peak)
+    jac_from_proj(LimbOps(B, C), P)
+    jac_double(LimbOps(B, C), P)
+    jac_to_proj(LimbOps(B, C), P)
+    return n + 5, max(peak, B.peak)
 
 
 def self_test():
@@ -919,6 +991,18 @@ def gen_points(pre, C):
     out.append(emit(f"{pre}_double(r: List<int>, ro: int, p: List<int>, po: int) -> void",
                     "-- r = 2p: Renes-Costello-Batina Algorithm 6 (complete); r may alias p.",
                     pt_double, (("p", "po", "p"),)))
+    out.append(emit(f"{pre}_tojac(r: List<int>, ro: int, p: List<int>, po: int) -> void",
+                    "-- r = p (projective) in Jacobian coordinates, for runs of kk_..._jdouble;\n"
+                    "-- the identity becomes (0, 0, 0). r may alias p.",
+                    jac_from_proj, (("p", "po", "p"),)))
+    out.append(emit(f"{pre}_jdouble(r: List<int>, ro: int, p: List<int>, po: int) -> void",
+                    "-- r = 2p in Jacobian coordinates (4M + 4S; the identity stays (0, 0, 0)).\n"
+                    "-- r may alias p.",
+                    jac_double, (("p", "po", "p"),)))
+    out.append(emit(f"{pre}_fromjac(r: List<int>, ro: int, p: List<int>, po: int) -> void",
+                    "-- r = p (Jacobian) back in projective coordinates; (0, 0, 0) becomes\n"
+                    "-- (0 : 1 : 0). r may alias p.",
+                    jac_to_proj, (("p", "po", "p"),)))
     return out
 
 

@@ -74,18 +74,19 @@ BRANCH_FREE = {
         "kk_fe_mul", "kk_fe_sq", "kk_fe_add", "kk_fe_sub", "kk_fe_neg",
         "kk_fe_frombytes", "kk_fe_tolist", "kk_ge_add", "kk_ge_double")),
     # P-256 / P-384: GF(p) and GF(n) arithmetic generated straight-line, the
-    # complete point formulas, the masked table select and the fixed
+    # point formulas (complete, and the Jacobian doubling with its
+    # conversions), the masked table select and the fixed
     # inversion chains (sequences of calls at public offsets). The window
     # loop of the scalar multiplication loops on public counters, so it
     # isn't listed.
     "p256": ("ecdsa", tuple(f"kk_p256_{h}" for h in (
         "f_mul", "f_sq", "f_add", "f_sub", "f_frombytes", "f_tolist", "f_inv",
         "n_mul", "n_add", "n_frombytes", "n_tolist", "n_inv", "add", "double",
-        "select"))),
+        "select", "tojac", "jdouble", "fromjac"))),
     "p384": ("ecdsa", tuple(f"kk_p384_{h}" for h in (
         "f_mul", "f_sq", "f_add", "f_sub", "f_frombytes", "f_tolist", "f_inv",
         "n_mul", "n_add", "n_frombytes", "n_tolist", "n_inv", "add", "double",
-        "select"))),
+        "select", "tojac", "jdouble", "fromjac"))),
 }
 # An x86 conditional jump: mnemonic and target address.
 X86_JCC = re.compile(r"^\s*[0-9a-f]+:\s+(j(?!mp\b)[a-z]+)\s+([0-9a-f]+)\b")
