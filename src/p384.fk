@@ -3395,22 +3395,36 @@ task kk_p384_f_sqrt(r: List<int>, ro: int, a: List<int>, ao: int) -> void {
     t[13] = 0
 }
 
--- r = a.
+-- r = a (all limbs read first, so the ranges may overlap).
 task kk_p384_f_copy(r: List<int>, ro: int, a: List<int>, ao: int) -> void {
-    r[ro + 0] = a[ao + 0]
-    r[ro + 1] = a[ao + 1]
-    r[ro + 2] = a[ao + 2]
-    r[ro + 3] = a[ao + 3]
-    r[ro + 4] = a[ao + 4]
-    r[ro + 5] = a[ao + 5]
-    r[ro + 6] = a[ao + 6]
-    r[ro + 7] = a[ao + 7]
-    r[ro + 8] = a[ao + 8]
-    r[ro + 9] = a[ao + 9]
-    r[ro + 10] = a[ao + 10]
-    r[ro + 11] = a[ao + 11]
-    r[ro + 12] = a[ao + 12]
-    r[ro + 13] = a[ao + 13]
+    pilot c0 = a[ao + 0]
+    pilot c1 = a[ao + 1]
+    pilot c2 = a[ao + 2]
+    pilot c3 = a[ao + 3]
+    pilot c4 = a[ao + 4]
+    pilot c5 = a[ao + 5]
+    pilot c6 = a[ao + 6]
+    pilot c7 = a[ao + 7]
+    pilot c8 = a[ao + 8]
+    pilot c9 = a[ao + 9]
+    pilot c10 = a[ao + 10]
+    pilot c11 = a[ao + 11]
+    pilot c12 = a[ao + 12]
+    pilot c13 = a[ao + 13]
+    r[ro + 0] = c0
+    r[ro + 1] = c1
+    r[ro + 2] = c2
+    r[ro + 3] = c3
+    r[ro + 4] = c4
+    r[ro + 5] = c5
+    r[ro + 6] = c6
+    r[ro + 7] = c7
+    r[ro + 8] = c8
+    r[ro + 9] = c9
+    r[ro + 10] = c10
+    r[ro + 11] = c11
+    r[ro + 12] = c12
+    r[ro + 13] = c13
 }
 
 -- r = a * b mod n (Montgomery: a, b, r in Montgomery form).
@@ -6130,22 +6144,36 @@ task kk_p384_n_inv(r: List<int>, ro: int, a: List<int>, ao: int) -> void {
     t[13] = 0
 }
 
--- r = a.
+-- r = a (all limbs read first, so the ranges may overlap).
 task kk_p384_n_copy(r: List<int>, ro: int, a: List<int>, ao: int) -> void {
-    r[ro + 0] = a[ao + 0]
-    r[ro + 1] = a[ao + 1]
-    r[ro + 2] = a[ao + 2]
-    r[ro + 3] = a[ao + 3]
-    r[ro + 4] = a[ao + 4]
-    r[ro + 5] = a[ao + 5]
-    r[ro + 6] = a[ao + 6]
-    r[ro + 7] = a[ao + 7]
-    r[ro + 8] = a[ao + 8]
-    r[ro + 9] = a[ao + 9]
-    r[ro + 10] = a[ao + 10]
-    r[ro + 11] = a[ao + 11]
-    r[ro + 12] = a[ao + 12]
-    r[ro + 13] = a[ao + 13]
+    pilot c0 = a[ao + 0]
+    pilot c1 = a[ao + 1]
+    pilot c2 = a[ao + 2]
+    pilot c3 = a[ao + 3]
+    pilot c4 = a[ao + 4]
+    pilot c5 = a[ao + 5]
+    pilot c6 = a[ao + 6]
+    pilot c7 = a[ao + 7]
+    pilot c8 = a[ao + 8]
+    pilot c9 = a[ao + 9]
+    pilot c10 = a[ao + 10]
+    pilot c11 = a[ao + 11]
+    pilot c12 = a[ao + 12]
+    pilot c13 = a[ao + 13]
+    r[ro + 0] = c0
+    r[ro + 1] = c1
+    r[ro + 2] = c2
+    r[ro + 3] = c3
+    r[ro + 4] = c4
+    r[ro + 5] = c5
+    r[ro + 6] = c6
+    r[ro + 7] = c7
+    r[ro + 8] = c8
+    r[ro + 9] = c9
+    r[ro + 10] = c10
+    r[ro + 11] = c11
+    r[ro + 12] = c12
+    r[ro + 13] = c13
 }
 
 -- r = p + q on projective points of 42 limbs (X, Y, Z in Montgomery

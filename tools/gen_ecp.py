@@ -794,10 +794,9 @@ def gen_field(pre, F, what):
         out.append(task(f"{pre}_{name}(r: List<int>, ro: int, a: List<int>, ao: int) -> void",
                         f"-- r = {doc}: a fixed chain of squarings and multiplications.", body))
     B = Emit()
-    for i in range(L):
-        B.lines.append(f"    r[ro + {i}] = a[ao + {i}]")
+    store(B, F, load(B, F, "a", "ao", "c"), "r", "ro")
     out.append(task(f"{pre}_copy(r: List<int>, ro: int, a: List<int>, ao: int) -> void",
-                    "-- r = a.", B.lines))
+                    "-- r = a (all limbs read first, so the ranges may overlap).", B.lines))
     return out
 
 
