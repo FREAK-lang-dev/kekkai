@@ -529,6 +529,8 @@ def composite_test(rng, E):
 
 
 def self_test():
+    if not __debug__:
+        sys.exit("--self-test checks with assert: run it without python -O")
     rng = random.Random(25519)
     E = Eval()
     n = 0
