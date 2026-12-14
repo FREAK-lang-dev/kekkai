@@ -71,7 +71,7 @@ task wycheproof_checks(path: word) -> int {
         sig.release()
         count += 1
     }
-    test_assert("tampered cases ran", tampered > 5)
+    test_assert("tampered cases ran", tampered * 64 >= count - 63)
     give back count
 }
 
