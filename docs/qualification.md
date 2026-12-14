@@ -203,14 +203,23 @@ Slice 3 exit item; not a measurement):
 
 - **P-256 / P-384** (`p256`, `p384` generated, `ecp`, `ecdh`, `ecdsa`):
   field elements are 28-bit limbs in Montgomery form, always canonical
-  (reduction and the final subtract are masked), and the generator's
-  model checks that no intermediate passes 2^63 (largest 2^60). Inversion
+  (reduction and the final subtract are masked). The generator's model
+  checks the tested values, and an interval pass proves that no limb
+  + - * of any printed circuit leaves int64 for any input with limbs in
+  [0, 2^28) (largest bound 2^61; each result's top limb is masked so every
+  operation starts from those ranges): the limb math is `wrapping_*`, with
+  no overflow branch to compile or take. Inversion
   and square roots are fixed square-and-multiply chains for the public
   exponents p - 2, n - 2 and (p + 1) / 4. The point formulas are
   Renes-Costello-Batina's complete ones (a = -3), so no input (infinity,
-  P = Q, P = -Q) takes another path. Scalar multiplication runs every
-  4-bit window of the full scalar (4 doublings and one addition each) and
-  reads all 16 table entries with masks (`kk_ec_select`). Private keys
+  P = Q, P = -Q) takes another path; the four doublings of each window
+  run in Jacobian coordinates (dbl-2001-b, no exception on these curves:
+  no point of order 2, Z = 0 stays the identity and comes back as
+  (0 : 1 : 0) through a mask). Scalar multiplication runs every 4-bit
+  window of the full scalar (4 doublings and one addition each) and
+  reads all 16 table entries with masks (`kk_ec_select`, generated
+  straight-line); verification runs [u1]G + [u2]Q as one joint loop.
+  Private keys
   are range-checked with the generated constant-time reduction; only the
   verdict (refused or not) is branched on. ECDSA nonces come from RFC
   6979's HMAC-DRBG, its candidate check is the same reduction, and s is
@@ -220,7 +229,7 @@ Slice 3 exit item; not a measurement):
   ECDH peer-key validation and RSA-PSS work on public data and may take
   data-dependent time. Scratch lists that held secrets are zeroed.
 
-Not covered: the shape check doesn't inspect the SHA-2, ChaCha20, AES-CTR, X25519 ladder, `kk_ec_select` or scalar multiplication loop functions (their
+Not covered: the shape check doesn't inspect the SHA-2, ChaCha20, AES-CTR, X25519 ladder or NIST scalar multiplication loop functions (their
 loop branch is public, but the check can't tell public branches from
 secret ones), and no statistical timing test has run (plan §6 layer D).
 
