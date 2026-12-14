@@ -29,6 +29,15 @@ trusting for this):
                              <private> <public> <shared> <valid|acceptable|invalid> <flags,>
   vectors/ed25519-wycheproof.txt
                              <public> <msg> <sig> <valid|acceptable|invalid> <flags,>
+  vectors/ecdh-wycheproof.txt
+                             <curve bits> <private, curve bits / 8 bytes> <public SEC1>
+                             <shared> <valid|acceptable|invalid> <flags,>
+  vectors/ecdsa-wycheproof.txt
+                             <curve bits> <hash bits> <der|p1363> <public 04 X Y> <msg>
+                             <sig> <valid|invalid> <flags,>
+  vectors/rsa-pss-wycheproof.txt
+                             <hash bits> <MGF1 hash bits> <salt bytes> <modulus> <exponent>
+                             <msg> <sig> <valid|invalid> <flags,>
                              (empty fields are -)
 
 Bit-oriented cases (message or output not a whole number of bytes) are
@@ -94,7 +103,29 @@ WYCHEPROOF_PINS = {
 WYCHEPROOF_CURVE_PINS = {
     "x25519_test": "35c3f5231cf25cc640b524d403461deee9e49441d5d915a3a25b2c8ff5adbe7d",
     "ed25519_test": "ea80ffebac085e21cb9d3e903e7fa2b448d96702da5b31f061d0b83b430b74b3",
+    "ecdh_secp256r1_ecpoint_test": "648f16d077caf2400d02331ca51f44744c72c799830c8d0595d0b18b6dd9f886",
+    "ecdh_secp384r1_ecpoint_test": "ffa7835fe1de359dff762c8f1272b98acebd5578e2f855d969051ff956c6dca3",
+    "ecdsa_secp256r1_sha256_test": "182db4f3e230f6f9fa9f800d2a614dede30284b8e8438bbfe1171905402e9332",
+    "ecdsa_secp256r1_sha256_p1363_test": "c60de693930e386c3a5472d08081623ef8504decc54b38ac01ec6b2a2575c986",
+    "ecdsa_secp256r1_sha512_test": "8e940baad7c6172c58c8f354b10366d307be43a3cb82a5880cb46686c3e8f858",
+    "ecdsa_secp256r1_sha512_p1363_test": "95c41daca2101540641cc13ccab128d67ad665eaf8349896434e1e6a0c5c68fc",
+    "ecdsa_secp384r1_sha256_test": "660c948e5433279ecdf966e8a1386b69ecec618efc1ff00269e85aa9dc84f0a6",
+    "ecdsa_secp384r1_sha384_test": "8a5b3ae1760975143414811f13588c24d951d9d8c904195087ba327591dfe9cc",
+    "ecdsa_secp384r1_sha384_p1363_test": "e27344bf6daae75fa19663620883809f91c79fc4b4420eff9eae8036b34476be",
+    "ecdsa_secp384r1_sha512_test": "f44bae32e419fc75c5b5af751cff4e35145cfbcc24944e378d5f30889d310513",
+    "ecdsa_secp384r1_sha512_p1363_test": "d994c43b997760ce51c4bbae4a974bf9f9c61db2c4b0e454c3999179de7aae46",
+    "rsa_pss_2048_sha256_mgf1_0_test": "b22a8d9a2e7e47f681d0ff1d1a55455daaf325d989c64ad005f848bd50b9b4c0",
+    "rsa_pss_2048_sha256_mgf1_32_test": "7f6efafc160f4816b96cbf1c12188a31051d7e3f001e27505d9edb5f2a0e325c",
+    "rsa_pss_2048_sha384_mgf1_48_test": "66d464778b0b2f683a1d1a20e94f77e9472b8cc393b45f423fa08a48e677063c",
+    "rsa_pss_3072_sha256_mgf1_32_test": "cca48433e6d1accb57f65b3396c4f4dd93c776467101c3f0948e74c283fd4749",
+    "rsa_pss_4096_sha256_mgf1_32_test": "e627cbf5139a01e0a446c4fe15911f6268224fdd3ef4a1eb714b3942b5686410",
+    "rsa_pss_4096_sha384_mgf1_48_test": "d632649a7630f7c267eda576714ca11cf0ff068d6622f576b8701f923c112577",
+    "rsa_pss_4096_sha512_mgf1_32_test": "af1e1c1c593edf91be3e9880927231d57f9df082f2d8caec2a61d9874ade101f",
+    "rsa_pss_4096_sha512_mgf1_64_test": "c93ceaa56a190c9fd4707441c5c6a75839f108202d88aec891697f9623042547",
+    "rsa_pss_misc_test": "1fac515f67fea8ccbf44ea08fde2de00cd76169f774a54ce2994c9963c31e84f",
 }
+NIST_CURVES = {"secp256r1": 256, "secp384r1": 384}
+SHA_BITS = {"SHA-256": 256, "SHA-384": 384, "SHA-512": 512}
 HASH_NAMES = {"SHA3-224": "sha3-224", "SHA3-256": "sha3-256", "SHA3-384": "sha3-384",
               "SHA3-512": "sha3-512", "SHAKE-128": "shake128", "SHAKE-256": "shake256"}
 
@@ -255,6 +286,44 @@ def curves(local, report):
         for t in g["tests"]:
             ed.append(f"{f(pk['pk'])} {f(t['msg'])} {f(t['sig'])} {t['result']} "
                       f"{','.join(t['flags']) or '-'}")
+    ecdh = []
+    for name in ("ecdh_secp256r1_ecpoint_test", "ecdh_secp384r1_ecpoint_test"):
+        doc = load_wycheproof(name, local, WYCHEPROOF_CURVE_PINS)
+        for g in doc["testGroups"]:
+            c = NIST_CURVES[g["curve"]]
+            assert g["encoding"] == "ecpoint", g["encoding"]
+            for t in g["tests"]:
+                d = int(t["private"], 16).to_bytes(c // 8, "big").hex()
+                ecdh.append(f"{c} {d} {f(t['public'])} {f(t['shared'])} {t['result']} "
+                            f"{','.join(t['flags']) or '-'}")
+    ecdsa = []
+    for name in sorted(n for n in WYCHEPROOF_CURVE_PINS if n.startswith("ecdsa_")):
+        doc = load_wycheproof(name, local, WYCHEPROOF_CURVE_PINS)
+        form = "p1363" if name.endswith("_p1363_test") else "der"
+        for g in doc["testGroups"]:
+            pk = g["publicKey"]
+            c = NIST_CURVES[pk["curve"]]
+            for t in g["tests"]:
+                ecdsa.append(f"{c} {SHA_BITS[g['sha']]} {form} {f(pk['uncompressed'])} {f(t['msg'])} "
+                             f"{f(t['sig'])} {t['result']} {','.join(t['flags']) or '-'}")
+    pss, pss_skipped = [], 0
+    for name in sorted(n for n in WYCHEPROOF_CURVE_PINS if n.startswith("rsa_pss_")):
+        doc = load_wycheproof(name, local, WYCHEPROOF_CURVE_PINS)
+        for g in doc["testGroups"]:
+            if g["sha"] not in SHA_BITS or g["mgf"] != "MGF1" or g["mgfSha"] not in SHA_BITS:
+                pss_skipped += len(g["tests"])
+                continue
+            pk = g["publicKey"]
+            for t in g["tests"]:
+                pss.append(f"{SHA_BITS[g['sha']]} {SHA_BITS[g['mgfSha']]} {g['sLen']} {f(pk['modulus'])} "
+                           f"{f(pk['publicExponent'])} {f(t['msg'])} {f(t['sig'])} {t['result']} "
+                           f"{','.join(t['flags']) or '-'}")
+    (ROOT / "vectors" / "ecdh-wycheproof.txt").write_text("\n".join(ecdh) + "\n", encoding="ascii")
+    (ROOT / "vectors" / "ecdsa-wycheproof.txt").write_text("\n".join(ecdsa) + "\n", encoding="ascii")
+    (ROOT / "vectors" / "rsa-pss-wycheproof.txt").write_text("\n".join(pss) + "\n", encoding="ascii")
+    report.append(f"Wycheproof NIST curves / RSA-PSS: {len(ecdh)} ECDH cases, {len(ecdsa)} ECDSA "
+                  f"cases, {len(pss)} RSA-PSS cases ({pss_skipped} with SHA-1/SHA-224 or other "
+                  f"MGFs not in the file)")
     (ROOT / "vectors" / "x25519-wycheproof.txt").write_text("\n".join(x) + "\n", encoding="ascii")
     (ROOT / "vectors" / "ed25519-wycheproof.txt").write_text("\n".join(ed) + "\n", encoding="ascii")
     report.append(f"Wycheproof curves: {len(x)} X25519 cases, {len(ed)} Ed25519 cases")

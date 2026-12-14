@@ -1,0 +1,166 @@
+-- ECDSA over P-256 / P-384 (FIPS 186-5 §6), Slice 4 exit gate:
+--   * RFC 6979 §A.2.5 / §A.2.6: the public keys, and the deterministic
+--     signatures of "sample" and "test" with SHA-256/384/512 (r || s
+--     equal; the DER form verifies).
+--   * Wycheproof ecdsa_secp256r1 / secp384r1 (DER and P1363, pinned in
+--     docs/standards.md, vectors/ecdsa-wycheproof.txt): every valid
+--     signature verifies, every invalid one (BER and other malformed DER,
+--     r or s out of range, modified values, edge-case points) is refused.
+--   * Refusals: unknown curve or hash, bad keys and lengths, aliasing;
+--     key pairs sign and verify, and a flipped bit is refused.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::core::{kk_hex, kk_unhex}
+use self::ecdh::{kk_ec_public, kk_ec_keypair}
+use self::ecdsa::{kk_ecdsa_sign, kk_ecdsa_verify, kk_ecdsa_sign_raw, kk_ecdsa_verify_raw}
+
+task unhex(h: word) -> ByteBuffer {
+    pilot b = ByteBuffer::new()
+    if h != "-" { test_assert("hex " + h, kk_unhex(h, b)) }
+    give back b
+}
+
+task text(t: word) -> ByteBuffer {
+    pilot mut b = ByteBuffer::new()
+    b.write_word(t)
+    give back b
+}
+
+task rfc_case(c: int, h: int, key: word, public: word, msg: word, want: word) -> void {
+    pilot d = unhex(key)
+    pilot m = text(msg)
+    pilot q = unhex(public)
+    pilot raw = ByteBuffer::new()
+    test_assert("rfc6979 sign", kk_ecdsa_sign_raw(c, h, d, m, raw))
+    test_assert_word("rfc6979 P-" + c.to_word() + " SHA-" + h.to_word() + " " + msg, want, kk_hex(raw))
+    test_assert("rfc6979 raw verifies", kk_ecdsa_verify_raw(c, h, q, m, raw))
+    pilot der = ByteBuffer::new()
+    test_assert("rfc6979 DER sign", kk_ecdsa_sign(c, h, d, m, der))
+    test_assert("rfc6979 DER verifies", kk_ecdsa_verify(c, h, q, m, der))
+    pilot mut other = 512
+    if h == 512 { other = 256 }
+    test_assert("other hash refused", not kk_ecdsa_verify(c, other, q, m, der))
+    test_assert_int("message keeps position", 0, m.position())
+}
+
+task rfc6979_checks() -> void {
+    pilot k256 = "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721"
+    pilot q256 = "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299"
+    pilot k384 = "6b9d3dad2e1b8c1c05b19875b6659f4de23c3b667bf297ba9aa47740787137d896d5724e4c70a825f872c9ea60d2edf5"
+    pilot q384 = "04ec3a4e415b4e19a4568618029f427fa5da9a8bc4ae92e02e06aae5286b300c64def8f0ea9055866064a254515480bc138015d9b72d7d57244ea8ef9ac0c621896708a59367f9dfb9f54ca84b3f1c9db1288b231c3ae0d4fe7344fd2533264720"
+    pilot p256 = ByteBuffer::new()
+    test_assert("rfc6979 P-256 public", kk_ec_public(256, unhex(k256), p256))
+    test_assert_word("rfc6979 P-256 public key", q256, kk_hex(p256))
+    pilot p384 = ByteBuffer::new()
+    test_assert("rfc6979 P-384 public", kk_ec_public(384, unhex(k384), p384))
+    test_assert_word("rfc6979 P-384 public key", q384, kk_hex(p384))
+    rfc_case(256, 256, k256, q256, "sample", "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")
+    rfc_case(256, 256, k256, q256, "test", "f1abb023518351cd71d881567b1ea663ed3efcf6c5132b354f28d3b0b7d38367019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f0083")
+    rfc_case(256, 384, k256, q256, "sample", "0eafea039b20e9b42309fb1d89e213057cbf973dc0cfc8f129edddc800ef77194861f0491e6998b9455193e34e7b0d284ddd7149a74b95b9261f13abde940954")
+    rfc_case(256, 384, k256, q256, "test", "83910e8b48bb0c74244ebdf7f07a1c5413d61472bd941ef3920e623fbccebeb68ddbec54cf8cd5874883841d712142a56a8d0f218f5003cb0296b6b509619f2c")
+    rfc_case(256, 512, k256, q256, "sample", "8496a60b5e9b47c825488827e0495b0e3fa109ec4568fd3f8d1097678eb97f002362ab1adbe2b8adf9cb9edab740ea6049c028114f2460f96554f61fae3302fe")
+    rfc_case(256, 512, k256, q256, "test", "461d93f31b6540894788fd206c07cfa0cc35f46fa3c91816fff1040ad1581a0439af9f15de0db8d97e72719c74820d304ce5226e32dedae67519e840d1194e55")
+    rfc_case(384, 256, k384, q384, "sample", "21b13d1e013c7fa1392d03c5f99af8b30c570c6f98d4ea8e354b63a21d3daa33bde1e888e63355d92fa2b3c36d8fb2cdf3aa443fb107745bf4bd77cb3891674632068a10ca67e3d45db2266fa7d1feebefdc63eccd1ac42ec0cb8668a4fa0ab0")
+    rfc_case(384, 256, k384, q384, "test", "6d6defac9ab64dabafe36c6bf510352a4cc27001263638e5b16d9bb51d451559f918eedaf2293be5b475cc8f0188636b2d46f3becbcc523d5f1a1256bf0c9b024d879ba9e838144c8ba6baeb4b53b47d51ab373f9845c0514eefb14024787265")
+    rfc_case(384, 384, k384, q384, "sample", "94edbb92a5ecb8aad4736e56c691916b3f88140666ce9fa73d64c4ea95ad133c81a648152e44acf96e36dd1e80fabe4699ef4aeb15f178cea1fe40db2603138f130e740a19624526203b6351d0a3a94fa329c145786e679e7b82c71a38628ac8")
+    rfc_case(384, 384, k384, q384, "test", "8203b63d3c853e8d77227fb377bcf7b7b772e97892a80f36ab775d509d7a5feb0542a7f0812998da8f1dd3ca3cf023dbddd0760448d42d8a43af45af836fce4de8be06b485e9b61b827c2f13173923e06a739f040649a667bf3b828246baa5a5")
+    rfc_case(384, 512, k384, q384, "sample", "ed0959d5880ab2d869ae7f6c2915c6d60f96507f9cb3e047c0046861da4a799cfe30f35cc900056d7c99cd7882433709512c8cceee3890a84058ce1e22dbc2198f42323ce8aca9135329f03c068e5112dc7cc3ef3446defceb01a45c2667fdd5")
+    rfc_case(384, 512, k384, q384, "test", "a0d5d090c9980faf3c2ce57b7ae951d31977dd11c775d314af55f76c676447d06fb6495cd21b4b6e340fc236584fb277976984e59b4c77b0e8e4460dca3d9f20e07b9bb1f63beefaf576f6b2e8b224634a2092cd3792e0159ad9cee37659c736")
+}
+
+-- Every case: <curve> <hash> <der|p1363> <public> <msg> <sig> <result> <flags>,
+-- and from qual/ref/differential.py sometimes <private>: then the RFC 6979
+-- signature Kekkai makes must be sig byte for byte.
+task wycheproof_checks(path: word) -> int {
+    pilot body = fs::read(path)
+    test_assert("vector file read: " + path, body.byte_length() > 0)
+    pilot mut count = 0
+    for each line in body.split("\n") {
+        if line == "" { continue }
+        pilot f = line.split(" ")
+        test_assert("vector fields", f.length() == 8 or f.length() == 9)
+        test_assert("known result " + f[6], f[6] == "valid" or f[6] == "invalid")
+        pilot c = f[0].to_int()
+        pilot h = f[1].to_int()
+        pilot q = unhex(f[3])
+        pilot m = unhex(f[4])
+        pilot sig = unhex(f[5])
+        pilot mut good = false
+        if f[2] == "der" { good = kk_ecdsa_verify(c, h, q, m, sig) } else { good = kk_ecdsa_verify_raw(c, h, q, m, sig) }
+        if f[6] == "valid" {
+            test_assert("wycheproof valid verifies: " + f[7] + " " + f[5], good)
+        } else {
+            test_assert("wycheproof invalid refused: " + f[7] + " " + f[5], not good)
+        }
+        if f.length() == 9 {
+            pilot d = unhex(f[8])
+            pilot mine = ByteBuffer::new()
+            if f[2] == "der" {
+                test_assert("differential DER sign", kk_ecdsa_sign(c, h, d, m, mine))
+            } else {
+                test_assert("differential raw sign", kk_ecdsa_sign_raw(c, h, d, m, mine))
+            }
+            test_assert_word("differential signature " + f[5], f[5], kk_hex(mine))
+            d.release()
+            mine.release()
+        }
+        q.release()
+        m.release()
+        sig.release()
+        count += 1
+    }
+    give back count
+}
+
+task refusals() -> void {
+    for each c in [256, 384] {
+        pilot d = ByteBuffer::new()
+        pilot q = ByteBuffer::new()
+        test_assert("keypair", kk_ec_keypair(c, d, q))
+        pilot m = text("kekkai")
+        for each h in [256, 384, 512] {
+            pilot sig = ByteBuffer::new()
+            test_assert("keypair signs", kk_ecdsa_sign(c, h, d, m, sig))
+            test_assert("keypair verifies", kk_ecdsa_verify(c, h, q, m, sig))
+            pilot mut bad = ByteBuffer::new()
+            pilot mut i = 0
+            repeat while i < sig.length() {
+                pilot mut b = sig.byte_at(i)
+                if i == sig.length() - 1 { b = b ^ 1 }
+                bad.write_byte(b)
+                i += 1
+            }
+            test_assert("flipped bit refused", not kk_ecdsa_verify(c, h, q, m, bad))
+            test_assert("other message refused", not kk_ecdsa_verify(c, h, q, text("kekkai!"), sig))
+            pilot raw = ByteBuffer::new()
+            test_assert("raw signs", kk_ecdsa_sign_raw(c, h, d, m, raw))
+            test_assert_int("raw size", c / 4, raw.length())
+            test_assert("raw verifies", kk_ecdsa_verify_raw(c, h, q, m, raw))
+            test_assert("raw is not DER", not kk_ecdsa_verify(c, h, q, m, raw))
+            test_assert("DER is not raw", not kk_ecdsa_verify_raw(c, h, q, m, sig))
+        }
+        pilot out = ByteBuffer::new()
+        test_assert("SHA-224 refused", not kk_ecdsa_sign(c, 224, d, m, out))
+        test_assert("unknown curve refused", not kk_ecdsa_sign(521, 256, d, m, out))
+        test_assert("signature aliasing the key refused", not kk_ecdsa_sign(c, 256, d, m, d))
+        test_assert("signature aliasing the message refused", not kk_ecdsa_sign(c, 256, d, m, m))
+        test_assert_int("nothing appended", 0, out.length())
+        test_assert("public key as private refused", not kk_ecdsa_sign(c, 256, q, m, out))
+    }
+    pilot short = unhex("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f67")
+    pilot out = ByteBuffer::new()
+    test_assert("short key refused", not kk_ecdsa_sign(256, 256, short, text("x"), out))
+    test_assert("zero key refused", not kk_ecdsa_sign(256, 256, unhex("0000000000000000000000000000000000000000000000000000000000000000"), text("x"), out))
+}
+
+task main() {
+    pilot diff_file = process::env("KEKKAI_ECDSA_FILE")
+    if diff_file != "" {
+        pilot cases = wycheproof_checks(diff_file)
+        say "kekkai ecdsa differential: " + cases.to_word() + " cases agree"
+        give back
+    }
+    rfc6979_checks()
+    refusals()
+    test_assert_int("wycheproof ecdsa cases", 3748, wycheproof_checks("vectors/ecdsa-wycheproof.txt"))
+    say "ecdsa: PASS"
+}

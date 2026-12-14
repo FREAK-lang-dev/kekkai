@@ -1,0 +1,401 @@
+-- ===================================================================
+-- kekkai::ecdsa: ECDSA over P-256 / P-384 (FIPS 186-5 §6)
+-- ===================================================================
+--   kk_ecdsa_sign(c, hash, priv, msg, out) -> bool        DER signature
+--   kk_ecdsa_verify(c, hash, public, msg, sig) -> bool    DER signature
+--   kk_ecdsa_sign_raw(c, hash, priv, msg, out) -> bool    r || s
+--   kk_ecdsa_verify_raw(c, hash, public, msg, sig) -> bool
+--
+-- c is the curve size (256 or 384), hash the SHA-2 size the message is
+-- hashed with (256, 384 or 512). Keys are those of kekkai::ecdh
+-- (kk_ec_keypair / kk_ec_public): a c / 8-byte big-endian private key,
+-- a SEC1 public key (validated in full, compressed keys taken too).
+--
+-- Signatures: DER is the ASN.1 SEQUENCE { r INTEGER, s INTEGER } of
+-- RFC 3279 §2.2.3 / SEC 1 §C.5 that TLS (RFC 8446 §4.2.3) and X.509
+-- carry; raw is r and s as c / 8 big-endian bytes each (IEEE P1363,
+-- RFC 7518 §3.4). Verification takes DER in its one distinguished form
+-- only: short-form lengths, minimal positive integers, nothing after
+-- the sequence. Anything else (BER, extra zeros, negative numbers,
+-- trailing bytes) is refused, so a signature has a single valid encoding
+-- per (r, s); r and s must be in [1, n - 1]. A high s is accepted: ECDSA
+-- itself does not normalize s.
+--
+-- Signing is deterministic (RFC 6979 §3.2: k from HMAC-DRBG over the
+-- private key and the message hash, with the same SHA-2 as the message),
+-- so it needs no randomness and a broken random source can't leak the
+-- key. The nonce check, [k]G and k^-1 are constant time in the secrets.
+--
+-- Every call answers false (and appends nothing) for a bad argument: an
+-- unknown curve or hash size, a private key of the wrong length or out
+-- of range, an invalid public key, a buffer whose status isn't 0, or an
+-- output that aliases an input. Inputs keep their read positions; the
+-- message is hashed whatever its read position and left at 0.
+-- ===================================================================
+
+use self::core::{kk_wipe_list, kk_wipe_bytes, kk_zeros, kk_same_buffer, kk_secret_buffer}
+use self::sha2::{kk_sha2}
+use self::hmac::{kk_hmac}
+use self::ecp::{kk_ec_ok, kk_ec_bytes, kk_ec_limbs, kk_ec_point, kk_ec_decode, kk_ec_scalar, kk_ec_scalarmult, kk_ec_scalarmult2, kk_ec_affine, kk_ec_base, kk_ec_nmul, kk_ec_nadd, kk_ec_ninv, kk_ec_nfrombytes, kk_ec_ntolist}
+
+task kk_ecdsa_hash_ok(h: int) -> bool {
+    give back h == 256 or h == 384 or h == 512
+}
+
+-- A secret buffer holding the bytes of xs.
+task kk_ecdsa_buffer(xs: List<int>) -> ByteBuffer {
+    pilot mut b = kk_secret_buffer(xs.length())
+    for each x in xs { b.write_byte(x) }
+    give back b
+}
+
+-- r[ro ..] = the scalar bytes xs mod n, in Montgomery form.
+task kk_ecdsa_nload(c: int, r: List<int>, ro: int, xs: List<int>) -> void {
+    pilot b = kk_ecdsa_buffer(xs)
+    kk_ec_nfrombytes(c, r, ro, b, 0)
+    kk_wipe_bytes(b)
+    b.release()
+}
+
+-- bits2int(H(msg)) (RFC 6979 §2.3.2): the leftmost qlen = c bits of the
+-- digest, as c / 8 big-endian bytes (a shorter digest is left-padded).
+task kk_ecdsa_digest(c: int, h: int, msg: ByteBuffer) -> List<int> {
+    pilot nb = kk_ec_bytes(c)
+    pilot d = kk_secret_buffer(h / 8)
+    pilot z = kk_zeros(nb)
+    pilot mut m = msg
+    if kk_sha2(h, msg, d) {
+        pilot hb = h / 8
+        pilot mut i = 0
+        repeat while i < nb {
+            pilot j = i - (nb - hb)
+            if hb >= nb { z[i] = d.byte_at(i) } else { if j >= 0 { z[i] = d.byte_at(j) } }
+            i += 1
+        }
+    }
+    m.seek(0)
+    kk_wipe_bytes(d)
+    d.release()
+    give back z
+}
+
+-- One HMAC-h step: K-keyed HMAC of v, optionally followed by the byte
+-- sep (0 or 1) and the extra bytes (when sep >= 0), into a fresh buffer.
+task kk_ecdsa_mac(h: int, k: ByteBuffer, v: ByteBuffer, sep: int, extra: ByteBuffer) -> ByteBuffer {
+    pilot mut msg = kk_secret_buffer(v.length() + 1 + extra.length())
+    pilot mut i = 0
+    repeat while i < v.length() {
+        msg.write_byte(v.byte_at(i))
+        i += 1
+    }
+    if sep >= 0 {
+        msg.write_byte(sep)
+        i = 0
+        repeat while i < extra.length() {
+            msg.write_byte(extra.byte_at(i))
+            i += 1
+        }
+    }
+    pilot out = kk_secret_buffer(h / 8)
+    kk_hmac(h, k, msg, out)
+    kk_wipe_bytes(msg)
+    msg.release()
+    give back out
+}
+
+-- Replace dst's bytes with src's (both secret, dst never grows past h/8).
+task kk_ecdsa_set(dst: ByteBuffer, src: ByteBuffer) -> void {
+    pilot mut d = dst
+    kk_wipe_bytes(d)
+    pilot mut i = 0
+    repeat while i < src.length() {
+        d.write_byte(src.byte_at(i))
+        i += 1
+    }
+    kk_wipe_bytes(src)
+    src.release()
+}
+
+-- The RFC 6979 §3.2 nonce for the private key x and the digest scalar z
+-- (both c / 8 bytes), with HMAC-h: steps b-h. The candidate check is
+-- kk_ec_scalar (1 <= k < n through the constant-time reduction).
+task kk_ecdsa_nonce(c: int, h: int, x: List<int>, z: List<int>) -> List<int> {
+    pilot nb = kk_ec_bytes(c)
+    pilot hb = h / 8
+    -- int2octets(x) || bits2octets(h1): x, then z mod n as bytes.
+    pilot t = kk_zeros(kk_ec_limbs(c))
+    kk_ecdsa_nload(c, t, 0, z)
+    pilot zr = kk_zeros(nb)
+    kk_ec_ntolist(c, zr, 0, t, 0)
+    pilot mut seed = kk_secret_buffer(2 * nb)
+    for each b in x { seed.write_byte(b) }
+    for each b in zr { seed.write_byte(b) }
+    pilot mut v = kk_secret_buffer(hb)
+    pilot mut k = kk_secret_buffer(hb)
+    repeat hb times { v.write_byte(1) }
+    repeat hb times { k.write_byte(0) }
+    pilot none = ByteBuffer::new()
+    kk_ecdsa_set(k, kk_ecdsa_mac(h, k, v, 0, seed))      -- d
+    kk_ecdsa_set(v, kk_ecdsa_mac(h, k, v, 0 - 1, none))  -- e
+    kk_ecdsa_set(k, kk_ecdsa_mac(h, k, v, 1, seed))      -- f
+    kk_ecdsa_set(v, kk_ecdsa_mac(h, k, v, 0 - 1, none))  -- g
+    pilot mut found: List<int> = []
+    repeat while found.length() == 0 {
+        -- h: T = V || V || ... until it holds qlen bits.
+        pilot mut tt = kk_secret_buffer(nb + hb)
+        repeat while tt.length() < nb {
+            kk_ecdsa_set(v, kk_ecdsa_mac(h, k, v, 0 - 1, none))
+            pilot mut i = 0
+            repeat while i < hb {
+                tt.write_byte(v.byte_at(i))
+                i += 1
+            }
+        }
+        found = kk_ec_scalar(c, tt, 0)
+        kk_wipe_bytes(tt)
+        tt.release()
+        if found.length() == 0 {
+            kk_ecdsa_set(k, kk_ecdsa_mac(h, k, v, 0, none))
+            kk_ecdsa_set(v, kk_ecdsa_mac(h, k, v, 0 - 1, none))
+        }
+    }
+    kk_wipe_list(t)
+    kk_wipe_list(zr)
+    kk_wipe_bytes(seed)
+    kk_wipe_bytes(v)
+    kk_wipe_bytes(k)
+    seed.release()
+    v.release()
+    k.release()
+    none.release()
+    give back found
+}
+
+-- (r, s) for the private scalar bytes d and message msg, as 2 c / 8
+-- bytes r || s; empty if r or s came out 0 (probability about 2^-c).
+task kk_ecdsa_rs(c: int, h: int, d: List<int>, msg: ByteBuffer) -> List<int> {
+    pilot nb = kk_ec_bytes(c)
+    pilot l = kk_ec_limbs(c)
+    pilot none: List<int> = []
+    pilot z = kk_ecdsa_digest(c, h, msg)
+    pilot k = kk_ecdsa_nonce(c, h, d, z)
+    -- R = [k]G, r = x(R) mod n.
+    pilot s = kk_ec_point(c)
+    pilot g = kk_zeros(s)
+    kk_ec_base(c, g, 0)
+    kk_ec_scalarmult(c, g, 0, g, 0, k)
+    pilot xr = kk_zeros(nb)
+    pilot yr = kk_zeros(nb)
+    kk_ec_affine(c, xr, yr, g, 0)
+    -- t: r, s, e, d, k^-1 as GF(n) elements.
+    pilot t = kk_zeros(5 * l)
+    kk_ecdsa_nload(c, t, 0, xr)
+    kk_ecdsa_nload(c, t, 2 * l, z)
+    kk_ecdsa_nload(c, t, 3 * l, d)
+    kk_ecdsa_nload(c, t, 4 * l, k)
+    kk_ec_ninv(c, t, 4 * l, t, 4 * l)
+    -- s = k^-1 (e + r d)
+    kk_ec_nmul(c, t, l, t, 0, t, 3 * l)
+    kk_ec_nadd(c, t, l, t, l, t, 2 * l)
+    kk_ec_nmul(c, t, l, t, l, t, 4 * l)
+    pilot rs = kk_zeros(2 * nb)
+    pilot rb = kk_zeros(nb)
+    pilot sb = kk_zeros(nb)
+    kk_ec_ntolist(c, rb, 0, t, 0)
+    kk_ec_ntolist(c, sb, 0, t, l)
+    pilot mut rz = 0
+    pilot mut sz = 0
+    pilot mut i = 0
+    repeat while i < nb {
+        rs[i] = rb[i]
+        rs[nb + i] = sb[i]
+        rz = rz | rb[i]
+        sz = sz | sb[i]
+        i += 1
+    }
+    kk_wipe_list(z)
+    kk_wipe_list(k)
+    kk_wipe_list(g)
+    kk_wipe_list(t)
+    if rz == 0 or sz == 0 { give back none }
+    give back rs
+}
+
+-- The DER INTEGER for the big-endian bytes xs[from .. from + n),
+-- appended to o: minimal, positive (RFC 3279 §2.2.3).
+task kk_ecdsa_der_int(o: ByteBuffer, xs: List<int>, from: int, n: int) -> void {
+    pilot mut out = o
+    pilot mut i = from
+    pilot stop = from + n
+    repeat while i < stop - 1 and xs[i] == 0 { i += 1 }
+    pilot pad = (xs[i] >> 7) & 1
+    out.write_byte(2)
+    out.write_byte(stop - i + pad)
+    if pad == 1 { out.write_byte(0) }
+    repeat while i < stop {
+        out.write_byte(xs[i])
+        i += 1
+    }
+}
+
+-- The DER length of the INTEGER for xs[from .. from + n).
+task kk_ecdsa_der_int_len(xs: List<int>, from: int, n: int) -> int {
+    pilot mut i = from
+    pilot stop = from + n
+    repeat while i < stop - 1 and xs[i] == 0 { i += 1 }
+    give back 2 + stop - i + ((xs[i] >> 7) & 1)
+}
+
+task kk_ecdsa_args(c: int, h: int, priv: ByteBuffer, msg: ByteBuffer, out: ByteBuffer) -> bool {
+    if not kk_ec_ok(c) or not kk_ecdsa_hash_ok(h) { give back false }
+    if priv.status() != 0 or msg.status() != 0 or out.status() != 0 { give back false }
+    if priv.length() != kk_ec_bytes(c) { give back false }
+    give back not kk_same_buffer(out, priv) and not kk_same_buffer(out, msg)
+}
+
+-- The signature of msg under priv as r || s (2 c / 8 bytes), appended to out.
+task kk_ecdsa_sign_raw(c: int, h: int, priv: ByteBuffer, msg: ByteBuffer, out: ByteBuffer) -> bool {
+    if not kk_ecdsa_args(c, h, priv, msg, out) { give back false }
+    pilot d = kk_ec_scalar(c, priv, 0)
+    if d.length() == 0 { give back false }
+    pilot rs = kk_ecdsa_rs(c, h, d, msg)
+    kk_wipe_list(d)
+    if rs.length() == 0 { give back false }
+    pilot mut o = out
+    o.reserve(o.length() + rs.length())
+    for each b in rs { o.write_byte(b) }
+    give back o.status() == 0
+}
+
+-- The signature of msg under priv, DER-encoded, appended to out.
+task kk_ecdsa_sign(c: int, h: int, priv: ByteBuffer, msg: ByteBuffer, out: ByteBuffer) -> bool {
+    if not kk_ecdsa_args(c, h, priv, msg, out) { give back false }
+    pilot d = kk_ec_scalar(c, priv, 0)
+    if d.length() == 0 { give back false }
+    pilot rs = kk_ecdsa_rs(c, h, d, msg)
+    kk_wipe_list(d)
+    if rs.length() == 0 { give back false }
+    pilot nb = kk_ec_bytes(c)
+    pilot body = kk_ecdsa_der_int_len(rs, 0, nb) + kk_ecdsa_der_int_len(rs, nb, nb)
+    pilot mut o = out
+    o.reserve(o.length() + 2 + body)
+    o.write_byte(0x30)
+    o.write_byte(body)
+    kk_ecdsa_der_int(o, rs, 0, nb)
+    kk_ecdsa_der_int(o, rs, nb, nb)
+    give back o.status() == 0
+}
+
+-- r || s (2 c / 8 bytes) from the DER signature sig, or empty when sig
+-- isn't exactly the distinguished encoding of two integers that fit.
+task kk_ecdsa_der_parse(c: int, sig: ByteBuffer) -> List<int> {
+    pilot nb = kk_ec_bytes(c)
+    pilot none: List<int> = []
+    pilot n = sig.length()
+    if n < 8 or sig.byte_at(0) != 0x30 { give back none }
+    -- The content is under 128 bytes for these curves: short form only.
+    if sig.byte_at(1) >= 0x80 or sig.byte_at(1) != n - 2 { give back none }
+    pilot rs = kk_zeros(2 * nb)
+    pilot mut at = 2
+    pilot mut which = 0
+    repeat while which < 2 {
+        if at + 2 > n or sig.byte_at(at) != 2 { give back none }
+        pilot len = sig.byte_at(at + 1)
+        if len < 1 or len >= 0x80 or at + 2 + len > n { give back none }
+        pilot mut first = at + 2
+        pilot mut size = len
+        -- Positive: top bit clear. Minimal: a leading 0 only before a byte
+        -- with its top bit set.
+        if sig.byte_at(first) >= 0x80 { give back none }
+        if sig.byte_at(first) == 0 and len > 1 {
+            if sig.byte_at(first + 1) < 0x80 { give back none }
+            first += 1
+            size -= 1
+        }
+        if size > nb { give back none }
+        pilot mut i = 0
+        repeat while i < size {
+            rs[which * nb + nb - size + i] = sig.byte_at(first + i)
+            i += 1
+        }
+        at = at + 2 + len
+        which += 1
+    }
+    if at != n { give back none }
+    give back rs
+}
+
+-- The verification of FIPS 186-5 §6.4.2 for r || s in rs.
+task kk_ecdsa_check(c: int, h: int, public: ByteBuffer, msg: ByteBuffer, rs: List<int>) -> bool {
+    pilot nb = kk_ec_bytes(c)
+    pilot l = kk_ec_limbs(c)
+    pilot s = kk_ec_point(c)
+    pilot q = kk_zeros(2 * s)
+    if not kk_ec_decode(c, q, s, public, 0, public.length()) { give back false }
+    -- r, s in [1, n - 1].
+    pilot sig = kk_ecdsa_buffer(rs)
+    pilot r = kk_ec_scalar(c, sig, 0)
+    pilot sv = kk_ec_scalar(c, sig, nb)
+    sig.release()
+    if r.length() == 0 or sv.length() == 0 { give back false }
+    pilot z = kk_ecdsa_digest(c, h, msg)
+    -- t: w = s^-1, u1 = e w, u2 = r w.
+    pilot t = kk_zeros(4 * l)
+    kk_ecdsa_nload(c, t, 0, sv)
+    kk_ec_ninv(c, t, 0, t, 0)
+    kk_ecdsa_nload(c, t, l, z)
+    kk_ec_nmul(c, t, l, t, l, t, 0)
+    kk_ecdsa_nload(c, t, 2 * l, r)
+    kk_ec_nmul(c, t, 2 * l, t, 2 * l, t, 0)
+    pilot u1 = kk_zeros(nb)
+    pilot u2 = kk_zeros(nb)
+    kk_ec_ntolist(c, u1, 0, t, l)
+    kk_ec_ntolist(c, u2, 0, t, 2 * l)
+    -- X = [u1]G + [u2]Q, one joint run of doublings.
+    kk_ec_base(c, q, 0)
+    kk_ec_scalarmult2(c, q, 0, q, 0, u1, q, s, u2)
+    pilot xb = kk_zeros(nb)
+    pilot yb = kk_zeros(nb)
+    if not kk_ec_affine(c, xb, yb, q, 0) { give back false }
+    -- v = x mod n == r.
+    pilot xv = kk_ecdsa_buffer(xb)
+    pilot t2 = kk_zeros(l)
+    kk_ec_nfrombytes(c, t2, 0, xv, 0)
+    xv.release()
+    pilot vb = kk_zeros(nb)
+    kk_ec_ntolist(c, vb, 0, t2, 0)
+    pilot mut i = 0
+    repeat while i < nb {
+        if vb[i] != r[i] { give back false }
+        i += 1
+    }
+    give back true
+}
+
+task kk_ecdsa_verify_args(c: int, h: int, public: ByteBuffer, msg: ByteBuffer, sig: ByteBuffer) -> bool {
+    if not kk_ec_ok(c) or not kk_ecdsa_hash_ok(h) { give back false }
+    give back public.status() == 0 and msg.status() == 0 and sig.status() == 0
+}
+
+-- True when sig (r || s, 2 c / 8 bytes) is a valid signature of msg
+-- under public.
+task kk_ecdsa_verify_raw(c: int, h: int, public: ByteBuffer, msg: ByteBuffer, sig: ByteBuffer) -> bool {
+    if not kk_ecdsa_verify_args(c, h, public, msg, sig) { give back false }
+    pilot nb = kk_ec_bytes(c)
+    if sig.length() != 2 * nb { give back false }
+    pilot rs = kk_zeros(2 * nb)
+    pilot mut i = 0
+    repeat while i < 2 * nb {
+        rs[i] = sig.byte_at(i)
+        i += 1
+    }
+    give back kk_ecdsa_check(c, h, public, msg, rs)
+}
+
+-- True when sig (DER) is a valid signature of msg under public.
+task kk_ecdsa_verify(c: int, h: int, public: ByteBuffer, msg: ByteBuffer, sig: ByteBuffer) -> bool {
+    if not kk_ecdsa_verify_args(c, h, public, msg, sig) { give back false }
+    pilot rs = kk_ecdsa_der_parse(c, sig)
+    if rs.length() == 0 { give back false }
+    give back kk_ecdsa_check(c, h, public, msg, rs)
+}

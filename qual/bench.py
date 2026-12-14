@@ -47,6 +47,29 @@ def kekkai_numbers(args, backend, opt, tmp):
     return best
 
 
+# The RSA-2048 PSS case of bench_rsa in bench/bench.fk: the first valid
+# Wycheproof rsa_pss_2048_sha256_mgf1_32 case (empty message).
+RSA_BENCH_N = (
+    "00a2b451a07d0aa5f96e455671513550514a8a5b462ebef717094fa1fee82224"
+    "e637f9746d3f7cafd31878d80325b6ef5a1700f65903b469429e89d6eac88450"
+    "97b5ab393189db92512ed8a7711a1253facd20f79c15e8247f3d3e42e46e48c9"
+    "8e254a2fe9765313a03eff8f17e1a029397a1fa26a8dce26f490ed81299615d9"
+    "814c22da610428e09c7d9658594266f5c021d0fceca08d945a12be82de4d1ece"
+    "6b4c03145b5d3495d4ed5411eb878daf05fd7afc3e09ada0f1126422f590975a"
+    "1969816f48698bcbba1b4d9cae79d460d8f9f85e7975005d9bc22c4e5ac0f7c1"
+    "a45d12569a62807d3b9a02e5a530e773066f453d1f5b4c2e9cf7820283f742b9"
+    "d5")
+RSA_BENCH_SIG = (
+    "4f01e0c12b08625ecac89a69231906edf826380f37c959a96690d046316d68ff"
+    "ce9d5c471694fcebfc6b45534864689256e4fc81c78e583f675d0c94b4496474"
+    "51e81beff01a11a516d5e5ce3f1a910437cb8a3a5096b19fb15f4524a35b23d8"
+    "9cdba12cf5b71aac1047b28c562df7c5542c34ce23a182cf7e0e231934b17294"
+    "799d44877a1d68ef1b8f073619b7618e6b7c22db20030d98cf591ffc3d4da5f5"
+    "8613ecd5ecfc3b40a1d02f40891ca43695cd4c088b05a8054c89c595a47e2748"
+    "16f35384226f74459ee63e25a1bfc03c360490552ec38343f8ace502f065303b"
+    "00bc0ec320711b211fde92e57feb9013c3609342495ec0d7cabdec21e54acc38")
+
+
 def timed(fn, iterations):
     best = None
     for _ in range(3):
@@ -150,6 +173,37 @@ def reference_numbers():
             lambda: ed25519.Ed25519PrivateKey.from_private_bytes(k).public_key().public_bytes(*raw), 2000)}
         refs["ed25519/sign"] = {"pyca/cryptography (C)": timed(lambda: ek.sign(cm), 2000)}
         refs["ed25519/verify"] = {"pyca/cryptography (C)": timed(lambda: epk.verify(esig, cm), 2000)}
+    except ImportError:
+        pass
+    try:
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        # The same fixed inputs as bench_nist / bench_rsa in bench/bench.fk.
+        # pyca signs with a random nonce (OpenSSL), Kekkai with RFC 6979.
+        cm = bytes((i * 131 + 13) & 255 for i in range(64))
+        for bits, curve, digest in ((256, ec.SECP256R1(), hashes.SHA256()),
+                                    (384, ec.SECP384R1(), hashes.SHA384())):
+            nb = bits // 8
+            d = int.from_bytes(bytes((i * 131 + 11) & 255 for i in range(nb)), "big")
+            e = int.from_bytes(bytes((i * 131 + 12) & 255 for i in range(nb)), "big")
+            sk = ec.derive_private_key(d, curve)
+            peer = ec.derive_private_key(e, curve).public_key()
+            pk = sk.public_key()
+            sig = sk.sign(cm, ec.ECDSA(digest))
+            ref = "pyca/cryptography (C)"
+            refs[f"p{bits}/public"] = {ref: timed(lambda: ec.derive_private_key(d, curve).public_key()
+                                                  .public_bytes(Encoding.X962, PublicFormat.UncompressedPoint), 500)}
+            refs[f"p{bits}/ecdh"] = {ref: timed(lambda: sk.exchange(ec.ECDH(), peer), 500)}
+            refs[f"p{bits}/sign"] = {ref: timed(lambda: sk.sign(cm, ec.ECDSA(digest)), 500)}
+            refs[f"p{bits}/verify"] = {ref: timed(lambda: pk.verify(sig, cm, ec.ECDSA(digest)), 500)}
+        n = int(RSA_BENCH_N, 16)
+        rpk = rsa.RSAPublicNumbers(65537, n).public_key()
+        rsig = bytes.fromhex(RSA_BENCH_SIG)
+        pss = padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=32)
+        rpk.verify(rsig, b"", pss, hashes.SHA256())
+        refs["rsa2048/pss_verify"] = {"pyca/cryptography (C)": timed(
+            lambda: rpk.verify(rsig, b"", pss, hashes.SHA256()), 500)}
     except ImportError:
         pass
     return refs

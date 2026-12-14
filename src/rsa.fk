@@ -1,0 +1,410 @@
+-- ===================================================================
+-- kekkai::rsa: RSASSA-PSS signature verification (RFC 8017 §8.1.2)
+-- ===================================================================
+--   kk_rsa_pss_verify(hash, modulus, exponent, msg, sig) -> bool
+--   kk_rsa_pss_verify_params(hash, mgf_hash, salt_len, modulus, exponent,
+--                            msg, sig) -> bool
+--
+-- Verification only: Kekkai does no RSA private-key operation (no
+-- signing, no decryption), so everything here works on public data and
+-- may take data-dependent time.
+--
+-- hash and mgf_hash are SHA-2 sizes (256, 384, 512); kk_rsa_pss_verify
+-- uses MGF1 with the message hash and a salt as long as the hash, the
+-- parameters TLS 1.3 requires (RFC 8446 §4.2.3, rsa_pss_rsae_* and
+-- rsa_pss_pss_*). The public key is the modulus n and exponent e as
+-- big-endian bytes (leading zero bytes are ignored): n odd, 2048 to 4096
+-- bits; e odd, 3 <= e < n. The signature must be exactly as long as n
+-- and, as a number, below n (RFC 8017 §5.2.2). EMSA-PSS-VERIFY (§9.1.2)
+-- runs every check: the trailer 0xbc, the zero top bits, the zero
+-- padding and the 0x01 separator of the unmasked DB, the salt length,
+-- and the hash H against H(0^8 || mHash || salt).
+--
+-- Every call answers false for a bad argument or a buffer whose status
+-- isn't 0. Inputs keep their read positions; the message is hashed
+-- whatever its read position and left at 0.
+-- ===================================================================
+
+use self::core::{kk_zeros}
+use self::sha2::{kk_sha2, kk_sha2_init, kk_sha2_absorb, kk_sha2_final}
+
+-- Limbs are 28 bits; products of two limbs plus carries stay far below 2^63.
+pilot KK_RSA_W = 28
+pilot KK_RSA_MASK = 268435455
+pilot KK_RSA_MIN_BITS = 2048
+pilot KK_RSA_MAX_BITS = 4096
+
+-- ------------------------------------------------------------ numbers
+-- A number is a List<int> of nl limbs, little-endian, each in [0, 2^28).
+
+-- The big-endian bytes buf[from .. from + n) as nl limbs.
+task kk_rsa_load(buf: ByteBuffer, from: int, n: int, nl: int) -> List<int> {
+    pilot x = kk_zeros(nl)
+    pilot mut i = 0
+    repeat while i < n {
+        -- Byte i counts from the end: bit position 8 (n - 1 - i).
+        pilot bit = 8 * (n - 1 - i)
+        pilot b = buf.byte_at(from + i)
+        pilot limb = bit / KK_RSA_W
+        pilot off = bit - limb * KK_RSA_W
+        if limb < nl {
+            x[limb] = x[limb] | ((b << off) & KK_RSA_MASK)
+            if off > KK_RSA_W - 8 and limb + 1 < nl {
+                x[limb + 1] = x[limb + 1] | (b >> (KK_RSA_W - off))
+            }
+        }
+        i += 1
+    }
+    give back x
+}
+
+-- x as k big-endian bytes (the caller knows x < 256^k).
+task kk_rsa_bytes(x: List<int>, k: int) -> List<int> {
+    pilot out = kk_zeros(k)
+    pilot nl = x.length()
+    pilot mut i = 0
+    repeat while i < k {
+        pilot bit = 8 * (k - 1 - i)
+        pilot limb = bit / KK_RSA_W
+        pilot off = bit - limb * KK_RSA_W
+        pilot mut v = 0
+        if limb < nl { v = x[limb] >> off }
+        if off > KK_RSA_W - 8 and limb + 1 < nl { v = v | (x[limb + 1] << (KK_RSA_W - off)) }
+        out[i] = v & 255
+        i += 1
+    }
+    give back out
+}
+
+-- -1, 0 or 1 as a < b, a == b, a > b (same limb counts).
+task kk_rsa_cmp(a: List<int>, b: List<int>) -> int {
+    pilot mut i = a.length() - 1
+    repeat while i >= 0 {
+        if a[i] < b[i] { give back 0 - 1 }
+        if a[i] > b[i] { give back 1 }
+        i -= 1
+    }
+    give back 0
+}
+
+-- a -= b (a >= b).
+task kk_rsa_sub_in(a: List<int>, b: List<int>) -> void {
+    pilot mut borrow = 0
+    pilot mut i = 0
+    repeat while i < a.length() {
+        pilot v = a[i] - b[i] + borrow
+        a[i] = v & KK_RSA_MASK
+        borrow = v >> KK_RSA_W
+        i += 1
+    }
+}
+
+-- -n^-1 mod 2^28 for odd n0 (Newton: each step doubles the good bits).
+task kk_rsa_n0inv(n0: int) -> int {
+    pilot mut x = 1
+    repeat 5 times { x = (x * (2 - ((n0 * x) & KK_RSA_MASK))) & KK_RSA_MASK }
+    give back (0 - x) & KK_RSA_MASK
+}
+
+-- r = a b / 2^(28 nl) mod n (Montgomery multiplication, FIOS), r < n.
+task kk_rsa_mont_mul(r: List<int>, a: List<int>, b: List<int>, n: List<int>, n0: int) -> void {
+    pilot nl = n.length()
+    pilot t = kk_zeros(nl + 1)
+    pilot mut i = 0
+    repeat while i < nl {
+        -- One fused pass per word of b (FIOS): t = (t + a b[i] + m n) / 2^28
+        -- with m picked so the low word cancels. A term stays below 2^58.
+        pilot bi = b[i]
+        pilot t0 = t[0] + a[0] * bi
+        pilot m = ((t0 & KK_RSA_MASK) * n0) & KK_RSA_MASK
+        pilot mut carry = (t0 + m * n[0]) >> KK_RSA_W
+        pilot mut j = 1
+        repeat while j < nl {
+            pilot s = t[j] + a[j] * bi + m * n[j] + carry
+            t[j - 1] = s & KK_RSA_MASK
+            carry = s >> KK_RSA_W
+            j += 1
+        }
+        pilot s2 = t[nl] + carry
+        t[nl - 1] = s2 & KK_RSA_MASK
+        t[nl] = s2 >> KK_RSA_W
+        i += 1
+    }
+    -- t < 2n: one subtraction at most.
+    pilot mut big = t[nl] != 0
+    if not big {
+        pilot mut k = nl - 1
+        pilot mut settled = false
+        repeat while k >= 0 and not settled {
+            if t[k] != n[k] {
+                big = t[k] > n[k]
+                settled = true
+            }
+            k -= 1
+        }
+        if not settled { big = true }
+    }
+    pilot mut borrow = 0
+    i = 0
+    repeat while i < nl {
+        if big {
+            pilot v = t[i] - n[i] + borrow
+            r[i] = v & KK_RSA_MASK
+            borrow = v >> KK_RSA_W
+        } else {
+            r[i] = t[i]
+        }
+        i += 1
+    }
+}
+
+-- x = 2x mod n (x < n).
+task kk_rsa_double_in(x: List<int>, n: List<int>) -> void {
+    pilot nl = n.length()
+    pilot mut carry = 0
+    pilot mut i = 0
+    repeat while i < nl {
+        pilot v = (x[i] << 1) | carry
+        x[i] = v & KK_RSA_MASK
+        carry = v >> KK_RSA_W
+        i += 1
+    }
+    if carry != 0 or kk_rsa_cmp(x, n) >= 0 {
+        -- With carry set, x + 2^(28 nl) - n fits again in nl limbs.
+        kk_rsa_sub_in(x, n)
+    }
+}
+
+-- R^2 mod n for R = 2^(28 nl), the Montgomery form of R. R mod n (the
+-- form of 1) comes from 2^(bits(n) - 1) < n by at most 28 doublings; one
+-- more gives the form of 2. Then square-and-double over the bits of
+-- E = 28 nl: squaring the form of 2^a (Montgomery multiplication) gives
+-- the form of 2^(2a), doubling it mod n the form of 2^(a + 1). About
+-- log2(E) multiplications instead of 2E doublings.
+task kk_rsa_r2(n: List<int>, n0: int) -> List<int> {
+    pilot nl = n.length()
+    pilot mut top = nl - 1
+    repeat while top > 0 and n[top] == 0 { top -= 1 }
+    pilot mut nbits = KK_RSA_W * top
+    pilot mut v = n[top]
+    repeat while v > 0 {
+        nbits += 1
+        v = v >> 1
+    }
+    pilot e = KK_RSA_W * nl
+    pilot x = kk_zeros(nl)
+    x[(nbits - 1) / KK_RSA_W] = 1 << ((nbits - 1) % KK_RSA_W)
+    pilot mut step = nbits - 1
+    repeat while step < e + 1 {
+        kk_rsa_double_in(x, n)
+        step += 1
+    }
+    -- x = 2R mod n. Walk E's bits below the top one.
+    pilot mut bit = 0
+    repeat while (e >> (bit + 1)) > 0 { bit += 1 }
+    bit -= 1
+    repeat while bit >= 0 {
+        kk_rsa_mont_mul(x, x, x, n, n0)
+        if ((e >> bit) & 1) == 1 { kk_rsa_double_in(x, n) }
+        bit -= 1
+    }
+    give back x
+}
+
+-- s^e mod n (s < n), all as limb lists; e as big-endian bytes.
+task kk_rsa_pow(s: List<int>, e: ByteBuffer, n: List<int>) -> List<int> {
+    pilot nl = n.length()
+    pilot n0 = kk_rsa_n0inv(n[0])
+    pilot r2 = kk_rsa_r2(n, n0)
+    pilot base = kk_zeros(nl)
+    kk_rsa_mont_mul(base, s, r2, n, n0)
+    pilot acc = kk_zeros(nl)
+    pilot mut started = false
+    pilot mut i = 0
+    repeat while i < e.length() {
+        pilot b = e.byte_at(i)
+        pilot mut bit = 7
+        repeat while bit >= 0 {
+            if started { kk_rsa_mont_mul(acc, acc, acc, n, n0) }
+            if ((b >> bit) & 1) == 1 {
+                if started {
+                    kk_rsa_mont_mul(acc, acc, base, n, n0)
+                } else {
+                    pilot mut k = 0
+                    repeat while k < nl {
+                        acc[k] = base[k]
+                        k += 1
+                    }
+                    started = true
+                }
+            }
+            bit -= 1
+        }
+        i += 1
+    }
+    pilot one = kk_zeros(nl)
+    one[0] = 1
+    pilot out = kk_zeros(nl)
+    kk_rsa_mont_mul(out, acc, one, n, n0)
+    give back out
+}
+
+-- ------------------------------------------------------------ PSS
+
+task kk_rsa_hash_ok(h: int) -> bool {
+    give back h == 256 or h == 384 or h == 512
+}
+
+-- The index of the first nonzero byte of buf (buf.length() if none).
+task kk_rsa_skip_zeros(buf: ByteBuffer) -> int {
+    pilot mut i = 0
+    repeat while i < buf.length() and buf.byte_at(i) == 0 { i += 1 }
+    give back i
+}
+
+-- MGF1 (RFC 8017 §B.2.1) with SHA-h of seed[from .. from + count),
+-- len bytes, xored into db[0 .. len).
+task kk_rsa_mgf1_xor(h: int, seed: List<int>, from: int, count: int, db: List<int>, len: int) -> void {
+    pilot hb = h / 8
+    pilot mut done_bytes = 0
+    pilot mut counter = 0
+    repeat while done_bytes < len {
+        pilot mut inp = ByteBuffer::with_capacity(count + 4)
+        pilot mut i = 0
+        repeat while i < count {
+            inp.write_byte(seed[from + i])
+            i += 1
+        }
+        inp.write_byte((counter >> 24) & 255)
+        inp.write_byte((counter >> 16) & 255)
+        inp.write_byte((counter >> 8) & 255)
+        inp.write_byte(counter & 255)
+        pilot dig = ByteBuffer::with_capacity(hb)
+        kk_sha2(h, inp, dig)
+        i = 0
+        repeat while i < hb and done_bytes < len {
+            db[done_bytes] = db[done_bytes] ^ dig.byte_at(i)
+            done_bytes += 1
+            i += 1
+        }
+        inp.release()
+        dig.release()
+        counter += 1
+    }
+}
+
+-- EMSA-PSS-VERIFY (RFC 8017 §9.1.2) of em (emLen bytes) for mhash.
+task kk_rsa_emsa_pss_verify(h: int, mgf: int, slen: int, mhash: ByteBuffer, em: List<int>, embits: int) -> bool {
+    pilot hb = h / 8
+    pilot emlen = em.length()
+    -- 3 (emLen >= hLen + sLen + 2), compared without adding sLen: a
+    -- caller's sLen may be any int and the sum would overflow.
+    if emlen < hb + 2 or slen > emlen - hb - 2 { give back false }
+    if em[emlen - 1] != 0xbc { give back false }                   -- 4
+    pilot dblen = emlen - hb - 1
+    pilot zbits = 8 * emlen - embits
+    pilot topmask = (0xff << (8 - zbits)) & 255
+    if (em[0] & topmask) != 0 { give back false }                   -- 6
+    pilot db = kk_zeros(dblen)
+    pilot mut i = 0
+    repeat while i < dblen {
+        db[i] = em[i]
+        i += 1
+    }
+    kk_rsa_mgf1_xor(mgf, em, dblen, hb, db, dblen)                 -- 7, 8
+    db[0] = db[0] & (255 ^ topmask)                                -- 9
+    pilot pad = emlen - hb - slen - 2
+    i = 0
+    repeat while i < pad {                                         -- 10
+        if db[i] != 0 { give back false }
+        i += 1
+    }
+    if db[pad] != 1 { give back false }
+    -- 12, 13: H' = Hash(0^8 || mHash || salt), salt = the last slen bytes.
+    pilot mut mp = ByteBuffer::with_capacity(8 + hb + slen)
+    repeat 8 times { mp.write_byte(0) }
+    i = 0
+    repeat while i < hb {
+        mp.write_byte(mhash.byte_at(i))
+        i += 1
+    }
+    i = dblen - slen
+    repeat while i < dblen {
+        mp.write_byte(db[i])
+        i += 1
+    }
+    pilot hp = ByteBuffer::with_capacity(hb)
+    kk_sha2(h, mp, hp)
+    mp.release()
+    pilot mut same = true
+    i = 0
+    repeat while i < hb {                                          -- 14
+        if hp.byte_at(i) != em[dblen + i] { same = false }
+        i += 1
+    }
+    hp.release()
+    give back same
+}
+
+-- RSASSA-PSS-VERIFY (RFC 8017 §8.1.2) with explicit parameters.
+task kk_rsa_pss_verify_params(h: int, mgf: int, slen: int, modulus: ByteBuffer, exponent: ByteBuffer, msg: ByteBuffer, sig: ByteBuffer) -> bool {
+    if not kk_rsa_hash_ok(h) or not kk_rsa_hash_ok(mgf) or slen < 0 { give back false }
+    if modulus.status() != 0 or exponent.status() != 0 or msg.status() != 0 or sig.status() != 0 { give back false }
+    -- The key: n odd and 2048..4096 bits, e odd, 3 <= e < n.
+    pilot nz = kk_rsa_skip_zeros(modulus)
+    pilot k = modulus.length() - nz
+    if k < KK_RSA_MIN_BITS / 8 or k > KK_RSA_MAX_BITS / 8 { give back false }
+    pilot mut top = modulus.byte_at(nz)
+    pilot mut modbits = 8 * (k - 1)
+    repeat while top > 0 {
+        modbits += 1
+        top = top >> 1
+    }
+    if modbits < KK_RSA_MIN_BITS or (modulus.byte_at(modulus.length() - 1) & 1) == 0 { give back false }
+    pilot ez = kk_rsa_skip_zeros(exponent)
+    pilot elen = exponent.length() - ez
+    if elen == 0 or elen > k or (exponent.byte_at(exponent.length() - 1) & 1) == 0 { give back false }
+    if elen == 1 and exponent.byte_at(ez) < 3 { give back false }
+    pilot nl = (8 * k + KK_RSA_W - 1) / KK_RSA_W
+    pilot n = kk_rsa_load(modulus, nz, k, nl)
+    pilot ev = kk_rsa_load(exponent, ez, elen, nl)
+    if kk_rsa_cmp(ev, n) >= 0 { give back false }
+    -- §8.1.2 step 1: the signature is k bytes; step 2: s < n, m = s^e mod n.
+    if sig.length() != k { give back false }
+    pilot s = kk_rsa_load(sig, 0, k, nl)
+    if kk_rsa_cmp(s, n) >= 0 { give back false }
+    pilot mut e = ByteBuffer::with_capacity(elen)
+    pilot mut i = 0
+    repeat while i < elen {
+        e.write_byte(exponent.byte_at(ez + i))
+        i += 1
+    }
+    pilot m = kk_rsa_pow(s, e, n)
+    e.release()
+    -- EM = I2OSP(m, emLen), emBits = modBits - 1: m must fit.
+    pilot embits = modbits - 1
+    pilot emlen = (embits + 7) / 8
+    pilot full = kk_rsa_bytes(m, k)
+    if emlen < k and full[0] != 0 { give back false }
+    pilot em = kk_zeros(emlen)
+    i = 0
+    repeat while i < emlen {
+        em[i] = full[k - emlen + i]
+        i += 1
+    }
+    pilot mhash = ByteBuffer::with_capacity(h / 8)
+    if not kk_sha2(h, msg, mhash) {
+        mhash.release()
+        give back false
+    }
+    pilot mut mm = msg
+    mm.seek(0)
+    pilot fine = kk_rsa_emsa_pss_verify(h, mgf, slen, mhash, em, embits)
+    mhash.release()
+    give back fine
+}
+
+-- RSASSA-PSS-VERIFY with MGF1-SHA-hash and a hash-sized salt (TLS 1.3).
+task kk_rsa_pss_verify(h: int, modulus: ByteBuffer, exponent: ByteBuffer, msg: ByteBuffer, sig: ByteBuffer) -> bool {
+    give back kk_rsa_pss_verify_params(h, h, h / 8, modulus, exponent, msg, sig)
+}
