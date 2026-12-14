@@ -16,9 +16,9 @@
 -- output that aliases an input, or an output for a secret (the shared
 -- secret, the private key) that already holds bytes and would have to
 -- grow: moving them would leave the old storage unwiped. An empty secret
--- output may grow (there is nothing in it to leave behind);
--- kk_secret_buffer(32) gives one that never has to. Public keys may go
--- into any buffer, growing it.
+-- output is reserved to its full size before the first byte goes in, so
+-- it moves while it holds nothing. Public keys may go into any buffer,
+-- growing it.
 -- Inputs keep their read positions (they are read with byte_at).
 --
 -- The Montgomery ladder (generated into kekkai::fe25519, state in
@@ -132,6 +132,9 @@ task kk_x25519_core(k: List<int>, u: ByteBuffer, out: ByteBuffer) -> bool {
     pilot mut fine = false
     if not zero {
         pilot mut o = out
+        -- Room first: byte-by-byte appends to an empty buffer would grow it
+        -- (16, then 32 bytes) and leave the first secret half behind.
+        o.reserve(o.length() + 32)
         for each b in bytes { o.write_byte(b) }
         fine = o.status() == 0
     }
@@ -174,6 +177,7 @@ task kk_x25519_keypair(secret_out: ByteBuffer, public_out: ByteBuffer) -> bool {
     pilot mut fine = kk_random_fill(s, 32)
     if fine {
         pilot mut so = secret_out
+        so.reserve(so.length() + 32)
         pilot mut i = 0
         repeat while i < 32 {
             so.write_byte(s.byte_at(i))
