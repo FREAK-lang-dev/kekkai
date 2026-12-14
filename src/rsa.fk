@@ -344,12 +344,14 @@ task kk_rsa_emsa_pss_verify(h: int, mgf: int, slen: int, mhash: ByteBuffer, em: 
     pilot hp = ByteBuffer::with_capacity(hb)
     kk_sha2(h, mp, hp)
     mp.release()
+    pilot mut same = true
     i = 0
     repeat while i < hb {                                          -- 14
-        if hp.byte_at(i) != em[dblen + i] { give back false }
+        if hp.byte_at(i) != em[dblen + i] { same = false }
         i += 1
     }
-    give back true
+    hp.release()
+    give back same
 }
 
 -- RSASSA-PSS-VERIFY (RFC 8017 §8.1.2) with explicit parameters.
@@ -375,16 +377,16 @@ task kk_rsa_pss_verify_params(h: int, mgf: int, slen: int, modulus: ByteBuffer, 
     pilot n = kk_rsa_load(modulus, nz, k, nl)
     pilot ev = kk_rsa_load(exponent, ez, elen, nl)
     if kk_rsa_cmp(ev, n) >= 0 { give back false }
+    -- §8.1.2 step 1: the signature is k bytes; step 2: s < n, m = s^e mod n.
+    if sig.length() != k { give back false }
+    pilot s = kk_rsa_load(sig, 0, k, nl)
+    if kk_rsa_cmp(s, n) >= 0 { give back false }
     pilot mut e = ByteBuffer::with_capacity(elen)
     pilot mut i = 0
     repeat while i < elen {
         e.write_byte(exponent.byte_at(ez + i))
         i += 1
     }
-    -- §8.1.2 step 1: the signature is k bytes; step 2: s < n, m = s^e mod n.
-    if sig.length() != k { give back false }
-    pilot s = kk_rsa_load(sig, 0, k, nl)
-    if kk_rsa_cmp(s, n) >= 0 { give back false }
     pilot m = kk_rsa_pow(s, e, n)
     e.release()
     -- EM = I2OSP(m, emLen), emBits = modBits - 1: m must fit.
@@ -399,7 +401,10 @@ task kk_rsa_pss_verify_params(h: int, mgf: int, slen: int, modulus: ByteBuffer, 
         i += 1
     }
     pilot mhash = ByteBuffer::with_capacity(h / 8)
-    if not kk_sha2(h, msg, mhash) { give back false }
+    if not kk_sha2(h, msg, mhash) {
+        mhash.release()
+        give back false
+    }
     pilot mut mm = msg
     mm.seek(0)
     pilot fine = kk_rsa_emsa_pss_verify(h, mgf, slen, mhash, em, embits)
