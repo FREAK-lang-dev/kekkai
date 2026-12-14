@@ -64,6 +64,18 @@ class Eval:
     def __init__(self):
         self.peak = 0
 
+    def line(self, text):
+        pass
+
+    def open(self, header):
+        pass
+
+    def close(self):
+        pass
+
+    def bxor(self, a, b):
+        return a ^ b
+
     def _chk(self, v):
         if not -I64 <= v < I64:
             raise OverflowError("V3.5 would trap")
@@ -103,14 +115,32 @@ class Emit:
     def __init__(self):
         self.lines = []
         self.declared = set()
+        self.scopes = []
+        self.indent = "    "
+
+    def line(self, text):
+        self.lines.append(self.indent + text)
 
     def let(self, name, v):
         if name in self.declared:
-            self.lines.append(f"    {name} = {v}")
+            self.line(f"{name} = {v}")
         else:
             self.declared.add(name)
-            self.lines.append(f"    pilot mut {name} = {v}")
+            if self.scopes:
+                self.scopes[-1].append(name)
+            self.line(f"pilot mut {name} = {v}")
         return name
+
+    def open(self, header):
+        self.line(header + " {")
+        self.indent += "    "
+        self.scopes.append([])
+
+    def close(self):
+        for name in self.scopes.pop():
+            self.declared.discard(name)
+        self.indent = self.indent[:-4]
+        self.line("}")
 
     def add(self, a, b):
         return f"({a} + {b})"
@@ -132,6 +162,9 @@ class Emit:
 
     def bor(self, a, b):
         return f"({a} | {b})"
+
+    def bxor(self, a, b):
+        return f"({a} ^ {b})"
 
     def const(self, c):
         return str(c)
@@ -279,6 +312,91 @@ def fe_tobytes(B, h):
     return out
 
 
+# ------------------------------------------------------- composite circuits
+# Whole formulas over locals: each field operation's result is copied into
+# the named destination (`into`) once its scratch work is done, so an
+# operation may overwrite one of its own inputs.
+
+def into(B, prefix, h):
+    return [B.let(f"{prefix}{i}", h[i]) for i in range(10)]
+
+
+def cswap(B, a, b, mask):
+    """Swap the limb lists a and b (names) when mask is all ones."""
+    na, nb = [], []
+    for i in range(10):
+        x = B.let("sx", B.band(B.bxor(a[i], b[i]), mask))
+        na.append(B.let(a[i] if isinstance(a[i], str) else "sa", B.bxor(a[i], x)))
+        nb.append(B.let(b[i] if isinstance(b[i], str) else "sb", B.bxor(b[i], x)))
+    return na, nb
+
+
+def ladder_step(B, x1, x2, z2, x3, z3):
+    """One RFC 7748 §5 ladder step (after the swap); returns the new
+    x2, z2, x3, z3."""
+    a = into(B, "la", fe_add(B, x2, z2))
+    aa = into(B, "laa", fe_sq(B, a))
+    b = into(B, "lb", fe_sub(B, x2, z2))
+    bb = into(B, "lbb", fe_sq(B, b))
+    e = into(B, "le", fe_sub(B, aa, bb))
+    c = into(B, "lc", fe_add(B, x3, z3))
+    d = into(B, "ld", fe_sub(B, x3, z3))
+    da = into(B, "lda", fe_mul(B, d, a))
+    cb = into(B, "lcb", fe_mul(B, c, b))
+    t = into(B, "lt", fe_add(B, da, cb))
+    nx3 = into(B, "x3_", fe_sq(B, t))
+    t = into(B, "lt", fe_sub(B, da, cb))
+    t = into(B, "lt", fe_sq(B, t))
+    nz3 = into(B, "z3_", fe_mul(B, x1, t))
+    nx2 = into(B, "x2_", fe_mul(B, aa, bb))
+    t = into(B, "lt", fe_mul_small(B, e, B.const(121665)))
+    t = into(B, "lt", fe_add(B, aa, t))
+    nz2 = into(B, "z2_", fe_mul(B, e, t))
+    return nx2, nz2, nx3, nz3
+
+
+def ge_add(B, p, q, d2, out):
+    """RFC 8032 §5.1.4 addition on extended points (4 limb lists: X, Y, Z,
+    T), complete for edwards25519. The result goes to locals named
+    out + "x0" .. out + "t9" once every intermediate is done, so out may
+    name p or q."""
+    x1, y1, z1, t1 = p
+    x2, y2, z2, t2 = q
+    a = into(B, "ga", fe_mul(B, into(B, "gu", fe_sub(B, y1, x1)), into(B, "gv", fe_sub(B, y2, x2))))
+    b = into(B, "gb", fe_mul(B, into(B, "gu", fe_add(B, y1, x1)), into(B, "gv", fe_add(B, y2, x2))))
+    c = into(B, "gc", fe_mul(B, into(B, "gu", fe_mul(B, t1, d2)), t2))
+    d = into(B, "gd", fe_mul(B, z1, z2))
+    d = into(B, "gd", fe_add(B, d, d))
+    e = into(B, "ge", fe_sub(B, b, a))
+    f = into(B, "gf", fe_sub(B, d, c))
+    g = into(B, "gg", fe_add(B, d, c))
+    h = into(B, "gh", fe_add(B, b, a))
+    return ge_out(B, out, e, f, g, h)
+
+
+def ge_double(B, p, out):
+    """RFC 8032 §5.1.4 doubling (T of the input is not read)."""
+    x1, y1, z1, _ = p
+    a = into(B, "ga", fe_sq(B, x1))
+    b = into(B, "gb", fe_sq(B, y1))
+    c = into(B, "gc", fe_sq(B, z1))
+    c = into(B, "gc", fe_add(B, c, c))
+    h = into(B, "gh", fe_add(B, a, b))
+    e = into(B, "ge", fe_sq(B, into(B, "gu", fe_add(B, x1, y1))))
+    e = into(B, "ge", fe_sub(B, h, e))
+    g = into(B, "gg", fe_sub(B, a, b))
+    f = into(B, "gf", fe_add(B, c, g))
+    return ge_out(B, out, e, f, g, h)
+
+
+def ge_out(B, out, e, f, g, h):
+    """X3 = E*F, Y3 = G*H, Z3 = F*G, T3 = E*H, each copied out at once."""
+    return [into(B, f"{out}x", fe_mul(B, e, f)),
+            into(B, f"{out}y", fe_mul(B, g, h)),
+            into(B, f"{out}z", fe_mul(B, f, g)),
+            into(B, f"{out}t", fe_mul(B, e, h))]
+
+
 # ------------------------------------------------------------- self test
 
 def bound_case(rng, wide):
@@ -303,6 +421,111 @@ def bound_case(rng, wide):
 
 def carried_bound_ok(h):
     return all(abs(x) <= (1 << (WIDTH[i] - 1)) + (1 << 20) for i, x in enumerate(h))
+
+
+def ref_x25519(k, u):
+    """RFC 7748 §5 on Python integers (k already clamped, bytes)."""
+    k = int.from_bytes(bytes(k), "little")
+    x1, x2, z2, x3, z3, swap = u, 1, 0, u, 1, 0
+    for t in range(254, -1, -1):
+        kt = (k >> t) & 1
+        swap ^= kt
+        if swap:
+            x2, x3, z2, z3 = x3, x2, z3, z2
+        swap = kt
+        a, b = x2 + z2, x2 - z2
+        aa, bb = a * a, b * b
+        e = aa - bb
+        c, d = x3 + z3, x3 - z3
+        da, cb = d * a, c * b
+        x3, z3 = (da + cb) ** 2 % P, x1 * (da - cb) ** 2 % P
+        x2, z2 = aa * bb % P, e * (aa + 121665 * e) % P
+    if swap:
+        x2, z2 = x3, z3
+    return x2 * pow(z2, P - 2, P) % P
+
+
+def ladder_model(E, k, u):
+    """The generated ladder's steps on the model backend."""
+    x1 = u
+    x2, z2 = limbs(1), limbs(0)
+    x3, z3 = list(u), limbs(1)
+    swap = 0
+    for t in range(254, -1, -1):
+        kt = (k[t >> 3] >> (t & 7)) & 1
+        swap ^= kt
+        x2, x3 = cswap(E, x2, x3, -swap)
+        z2, z3 = cswap(E, z2, z3, -swap)
+        swap = kt
+        x2, z2, x3, z3 = ladder_step(E, x1, x2, z2, x3, z3)
+    x2, x3 = cswap(E, x2, x3, -swap)
+    z2, z3 = cswap(E, z2, z3, -swap)
+    return x2, z2
+
+
+def ed_add(p, q):
+    """Affine edwards25519 addition (a = -1) on Python integers."""
+    (x1, y1), (x2, y2) = p, q
+    t = D * x1 * x2 * y1 * y2 % P
+    return ((x1 * y2 + x2 * y1) * pow(1 + t, P - 2, P) % P,
+            (y1 * y2 + x1 * x2) * pow(1 - t, P - 2, P) % P)
+
+
+def ed_mul(n, p):
+    r = (0, 1)
+    while n:
+        if n & 1:
+            r = ed_add(r, p)
+        p = ed_add(p, p)
+        n >>= 1
+    return r
+
+
+def fe_model(E, v):
+    """v as carried limbs, the way kk_fe_frombytes leaves them."""
+    return fe_frombytes(E, list(v.to_bytes(32, "little")))
+
+
+def ext_model(E, rng, pt):
+    """An affine point as extended (X : Y : Z : T) with a random Z."""
+    x, y = pt
+    z = rng.randrange(1, P)
+    return [fe_model(E, x * z % P), fe_model(E, y * z % P),
+            fe_model(E, z), fe_model(E, x * y * z % P)]
+
+
+def ext_affine(r):
+    x, y, z, t = (value(h) % P for h in r)
+    zi = pow(z, P - 2, P)
+    assert (x * y - z * t) % P == 0, "T != XY/Z"
+    return (x * zi % P, y * zi % P)
+
+
+def composite_test(rng, E):
+    """The ladder against ref_x25519; point add / double against affine
+    formulas, small-order and identity points included."""
+    n = 0
+    for case in range(12):
+        k = [rng.randrange(256) for _ in range(32)]
+        k[0] &= 248
+        k[31] = (k[31] & 127) | 64
+        u = rng.choice([rng.randrange(P), 0, 1, P - 1, 9])
+        x2, z2 = ladder_model(E, k, fe_model(E, u))
+        got = value(x2) * pow(value(z2) % P, P - 2, P) % P
+        assert got == ref_x25519(k, u), ("ladder", case)
+        n += 1
+    base = (BX, BY)
+    d2 = limbs(2 * D % P)
+    # Points of order 8 / 4 / 2 and the identity, plus random multiples.
+    small = [(0, 1), (0, P - 1), (SQRTM1, 0)]
+    for _ in range(300):
+        p = rng.choice(small + [ed_mul(rng.randrange(1, 1 << 64), base)])
+        q = rng.choice(small + [ed_mul(rng.randrange(1, 1 << 64), base), p])
+        ep, eq = ext_model(E, rng, p), ext_model(E, rng, q)
+        assert ext_affine(ge_add(E, ep, eq, d2, "r")) == ed_add(p, q), "ge_add"
+        assert ext_affine(ge_double(E, ep, "r")) == ed_add(p, p), "ge_double"
+        n += 2
+    return n
 
 
 def self_test():
@@ -342,6 +565,7 @@ def self_test():
         assert carried_bound_ok(h), h
         assert int.from_bytes(bytes(fe_tobytes(E, h)), "little") == v % P
         n += 1
+    n += composite_test(rng, E)
     return f"fe25519 model: {n} checks pass, largest intermediate 2^{E.peak.bit_length()}"
 
 
@@ -381,6 +605,136 @@ def gen_unary(name, fn, doc, extra=""):
     h = fn(B, f)
     store(B, h, "r", "ro")
     return task(f"{name}(r: List<int>, ro: int, a: List<int>, ao: int{extra}) -> void", doc, B.lines)
+
+
+def mut_load(B, lst, off, prefix):
+    return [B.let(f"{prefix}{i}", f"{lst}[{off} + {i}]") for i in range(10)]
+
+
+def store_at(B, h, lst, off):
+    for i in range(10):
+        B.line(f"{lst}[{off} + {i}] = {h[i]}")
+
+
+def gen_sq_n():
+    B = Emit()
+    a = mut_load(B, "a", "ao", "x")
+    B.let("i", "0")
+    B.open("repeat while i < n")
+    a = into(B, "x", fe_sq(B, a))
+    B.line("i += 1")
+    B.close()
+    store_at(B, a, "r", "ro")
+    return task("kk_fe_sq_n(r: List<int>, ro: int, a: List<int>, ao: int, n: int) -> void",
+                "-- r = a^(2^n) for n >= 1 (r may be a); n squarings in locals.", B.lines)
+
+
+def gen_ladder():
+    B = Emit()
+    x1 = load(B, "w", "0", "x1_")
+    x2 = [B.let(f"x2_{i}", str(v)) for i, v in enumerate(limbs(1))]
+    z2 = [B.let(f"z2_{i}", "0") for i in range(10)]
+    x3 = [B.let(f"x3_{i}", x1[i]) for i in range(10)]
+    z3 = [B.let(f"z3_{i}", str(v)) for i, v in enumerate(limbs(1))]
+    B.let("swap", "0")
+    B.let("t", "254")
+    B.open("repeat while t >= 0")
+    B.line("pilot kt = (k[t >> 3] >> (t & 7)) & 1")
+    B.line("swap = swap ^ kt")
+    B.line("pilot mask = 0 - swap")
+    x2, x3 = cswap(B, x2, x3, "mask")
+    z2, z3 = cswap(B, z2, z3, "mask")
+    B.line("swap = kt")
+    x2, z2, x3, z3 = ladder_step(B, x1, x2, z2, x3, z3)
+    B.line("t -= 1")
+    B.close()
+    B.line("pilot last = 0 - swap")
+    x2, x3 = cswap(B, x2, x3, "last")
+    z2, z3 = cswap(B, z2, z3, "last")
+    store_at(B, x2, "w", "10")
+    store_at(B, z2, "w", "20")
+    return task("kk_x25519_ladder(w: List<int>, k: List<int>) -> void",
+                "-- The RFC 7748 §5 Montgomery ladder: k (32 clamped scalar bytes) times\n"
+                "-- the u in w[0 .. 10); leaves x2 in w[10 .. 20) and z2 in w[20 .. 30).\n"
+                "-- 255 steps whatever k is; the swaps are masks and the state stays in\n"
+                "-- locals, the only memory access k's bytes by public position.",
+                B.lines)
+
+
+GE_PARTS = "xyzt"
+
+
+def ge_load(B, lst, off, prefix, mutable=False):
+    pt = []
+    for c, part in enumerate(GE_PARTS):
+        at = f"{off} + {10 * c}" if off != "0" else f"{10 * c}"
+        if mutable:
+            pt.append(mut_load(B, lst, at, f"{prefix}{part}"))
+        else:
+            pt.append(load(B, lst, at, f"{prefix}{part}"))
+    return pt
+
+
+def ge_store(B, pt, lst, off):
+    for c, h in enumerate(pt):
+        store_at(B, h, lst, f"{off} + {10 * c}")
+
+
+def d2_consts():
+    return [str(x) for x in limbs(2 * D % P)]
+
+
+def gen_ge_add():
+    B = Emit()
+    p = ge_load(B, "p", "po", "p")
+    q = ge_load(B, "q", "qo", "q")
+    r = ge_add(B, p, q, d2_consts(), "r")
+    ge_store(B, r, "r", "ro")
+    return task("kk_ge_add(r: List<int>, ro: int, p: List<int>, po: int, q: List<int>, qo: int) -> void",
+                "-- r = p + q on extended points of 40 limbs (X, Y, Z, T), RFC 8032\n"
+                "-- §5.1.4; complete (any two points), r may alias p or q.", B.lines)
+
+
+def gen_ge_double():
+    B = Emit()
+    p = ge_load(B, "p", "po", "p")
+    r = ge_double(B, p, "r")
+    ge_store(B, r, "r", "ro")
+    return task("kk_ge_double(r: List<int>, ro: int, p: List<int>, po: int) -> void",
+                "-- r = 2p (RFC 8032 §5.1.4 doubling; r may alias p).", B.lines)
+
+
+def gen_scalarmult():
+    B = Emit()
+    tab = [ge_load(B, "tab", str(40 * j), f"t{j}") for j in range(16)]
+    acc = [[B.let(f"a{part}{i}", str(v)) for i, v in enumerate(limbs(int(c == 1 or c == 2)))]
+           for c, part in enumerate(GE_PARTS)]
+    B.let("n", "63")
+    B.open("repeat while n >= 0")
+    B.open("repeat 4 times")
+    acc = ge_double(B, acc, "a")
+    B.close()
+    B.line("pilot nib = (s[n >> 1] >> ((n & 1) * 4)) & 15")
+    for j in range(16):
+        B.let(f"m{j}", f"((nib ^ {j}) - 1) >> 63")
+    sel = []
+    for c, part in enumerate(GE_PARTS):
+        limb = []
+        for i in range(10):
+            terms = " | ".join(f"({tab[j][c][i]} & m{j})" for j in range(16))
+            limb.append(B.let(f"q{part}{i}", terms))
+        sel.append(limb)
+    acc = ge_add(B, acc, sel, d2_consts(), "a")
+    B.line("n -= 1")
+    B.close()
+    ge_store(B, acc, "r", "ro")
+    return task("kk_ge_scalarmult_table(r: List<int>, ro: int, tab: List<int>, s: List<int>) -> void",
+                "-- r = [s]p for the 32 little-endian scalar bytes s, given tab = 0p, 1p,\n"
+                "-- .., 15p (16 points of 40 limbs). Constant time in s: 64 fixed windows\n"
+                "-- of 4 doublings and one addition of an entry picked by masks from all\n"
+                "-- 16 (the masks come from the window's nibble, never an index). The\n"
+                "-- table and the accumulator live in locals.",
+                B.lines)
 
 
 def fe_lit(v):
@@ -462,6 +816,12 @@ def generate():
         B.lines.append(f"    r[ro + {i}] = {'v' if i == 0 else 0}")
     out.append(task("kk_fe_set(r: List<int>, ro: int, v: int) -> void",
                     "-- r = v for a small 0 <= v < 2^25.", B.lines))
+
+    out.append(gen_sq_n())
+    out.append(gen_ladder())
+    out.append(gen_ge_add())
+    out.append(gen_ge_double())
+    out.append(gen_scalarmult())
 
     consts = [
         ("kk_fe_d", D, "d = -121665/121666 (RFC 8032 §5.1)"),
