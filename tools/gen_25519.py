@@ -737,6 +737,35 @@ def gen_scalarmult():
                 B.lines)
 
 
+def gen_double_scalarmult():
+    B = Emit()
+    acc = [[B.let(f"a{part}{i}", str(v)) for i, v in enumerate(limbs(int(c == 1 or c == 2)))]
+           for c, part in enumerate(GE_PARTS)]
+    B.let("n", "63")
+    B.open("repeat while n >= 0")
+    B.open("repeat 4 times")
+    acc = ge_double(B, acc, "a")
+    B.close()
+    B.line("pilot shift = (n & 1) * 4")
+    for tab, sc, pre in (("ta", "sa", "u"), ("tb", "sb", "v")):
+        B.line(f"pilot {pre}at = ((({sc}[n >> 1] >> shift) & 15) * 40)")
+        pt = [[f"{pre}{part}{i}" for i in range(10)] for part in GE_PARTS]
+        for c, part in enumerate(GE_PARTS):
+            for i in range(10):
+                B.line(f"pilot {pre}{part}{i} = {tab}[{pre}at + {10 * c + i}]")
+        acc = ge_add(B, acc, pt, d2_consts(), "a")
+    B.line("n -= 1")
+    B.close()
+    ge_store(B, acc, "r", "ro")
+    return task("kk_ge_double_scalarmult_vartime(r: List<int>, ro: int, ta: List<int>, sa: List<int>, tb: List<int>, sb: List<int>) -> void",
+                "-- r = [sa]a + [sb]b given ta = 0a .. 15a and tb = 0b .. 15b (16 points\n"
+                "-- of 40 limbs each) and 32 little-endian scalar bytes sa, sb: 64 windows\n"
+                "-- of 4 shared doublings and two table additions. NOT constant time: the\n"
+                "-- table entries are read at the scalars' nibbles, so it is for public\n"
+                "-- scalars and points only (signature verification).",
+                B.lines)
+
+
 def fe_lit(v):
     return ", ".join(str(x) for x in limbs(v))
 
@@ -822,6 +851,7 @@ def generate():
     out.append(gen_ge_add())
     out.append(gen_ge_double())
     out.append(gen_scalarmult())
+    out.append(gen_double_scalarmult())
 
     consts = [
         ("kk_fe_d", D, "d = -121665/121666 (RFC 8032 §5.1)"),
