@@ -19,11 +19,17 @@ Ed25519) added 2026-12-13.
 | PBKDF2 (guidance) | [SP 800-132](https://doi.org/10.6028/NIST.SP.800-132) | December 2010 | `ddeb9007f37f952744f3ce177f1c8cd09f6ad7600786c1713d2bbfc0f2ed6a89` |
 | AES-128/192/256 | [FIPS 197](https://doi.org/10.6028/NIST.FIPS.197-upd1) | November 2001, updated May 9, 2023 (editorial) | `62c86eb567f13edb8f71826e985da870b04ef6381634f303cdb16e84d47becd1` |
 | GCM | [SP 800-38D](https://doi.org/10.6028/NIST.SP.800-38D) | November 2007 | `d99f3921ccebca049e7522426553aba071dae14ec3d5b6041e8c111a6cb57bba` |
+| ECDSA, key pair generation (A.2.2), deterministic ECDSA (A.3.3) | [FIPS 186-5](https://doi.org/10.6028/NIST.FIPS.186-5) | February 3, 2023 (final) | `fbb9c7c2ba442f03c57b63b43c888311903c9d0f29f89b06efdebd9b619140c5` |
+| P-256, P-384 domain parameters | [SP 800-186](https://doi.org/10.6028/NIST.SP.800-186) | February 2023 | `53c7cf3340528aaa0a7bbeaef947f2099568192367d4341a7d4abceb55f78432` |
+| ECC CDH primitive, public-key validation | [SP 800-56A Rev. 3](https://doi.org/10.6028/NIST.SP.800-56Ar3) | April 2018 | `6b315e3a91012981f9a88ad62c97ea7d4b170a7746e713f34dd29538ee46f403` |
+| SEC1 point encoding, ECDSA signature encoding | [SEC 1 v2.0](https://www.secg.org/sec1-v2.pdf) (SECG) | May 21, 2009 | `54687189af3de645756a30a801b596fd14c6566992c13bfd58eede399f324a89` |
 
 PDFs as served by `https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.<n>.pdf`
 on 2026-12-09 (202, 203) and 2026-12-12 (180-4, 198-1); SP 800-132 from
 `https://nvlpubs.nist.gov/nistpubs/Legacy/SP/nistspecialpublication800-132.pdf`
-on 2026-12-12.
+on 2026-12-12. FIPS 186-5, SP 800-186 and SP 800-56A Rev. 3 from
+`https://nvlpubs.nist.gov/nistpubs/` and SEC 1 from secg.org on
+2026-12-14.
 
 | Algorithm | Document | Text SHA-256 (rfc-editor.org .txt) |
 |---|---|---|
@@ -37,6 +43,8 @@ on 2026-12-12.
 | BLAKE2b (inside Argon2) | [RFC 7693](https://www.rfc-editor.org/rfc/rfc7693) | `c943754888364fe29bbd0bb3c71c6658ef392371497eaa4a9d9dde015b0721e5` |
 | X25519 | [RFC 7748](https://www.rfc-editor.org/rfc/rfc7748) | `279ca0ecc5e92e2962e27b846986aeb74729d9dd34bd4a04a362f80dcb596ad3` |
 | Ed25519 | [RFC 8032](https://www.rfc-editor.org/rfc/rfc8032) §5.1 | `ed63657ff389301282b169b0abde9b5dd2c7e4d524fdfa5da6ff3094fc93c4c3` |
+| Deterministic ECDSA nonces, A.2.5/A.2.6 test vectors | [RFC 6979](https://www.rfc-editor.org/rfc/rfc6979) | `456e8f17558fdbd206f968b96fc6f1b4a71ea331ab30ad17f711ab3adaa7d701` |
+| RSASSA-PSS, EMSA-PSS, MGF1 | [RFC 8017](https://www.rfc-editor.org/rfc/rfc8017) §8.1.2, §9.1.2, B.2.1 | `1e72dc473d18df3fc5598cdc12795a9f18f36f1aef15abc23a55eb0d58151d11` |
 
 ### FIPS 180-4, FIPS 197, FIPS 198-1, SP 800-38D and the RFCs: errata and status (checked 2026-12-12)
 
@@ -251,6 +259,69 @@ differential (pyca and argon2-cffi, the reference C implementation).
   marks small- and mixed-order keys "acceptable"; the test pins the
   small-order refusals and reports the mixed-order results.
 
+P-256/P-384 and RSA-PSS have NIST ACVP sets, but the pinned ACVP-Server
+commit is the Slice 0-3 freeze; their vectors are RFC 6979's own (A.2.5
+P-256 and A.2.6 P-384, the SHA-256/384/512 signatures over "sample" and
+"test") and Wycheproof at the same commit as above:
+
+| File | SHA-256 |
+|---|---|
+| ecdh_secp256r1_ecpoint_test.json | `648f16d077caf2400d02331ca51f44744c72c799830c8d0595d0b18b6dd9f886` |
+| ecdh_secp384r1_ecpoint_test.json | `ffa7835fe1de359dff762c8f1272b98acebd5578e2f855d969051ff956c6dca3` |
+| ecdsa_secp256r1_sha256_test.json | `182db4f3e230f6f9fa9f800d2a614dede30284b8e8438bbfe1171905402e9332` |
+| ecdsa_secp256r1_sha256_p1363_test.json | `c60de693930e386c3a5472d08081623ef8504decc54b38ac01ec6b2a2575c986` |
+| ecdsa_secp256r1_sha512_test.json | `8e940baad7c6172c58c8f354b10366d307be43a3cb82a5880cb46686c3e8f858` |
+| ecdsa_secp256r1_sha512_p1363_test.json | `95c41daca2101540641cc13ccab128d67ad665eaf8349896434e1e6a0c5c68fc` |
+| ecdsa_secp384r1_sha256_test.json | `660c948e5433279ecdf966e8a1386b69ecec618efc1ff00269e85aa9dc84f0a6` |
+| ecdsa_secp384r1_sha384_test.json | `8a5b3ae1760975143414811f13588c24d951d9d8c904195087ba327591dfe9cc` |
+| ecdsa_secp384r1_sha384_p1363_test.json | `e27344bf6daae75fa19663620883809f91c79fc4b4420eff9eae8036b34476be` |
+| ecdsa_secp384r1_sha512_test.json | `f44bae32e419fc75c5b5af751cff4e35145cfbcc24944e378d5f30889d310513` |
+| ecdsa_secp384r1_sha512_p1363_test.json | `d994c43b997760ce51c4bbae4a974bf9f9c61db2c4b0e454c3999179de7aae46` |
+| rsa_pss_2048_sha256_mgf1_0_test.json | `b22a8d9a2e7e47f681d0ff1d1a55455daaf325d989c64ad005f848bd50b9b4c0` |
+| rsa_pss_2048_sha256_mgf1_32_test.json | `7f6efafc160f4816b96cbf1c12188a31051d7e3f001e27505d9edb5f2a0e325c` |
+| rsa_pss_2048_sha384_mgf1_48_test.json | `66d464778b0b2f683a1d1a20e94f77e9472b8cc393b45f423fa08a48e677063c` |
+| rsa_pss_3072_sha256_mgf1_32_test.json | `cca48433e6d1accb57f65b3396c4f4dd93c776467101c3f0948e74c283fd4749` |
+| rsa_pss_4096_sha256_mgf1_32_test.json | `e627cbf5139a01e0a446c4fe15911f6268224fdd3ef4a1eb714b3942b5686410` |
+| rsa_pss_4096_sha384_mgf1_48_test.json | `d632649a7630f7c267eda576714ca11cf0ff068d6622f576b8701f923c112577` |
+| rsa_pss_4096_sha512_mgf1_32_test.json | `af1e1c1c593edf91be3e9880927231d57f9df082f2d8caec2a61d9874ade101f` |
+| rsa_pss_4096_sha512_mgf1_64_test.json | `c93ceaa56a190c9fd4707441c5c6a75839f108202d88aec891697f9623042547` |
+| rsa_pss_misc_test.json | `1fac515f67fea8ccbf44ea08fde2de00cd76169f774a54ce2994c9963c31e84f` |
+
+1145 ECDH cases (1101 valid, 2 acceptable compressed keys, 42 invalid:
+off-curve, wrong-curve and badly encoded keys), 3748 ECDSA cases over
+SHA-256/384/512 in DER and P1363 form, and 1119 RSA-PSS cases (the 96
+cases of the misc file that use SHA-1 or SHA-224, as the hash or the MGF1
+hash, are counted and left out:
+Kekkai's RSA-PSS takes SHA-256/384/512 only).
+
+### FIPS 186-5, SP 800-186, SP 800-56A, RFC 6979 and RFC 8017: errata (checked 2026-12-14)
+
+- **FIPS 186-5** potential-updates sheet
+  (`fips186-5-potential-updates.xlsx`, SHA-256
+  `306e356009813225152609c6b1361202268f2df834f7f2ec55a8898eb1ddd679`):
+  two A.3.3 items (2025-03-19) fix the octet length used for the private
+  key and the hash in deterministic ECDSA to 8 * ceil(len(n) / 8) bits.
+  For P-256 and P-384, len(n) is a multiple of 8, so nothing changes;
+  Kekkai follows RFC 6979, which already uses that length. Two B.10 items
+  (RSA provable primes) don't touch verification.
+- **SP 800-186** potential-updates sheet (SHA-256
+  `2c039523b43b972ac9ba074804a595aff0590df160dfc6ee9ee1b67e3563fb42`):
+  one item, the v coordinate of Curve25519's base point (§3.2.2.1).
+  Kekkai's X25519 uses only u; the P-256/P-384 parameters are unchanged.
+- **SP 800-56A Rev. 3**: NIST's planning note of 2026-01-06 says the
+  publication will be updated; no draft yet. Kekkai implements the ECC
+  CDH primitive (§5.7.1.2) and full public-key validation (§5.6.2.3.3),
+  which no announced change touches so far. Recheck when the draft
+  appears.
+- **RFC 6979:** verified 3812 (if s comes out 0, pick a new k, as for r).
+  Kekkai's signing returns false instead of continuing the loop when r or
+  s is 0 (probability about 2^-256 for P-256, never seen in practice), so
+  it never outputs a zero component. Held 5963 (editorial, §3.2 step b).
+- **RFC 8017:** verified 5111 and 5154 (ASN.1 object identifiers in A.2),
+  5235, 5577 and 7405 (editorial); held 5576 (editorial). None change
+  EMSA-PSS or RSASSA-PSS verification; Kekkai parses no ASN.1 for RSA (the
+  key comes as n and e bytes).
+
 ## Referenced, not yet implemented
 
 Named as the authorities for later slices (as listed in the implementation
@@ -259,8 +330,6 @@ when work on the slice starts; nothing below has been checked yet.
 
 | Slice | Algorithm / protocol | Authority |
 |---|---|---|
-| 4 | P-256, P-384, ECDSA | FIPS 186-5, SP 800-186 |
-| 4 | RSA-PSS verification | RFC 8017 |
 | 5 | ML-DSA | FIPS 204 |
 | 5 | SLH-DSA | FIPS 205 |
 | 6 | X.509 | RFC 5280, RFC 9525 |
