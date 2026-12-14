@@ -132,6 +132,8 @@ def reference_numbers():
         pass
     try:
         from cryptography.hazmat.primitives.asymmetric import ed25519, x25519
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        raw = (Encoding.Raw, PublicFormat.Raw)  # public_bytes_raw() needs cryptography 40+
         # The same fixed inputs as bench_curves in bench/bench.fk.
         k = bytes((i * 131 + 11) & 255 for i in range(32))
         u = bytes((i * 131 + 12) & 255 for i in range(32))
@@ -140,12 +142,12 @@ def reference_numbers():
         xu = x25519.X25519PublicKey.from_public_bytes(u)
         refs["x25519/shared"] = {"pyca/cryptography (C)": timed(lambda: xk.exchange(xu), 2000)}
         refs["x25519/public"] = {"pyca/cryptography (C)": timed(
-            lambda: x25519.X25519PrivateKey.from_private_bytes(k).public_key().public_bytes_raw(), 2000)}
+            lambda: x25519.X25519PrivateKey.from_private_bytes(k).public_key().public_bytes(*raw), 2000)}
         ek = ed25519.Ed25519PrivateKey.from_private_bytes(k)
         epk = ek.public_key()
         esig = ek.sign(cm)
         refs["ed25519/public"] = {"pyca/cryptography (C)": timed(
-            lambda: ed25519.Ed25519PrivateKey.from_private_bytes(k).public_key().public_bytes_raw(), 2000)}
+            lambda: ed25519.Ed25519PrivateKey.from_private_bytes(k).public_key().public_bytes(*raw), 2000)}
         refs["ed25519/sign"] = {"pyca/cryptography (C)": timed(lambda: ek.sign(cm), 2000)}
         refs["ed25519/verify"] = {"pyca/cryptography (C)": timed(lambda: epk.verify(esig, cm), 2000)}
     except ImportError:
