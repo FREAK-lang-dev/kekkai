@@ -334,9 +334,14 @@ def cond_sub(B, F, h, out):
         v = B.let("sv", B.add(B.sub(h[i], B.const(F.limbs[i])), c) if i else B.sub(h[i], B.const(F.limbs[i])))
         c = B.let("sc", B.sar(v, W))
         s.append(B.let(f"s{i}", B.band(v, B.const(MASK))))
-    # sc is -1 when h < m (keep h), 0 otherwise (keep s).
+    # sc is -1 when h < m (keep h), 0 otherwise (keep s). Either way the
+    # result is below m, so its top limb fits in W bits; the & MASK there
+    # changes no value but bounds the limb syntactically, so Bound proves
+    # each operation for any inputs with limbs in [0, 2^W) on its own.
     keep = B.let("sk", c)
-    return [B.let(f"{out}{i}", B.bxor(s[i], B.band(B.bxor(s[i], h[i]), keep))) for i in range(L)]
+    r = [B.bxor(s[i], B.band(B.bxor(s[i], h[i]), keep)) for i in range(L)]
+    r[L - 1] = B.band(r[L - 1], B.const(MASK))
+    return [B.let(f"{out}{i}", r[i]) for i in range(L)]
 
 
 def columns(B, F, f, g, square):
@@ -755,9 +760,10 @@ def bound_test(C):
     """Bound passes over every circuit the generator prints, for all inputs
     with limbs in [0, 2^28) (a superset of the canonical elements the
     tasks take) and bytes in [0, 256): field and scalar mul / sq / add /
-    sub, frombytes, tolist, and the point formulas whole, as inlined (a
-    product's top limb may run past 2^28 into the next operation, and the
-    pass carries that range on). Returns (circuits, largest bound)."""
+    sub, frombytes, tolist, and the point formulas whole, as inlined:
+    every operation returns limbs in [0, 2^28) by construction, so the
+    next one starts from the same ranges. Returns (circuits, largest
+    bound)."""
     peak, n = 0, 0
     for F in (C.F, C.N):
         B = Bound()

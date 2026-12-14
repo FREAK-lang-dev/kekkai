@@ -395,7 +395,7 @@ task kk_p384_f_mul(r: List<int>, ro: int, a: List<int>, ao: int, b: List<int>, b
     r10 = (s10 ^ ((s10 ^ r10) & sk))
     r11 = (s11 ^ ((s11 ^ r11) & sk))
     r12 = (s12 ^ ((s12 ^ r12) & sk))
-    r13 = (s13 ^ ((s13 ^ r13) & sk))
+    r13 = ((s13 ^ ((s13 ^ r13) & sk)) & 268435455)
     r[ro + 0] = r0
     r[ro + 1] = r1
     r[ro + 2] = r2
@@ -789,7 +789,7 @@ task kk_p384_f_sq(r: List<int>, ro: int, a: List<int>, ao: int) -> void {
     r10 = (s10 ^ ((s10 ^ r10) & sk))
     r11 = (s11 ^ ((s11 ^ r11) & sk))
     r12 = (s12 ^ ((s12 ^ r12) & sk))
-    r13 = (s13 ^ ((s13 ^ r13) & sk))
+    r13 = ((s13 ^ ((s13 ^ r13) & sk)) & 268435455)
     r[ro + 0] = r0
     r[ro + 1] = r1
     r[ro + 2] = r2
@@ -933,7 +933,7 @@ task kk_p384_f_add(r: List<int>, ro: int, a: List<int>, ao: int, b: List<int>, b
     pilot mut r10 = (s10 ^ ((s10 ^ h10) & sk))
     pilot mut r11 = (s11 ^ ((s11 ^ h11) & sk))
     pilot mut r12 = (s12 ^ ((s12 ^ h12) & sk))
-    pilot mut r13 = (s13 ^ ((s13 ^ h13) & sk))
+    pilot mut r13 = ((s13 ^ ((s13 ^ h13) & sk)) & 268435455)
     r[ro + 0] = r0
     r[ro + 1] = r1
     r[ro + 2] = r2
@@ -1204,7 +1204,7 @@ task kk_p384_f_frombytes(r: List<int>, ro: int, buf: ByteBuffer, from: int) -> b
     pilot mut c10 = (s10 ^ ((s10 ^ h10) & sk))
     pilot mut c11 = (s11 ^ ((s11 ^ h11) & sk))
     pilot mut c12 = (s12 ^ ((s12 ^ h12) & sk))
-    pilot mut c13 = (s13 ^ ((s13 ^ h13) & sk))
+    pilot mut c13 = ((s13 ^ ((s13 ^ h13) & sk)) & 268435455)
     pilot mut below = sk
     pilot mut u0 = c0.wrapping_mul(65536)
     pilot mut u1 = c0.wrapping_mul(266338304).wrapping_add(c1.wrapping_mul(65536))
@@ -1554,7 +1554,7 @@ task kk_p384_f_frombytes(r: List<int>, ro: int, buf: ByteBuffer, from: int) -> b
     r10 = (s10 ^ ((s10 ^ r10) & sk))
     r11 = (s11 ^ ((s11 ^ r11) & sk))
     r12 = (s12 ^ ((s12 ^ r12) & sk))
-    r13 = (s13 ^ ((s13 ^ r13) & sk))
+    r13 = ((s13 ^ ((s13 ^ r13) & sk)) & 268435455)
     r[ro + 0] = r0
     r[ro + 1] = r1
     r[ro + 2] = r2
@@ -1936,7 +1936,7 @@ task kk_p384_f_tolist(r: List<int>, ro: int, a: List<int>, ao: int) -> void {
     r10 = (s10 ^ ((s10 ^ r10) & sk))
     r11 = (s11 ^ ((s11 ^ r11) & sk))
     r12 = (s12 ^ ((s12 ^ r12) & sk))
-    r13 = (s13 ^ ((s13 ^ r13) & sk))
+    r13 = ((s13 ^ ((s13 ^ r13) & sk)) & 268435455)
     r[ro + 0] = ((r13 >> 12) & 255)
     r[ro + 1] = ((r13 >> 4) & 255)
     r[ro + 2] = (((r12 >> 24) ^ r13.wrapping_mul(16)) & 255)
@@ -3821,7 +3821,7 @@ task kk_p384_n_mul(r: List<int>, ro: int, a: List<int>, ao: int, b: List<int>, b
     r10 = (s10 ^ ((s10 ^ r10) & sk))
     r11 = (s11 ^ ((s11 ^ r11) & sk))
     r12 = (s12 ^ ((s12 ^ r12) & sk))
-    r13 = (s13 ^ ((s13 ^ r13) & sk))
+    r13 = ((s13 ^ ((s13 ^ r13) & sk)) & 268435455)
     r[ro + 0] = r0
     r[ro + 1] = r1
     r[ro + 2] = r2
@@ -4229,7 +4229,7 @@ task kk_p384_n_sq(r: List<int>, ro: int, a: List<int>, ao: int) -> void {
     r10 = (s10 ^ ((s10 ^ r10) & sk))
     r11 = (s11 ^ ((s11 ^ r11) & sk))
     r12 = (s12 ^ ((s12 ^ r12) & sk))
-    r13 = (s13 ^ ((s13 ^ r13) & sk))
+    r13 = ((s13 ^ ((s13 ^ r13) & sk)) & 268435455)
     r[ro + 0] = r0
     r[ro + 1] = r1
     r[ro + 2] = r2
@@ -4373,7 +4373,7 @@ task kk_p384_n_add(r: List<int>, ro: int, a: List<int>, ao: int, b: List<int>, b
     pilot mut r10 = (s10 ^ ((s10 ^ h10) & sk))
     pilot mut r11 = (s11 ^ ((s11 ^ h11) & sk))
     pilot mut r12 = (s12 ^ ((s12 ^ h12) & sk))
-    pilot mut r13 = (s13 ^ ((s13 ^ h13) & sk))
+    pilot mut r13 = ((s13 ^ ((s13 ^ h13) & sk)) & 268435455)
     r[ro + 0] = r0
     r[ro + 1] = r1
     r[ro + 2] = r2
@@ -4644,7 +4644,7 @@ task kk_p384_n_frombytes(r: List<int>, ro: int, buf: ByteBuffer, from: int) -> b
     pilot mut c10 = (s10 ^ ((s10 ^ h10) & sk))
     pilot mut c11 = (s11 ^ ((s11 ^ h11) & sk))
     pilot mut c12 = (s12 ^ ((s12 ^ h12) & sk))
-    pilot mut c13 = (s13 ^ ((s13 ^ h13) & sk))
+    pilot mut c13 = ((s13 ^ ((s13 ^ h13) & sk)) & 268435455)
     pilot mut below = sk
     pilot mut u0 = c0.wrapping_mul(101596340)
     pilot mut u1 = c0.wrapping_mul(56610963).wrapping_add(c1.wrapping_mul(101596340))
@@ -5008,7 +5008,7 @@ task kk_p384_n_frombytes(r: List<int>, ro: int, buf: ByteBuffer, from: int) -> b
     r10 = (s10 ^ ((s10 ^ r10) & sk))
     r11 = (s11 ^ ((s11 ^ r11) & sk))
     r12 = (s12 ^ ((s12 ^ r12) & sk))
-    r13 = (s13 ^ ((s13 ^ r13) & sk))
+    r13 = ((s13 ^ ((s13 ^ r13) & sk)) & 268435455)
     r[ro + 0] = r0
     r[ro + 1] = r1
     r[ro + 2] = r2
@@ -5404,7 +5404,7 @@ task kk_p384_n_tolist(r: List<int>, ro: int, a: List<int>, ao: int) -> void {
     r10 = (s10 ^ ((s10 ^ r10) & sk))
     r11 = (s11 ^ ((s11 ^ r11) & sk))
     r12 = (s12 ^ ((s12 ^ r12) & sk))
-    r13 = (s13 ^ ((s13 ^ r13) & sk))
+    r13 = ((s13 ^ ((s13 ^ r13) & sk)) & 268435455)
     r[ro + 0] = ((r13 >> 12) & 255)
     r[ro + 1] = ((r13 >> 4) & 255)
     r[ro + 2] = (((r12 >> 24) ^ r13.wrapping_mul(16)) & 255)
@@ -6614,7 +6614,7 @@ task kk_p384_add(r: List<int>, ro: int, p: List<int>, po: int, q: List<int>, qo:
     r10 = (s10 ^ ((s10 ^ r10) & sk))
     r11 = (s11 ^ ((s11 ^ r11) & sk))
     r12 = (s12 ^ ((s12 ^ r12) & sk))
-    r13 = (s13 ^ ((s13 ^ r13) & sk))
+    r13 = ((s13 ^ ((s13 ^ r13) & sk)) & 268435455)
     pilot mut t0_0 = r0
     pilot mut t0_1 = r1
     pilot mut t0_2 = r2
@@ -6977,7 +6977,7 @@ task kk_p384_add(r: List<int>, ro: int, p: List<int>, po: int, q: List<int>, qo:
     r10 = (s10 ^ ((s10 ^ r10) & sk))
     r11 = (s11 ^ ((s11 ^ r11) & sk))
     r12 = (s12 ^ ((s12 ^ r12) & sk))
-    r13 = (s13 ^ ((s13 ^ r13) & sk))
+    r13 = ((s13 ^ ((s13 ^ r13) & sk)) & 268435455)
     pilot mut t1_0 = r0
     pilot mut t1_1 = r1
     pilot mut t1_2 = r2
@@ -7340,7 +7340,7 @@ task kk_p384_add(r: List<int>, ro: int, p: List<int>, po: int, q: List<int>, qo:
     r10 = (s10 ^ ((s10 ^ r10) & sk))
     r11 = (s11 ^ ((s11 ^ r11) & sk))
     r12 = (s12 ^ ((s12 ^ r12) & sk))
-    r13 = (s13 ^ ((s13 ^ r13) & sk))
+    r13 = ((s13 ^ ((s13 ^ r13) & sk)) & 268435455)
     pilot mut t2_0 = r0
     pilot mut t2_1 = r1
     pilot mut t2_2 = r2
@@ -7452,7 +7452,7 @@ task kk_p384_add(r: List<int>, ro: int, p: List<int>, po: int, q: List<int>, qo:
     r10 = (s10 ^ ((s10 ^ h10) & sk))
     r11 = (s11 ^ ((s11 ^ h11) & sk))
     r12 = (s12 ^ ((s12 ^ h12) & sk))
-    r13 = (s13 ^ ((s13 ^ h13) & sk))
+    r13 = ((s13 ^ ((s13 ^ h13) & sk)) & 268435455)
     pilot mut t3_0 = r0
     pilot mut t3_1 = r1
     pilot mut t3_2 = r2
@@ -7564,7 +7564,7 @@ task kk_p384_add(r: List<int>, ro: int, p: List<int>, po: int, q: List<int>, qo:
     r10 = (s10 ^ ((s10 ^ h10) & sk))
     r11 = (s11 ^ ((s11 ^ h11) & sk))
     r12 = (s12 ^ ((s12 ^ h12) & sk))
-    r13 = (s13 ^ ((s13 ^ h13) & sk))
+    r13 = ((s13 ^ ((s13 ^ h13) & sk)) & 268435455)
     pilot mut t4_0 = r0
     pilot mut t4_1 = r1
     pilot mut t4_2 = r2
@@ -7927,7 +7927,7 @@ task kk_p384_add(r: List<int>, ro: int, p: List<int>, po: int, q: List<int>, qo:
     r10 = (s10 ^ ((s10 ^ r10) & sk))
     r11 = (s11 ^ ((s11 ^ r11) & sk))
     r12 = (s12 ^ ((s12 ^ r12) & sk))
-    r13 = (s13 ^ ((s13 ^ r13) & sk))
+    r13 = ((s13 ^ ((s13 ^ r13) & sk)) & 268435455)
     t3_0 = r0
     t3_1 = r1
     t3_2 = r2
@@ -8039,7 +8039,7 @@ task kk_p384_add(r: List<int>, ro: int, p: List<int>, po: int, q: List<int>, qo:
     r10 = (s10 ^ ((s10 ^ h10) & sk))
     r11 = (s11 ^ ((s11 ^ h11) & sk))
     r12 = (s12 ^ ((s12 ^ h12) & sk))
-    r13 = (s13 ^ ((s13 ^ h13) & sk))
+    r13 = ((s13 ^ ((s13 ^ h13) & sk)) & 268435455)
     t4_0 = r0
     t4_1 = r1
     t4_2 = r2
@@ -8250,7 +8250,7 @@ task kk_p384_add(r: List<int>, ro: int, p: List<int>, po: int, q: List<int>, qo:
     r10 = (s10 ^ ((s10 ^ h10) & sk))
     r11 = (s11 ^ ((s11 ^ h11) & sk))
     r12 = (s12 ^ ((s12 ^ h12) & sk))
-    r13 = (s13 ^ ((s13 ^ h13) & sk))
+    r13 = ((s13 ^ ((s13 ^ h13) & sk)) & 268435455)
     t4_0 = r0
     t4_1 = r1
     t4_2 = r2
@@ -8362,7 +8362,7 @@ task kk_p384_add(r: List<int>, ro: int, p: List<int>, po: int, q: List<int>, qo:
     r10 = (s10 ^ ((s10 ^ h10) & sk))
     r11 = (s11 ^ ((s11 ^ h11) & sk))
     r12 = (s12 ^ ((s12 ^ h12) & sk))
-    r13 = (s13 ^ ((s13 ^ h13) & sk))
+    r13 = ((s13 ^ ((s13 ^ h13) & sk)) & 268435455)
     pilot mut x3_0 = r0
     pilot mut x3_1 = r1
     pilot mut x3_2 = r2
@@ -8725,7 +8725,7 @@ task kk_p384_add(r: List<int>, ro: int, p: List<int>, po: int, q: List<int>, qo:
     r10 = (s10 ^ ((s10 ^ r10) & sk))
     r11 = (s11 ^ ((s11 ^ r11) & sk))
     r12 = (s12 ^ ((s12 ^ r12) & sk))
-    r13 = (s13 ^ ((s13 ^ r13) & sk))
+    r13 = ((s13 ^ ((s13 ^ r13) & sk)) & 268435455)
     t4_0 = r0
     t4_1 = r1
     t4_2 = r2
@@ -8837,7 +8837,7 @@ task kk_p384_add(r: List<int>, ro: int, p: List<int>, po: int, q: List<int>, qo:
     r10 = (s10 ^ ((s10 ^ h10) & sk))
     r11 = (s11 ^ ((s11 ^ h11) & sk))
     r12 = (s12 ^ ((s12 ^ h12) & sk))
-    r13 = (s13 ^ ((s13 ^ h13) & sk))
+    r13 = ((s13 ^ ((s13 ^ h13) & sk)) & 268435455)
     x3_0 = r0
     x3_1 = r1
     x3_2 = r2
@@ -9048,7 +9048,7 @@ task kk_p384_add(r: List<int>, ro: int, p: List<int>, po: int, q: List<int>, qo:
     r10 = (s10 ^ ((s10 ^ h10) & sk))
     r11 = (s11 ^ ((s11 ^ h11) & sk))
     r12 = (s12 ^ ((s12 ^ h12) & sk))
-    r13 = (s13 ^ ((s13 ^ h13) & sk))
+    r13 = ((s13 ^ ((s13 ^ h13) & sk)) & 268435455)
     x3_0 = r0
     x3_1 = r1
     x3_2 = r2
@@ -9160,7 +9160,7 @@ task kk_p384_add(r: List<int>, ro: int, p: List<int>, po: int, q: List<int>, qo:
     r10 = (s10 ^ ((s10 ^ h10) & sk))
     r11 = (s11 ^ ((s11 ^ h11) & sk))
     r12 = (s12 ^ ((s12 ^ h12) & sk))
-    r13 = (s13 ^ ((s13 ^ h13) & sk))
+    r13 = ((s13 ^ ((s13 ^ h13) & sk)) & 268435455)
     pilot mut y3_0 = r0
     pilot mut y3_1 = r1
     pilot mut y3_2 = r2
@@ -9523,7 +9523,7 @@ task kk_p384_add(r: List<int>, ro: int, p: List<int>, po: int, q: List<int>, qo:
     r10 = (s10 ^ ((s10 ^ r10) & sk))
     r11 = (s11 ^ ((s11 ^ r11) & sk))
     r12 = (s12 ^ ((s12 ^ r12) & sk))
-    r13 = (s13 ^ ((s13 ^ r13) & sk))
+    r13 = ((s13 ^ ((s13 ^ r13) & sk)) & 268435455)
     x3_0 = r0
     x3_1 = r1
     x3_2 = r2
@@ -9635,7 +9635,7 @@ task kk_p384_add(r: List<int>, ro: int, p: List<int>, po: int, q: List<int>, qo:
     r10 = (s10 ^ ((s10 ^ h10) & sk))
     r11 = (s11 ^ ((s11 ^ h11) & sk))
     r12 = (s12 ^ ((s12 ^ h12) & sk))
-    r13 = (s13 ^ ((s13 ^ h13) & sk))
+    r13 = ((s13 ^ ((s13 ^ h13) & sk)) & 268435455)
     y3_0 = r0
     y3_1 = r1
     y3_2 = r2
@@ -10097,7 +10097,7 @@ task kk_p384_add(r: List<int>, ro: int, p: List<int>, po: int, q: List<int>, qo:
     r10 = (s10 ^ ((s10 ^ r10) & sk))
     r11 = (s11 ^ ((s11 ^ r11) & sk))
     r12 = (s12 ^ ((s12 ^ r12) & sk))
-    r13 = (s13 ^ ((s13 ^ r13) & sk))
+    r13 = ((s13 ^ ((s13 ^ r13) & sk)) & 268435455)
     pilot mut z3_0 = r0
     pilot mut z3_1 = r1
     pilot mut z3_2 = r2
@@ -10308,7 +10308,7 @@ task kk_p384_add(r: List<int>, ro: int, p: List<int>, po: int, q: List<int>, qo:
     r10 = (s10 ^ ((s10 ^ h10) & sk))
     r11 = (s11 ^ ((s11 ^ h11) & sk))
     r12 = (s12 ^ ((s12 ^ h12) & sk))
-    r13 = (s13 ^ ((s13 ^ h13) & sk))
+    r13 = ((s13 ^ ((s13 ^ h13) & sk)) & 268435455)
     z3_0 = r0
     z3_1 = r1
     z3_2 = r2
@@ -10420,7 +10420,7 @@ task kk_p384_add(r: List<int>, ro: int, p: List<int>, po: int, q: List<int>, qo:
     r10 = (s10 ^ ((s10 ^ h10) & sk))
     r11 = (s11 ^ ((s11 ^ h11) & sk))
     r12 = (s12 ^ ((s12 ^ h12) & sk))
-    r13 = (s13 ^ ((s13 ^ h13) & sk))
+    r13 = ((s13 ^ ((s13 ^ h13) & sk)) & 268435455)
     x3_0 = r0
     x3_1 = r1
     x3_2 = r2
@@ -10631,7 +10631,7 @@ task kk_p384_add(r: List<int>, ro: int, p: List<int>, po: int, q: List<int>, qo:
     r10 = (s10 ^ ((s10 ^ h10) & sk))
     r11 = (s11 ^ ((s11 ^ h11) & sk))
     r12 = (s12 ^ ((s12 ^ h12) & sk))
-    r13 = (s13 ^ ((s13 ^ h13) & sk))
+    r13 = ((s13 ^ ((s13 ^ h13) & sk)) & 268435455)
     x3_0 = r0
     x3_1 = r1
     x3_2 = r2
@@ -10994,7 +10994,7 @@ task kk_p384_add(r: List<int>, ro: int, p: List<int>, po: int, q: List<int>, qo:
     r10 = (s10 ^ ((s10 ^ r10) & sk))
     r11 = (s11 ^ ((s11 ^ r11) & sk))
     r12 = (s12 ^ ((s12 ^ r12) & sk))
-    r13 = (s13 ^ ((s13 ^ r13) & sk))
+    r13 = ((s13 ^ ((s13 ^ r13) & sk)) & 268435455)
     y3_0 = r0
     y3_1 = r1
     y3_2 = r2
@@ -11106,7 +11106,7 @@ task kk_p384_add(r: List<int>, ro: int, p: List<int>, po: int, q: List<int>, qo:
     r10 = (s10 ^ ((s10 ^ h10) & sk))
     r11 = (s11 ^ ((s11 ^ h11) & sk))
     r12 = (s12 ^ ((s12 ^ h12) & sk))
-    r13 = (s13 ^ ((s13 ^ h13) & sk))
+    r13 = ((s13 ^ ((s13 ^ h13) & sk)) & 268435455)
     t1_0 = r0
     t1_1 = r1
     t1_2 = r2
@@ -11218,7 +11218,7 @@ task kk_p384_add(r: List<int>, ro: int, p: List<int>, po: int, q: List<int>, qo:
     r10 = (s10 ^ ((s10 ^ h10) & sk))
     r11 = (s11 ^ ((s11 ^ h11) & sk))
     r12 = (s12 ^ ((s12 ^ h12) & sk))
-    r13 = (s13 ^ ((s13 ^ h13) & sk))
+    r13 = ((s13 ^ ((s13 ^ h13) & sk)) & 268435455)
     t2_0 = r0
     t2_1 = r1
     t2_2 = r2
@@ -11528,7 +11528,7 @@ task kk_p384_add(r: List<int>, ro: int, p: List<int>, po: int, q: List<int>, qo:
     r10 = (s10 ^ ((s10 ^ h10) & sk))
     r11 = (s11 ^ ((s11 ^ h11) & sk))
     r12 = (s12 ^ ((s12 ^ h12) & sk))
-    r13 = (s13 ^ ((s13 ^ h13) & sk))
+    r13 = ((s13 ^ ((s13 ^ h13) & sk)) & 268435455)
     t1_0 = r0
     t1_1 = r1
     t1_2 = r2
@@ -11640,7 +11640,7 @@ task kk_p384_add(r: List<int>, ro: int, p: List<int>, po: int, q: List<int>, qo:
     r10 = (s10 ^ ((s10 ^ h10) & sk))
     r11 = (s11 ^ ((s11 ^ h11) & sk))
     r12 = (s12 ^ ((s12 ^ h12) & sk))
-    r13 = (s13 ^ ((s13 ^ h13) & sk))
+    r13 = ((s13 ^ ((s13 ^ h13) & sk)) & 268435455)
     y3_0 = r0
     y3_1 = r1
     y3_2 = r2
@@ -11752,7 +11752,7 @@ task kk_p384_add(r: List<int>, ro: int, p: List<int>, po: int, q: List<int>, qo:
     r10 = (s10 ^ ((s10 ^ h10) & sk))
     r11 = (s11 ^ ((s11 ^ h11) & sk))
     r12 = (s12 ^ ((s12 ^ h12) & sk))
-    r13 = (s13 ^ ((s13 ^ h13) & sk))
+    r13 = ((s13 ^ ((s13 ^ h13) & sk)) & 268435455)
     t1_0 = r0
     t1_1 = r1
     t1_2 = r2
@@ -11864,7 +11864,7 @@ task kk_p384_add(r: List<int>, ro: int, p: List<int>, po: int, q: List<int>, qo:
     r10 = (s10 ^ ((s10 ^ h10) & sk))
     r11 = (s11 ^ ((s11 ^ h11) & sk))
     r12 = (s12 ^ ((s12 ^ h12) & sk))
-    r13 = (s13 ^ ((s13 ^ h13) & sk))
+    r13 = ((s13 ^ ((s13 ^ h13) & sk)) & 268435455)
     t0_0 = r0
     t0_1 = r1
     t0_2 = r2
@@ -12326,7 +12326,7 @@ task kk_p384_add(r: List<int>, ro: int, p: List<int>, po: int, q: List<int>, qo:
     r10 = (s10 ^ ((s10 ^ r10) & sk))
     r11 = (s11 ^ ((s11 ^ r11) & sk))
     r12 = (s12 ^ ((s12 ^ r12) & sk))
-    r13 = (s13 ^ ((s13 ^ r13) & sk))
+    r13 = ((s13 ^ ((s13 ^ r13) & sk)) & 268435455)
     t1_0 = r0
     t1_1 = r1
     t1_2 = r2
@@ -12689,7 +12689,7 @@ task kk_p384_add(r: List<int>, ro: int, p: List<int>, po: int, q: List<int>, qo:
     r10 = (s10 ^ ((s10 ^ r10) & sk))
     r11 = (s11 ^ ((s11 ^ r11) & sk))
     r12 = (s12 ^ ((s12 ^ r12) & sk))
-    r13 = (s13 ^ ((s13 ^ r13) & sk))
+    r13 = ((s13 ^ ((s13 ^ r13) & sk)) & 268435455)
     t2_0 = r0
     t2_1 = r1
     t2_2 = r2
@@ -13052,7 +13052,7 @@ task kk_p384_add(r: List<int>, ro: int, p: List<int>, po: int, q: List<int>, qo:
     r10 = (s10 ^ ((s10 ^ r10) & sk))
     r11 = (s11 ^ ((s11 ^ r11) & sk))
     r12 = (s12 ^ ((s12 ^ r12) & sk))
-    r13 = (s13 ^ ((s13 ^ r13) & sk))
+    r13 = ((s13 ^ ((s13 ^ r13) & sk)) & 268435455)
     y3_0 = r0
     y3_1 = r1
     y3_2 = r2
@@ -13164,7 +13164,7 @@ task kk_p384_add(r: List<int>, ro: int, p: List<int>, po: int, q: List<int>, qo:
     r10 = (s10 ^ ((s10 ^ h10) & sk))
     r11 = (s11 ^ ((s11 ^ h11) & sk))
     r12 = (s12 ^ ((s12 ^ h12) & sk))
-    r13 = (s13 ^ ((s13 ^ h13) & sk))
+    r13 = ((s13 ^ ((s13 ^ h13) & sk)) & 268435455)
     y3_0 = r0
     y3_1 = r1
     y3_2 = r2
@@ -13527,7 +13527,7 @@ task kk_p384_add(r: List<int>, ro: int, p: List<int>, po: int, q: List<int>, qo:
     r10 = (s10 ^ ((s10 ^ r10) & sk))
     r11 = (s11 ^ ((s11 ^ r11) & sk))
     r12 = (s12 ^ ((s12 ^ r12) & sk))
-    r13 = (s13 ^ ((s13 ^ r13) & sk))
+    r13 = ((s13 ^ ((s13 ^ r13) & sk)) & 268435455)
     x3_0 = r0
     x3_1 = r1
     x3_2 = r2
@@ -13989,7 +13989,7 @@ task kk_p384_add(r: List<int>, ro: int, p: List<int>, po: int, q: List<int>, qo:
     r10 = (s10 ^ ((s10 ^ r10) & sk))
     r11 = (s11 ^ ((s11 ^ r11) & sk))
     r12 = (s12 ^ ((s12 ^ r12) & sk))
-    r13 = (s13 ^ ((s13 ^ r13) & sk))
+    r13 = ((s13 ^ ((s13 ^ r13) & sk)) & 268435455)
     z3_0 = r0
     z3_1 = r1
     z3_2 = r2
@@ -14352,7 +14352,7 @@ task kk_p384_add(r: List<int>, ro: int, p: List<int>, po: int, q: List<int>, qo:
     r10 = (s10 ^ ((s10 ^ r10) & sk))
     r11 = (s11 ^ ((s11 ^ r11) & sk))
     r12 = (s12 ^ ((s12 ^ r12) & sk))
-    r13 = (s13 ^ ((s13 ^ r13) & sk))
+    r13 = ((s13 ^ ((s13 ^ r13) & sk)) & 268435455)
     t1_0 = r0
     t1_1 = r1
     t1_2 = r2
@@ -14464,7 +14464,7 @@ task kk_p384_add(r: List<int>, ro: int, p: List<int>, po: int, q: List<int>, qo:
     r10 = (s10 ^ ((s10 ^ h10) & sk))
     r11 = (s11 ^ ((s11 ^ h11) & sk))
     r12 = (s12 ^ ((s12 ^ h12) & sk))
-    r13 = (s13 ^ ((s13 ^ h13) & sk))
+    r13 = ((s13 ^ ((s13 ^ h13) & sk)) & 268435455)
     z3_0 = r0
     z3_1 = r1
     z3_2 = r2
@@ -14928,7 +14928,7 @@ task kk_p384_double(r: List<int>, ro: int, p: List<int>, po: int) -> void {
     r10 = (s10 ^ ((s10 ^ r10) & sk))
     r11 = (s11 ^ ((s11 ^ r11) & sk))
     r12 = (s12 ^ ((s12 ^ r12) & sk))
-    r13 = (s13 ^ ((s13 ^ r13) & sk))
+    r13 = ((s13 ^ ((s13 ^ r13) & sk)) & 268435455)
     pilot mut t0_0 = r0
     pilot mut t0_1 = r1
     pilot mut t0_2 = r2
@@ -15304,7 +15304,7 @@ task kk_p384_double(r: List<int>, ro: int, p: List<int>, po: int) -> void {
     r10 = (s10 ^ ((s10 ^ r10) & sk))
     r11 = (s11 ^ ((s11 ^ r11) & sk))
     r12 = (s12 ^ ((s12 ^ r12) & sk))
-    r13 = (s13 ^ ((s13 ^ r13) & sk))
+    r13 = ((s13 ^ ((s13 ^ r13) & sk)) & 268435455)
     pilot mut t1_0 = r0
     pilot mut t1_1 = r1
     pilot mut t1_2 = r2
@@ -15680,7 +15680,7 @@ task kk_p384_double(r: List<int>, ro: int, p: List<int>, po: int) -> void {
     r10 = (s10 ^ ((s10 ^ r10) & sk))
     r11 = (s11 ^ ((s11 ^ r11) & sk))
     r12 = (s12 ^ ((s12 ^ r12) & sk))
-    r13 = (s13 ^ ((s13 ^ r13) & sk))
+    r13 = ((s13 ^ ((s13 ^ r13) & sk)) & 268435455)
     pilot mut t2_0 = r0
     pilot mut t2_1 = r1
     pilot mut t2_2 = r2
@@ -16043,7 +16043,7 @@ task kk_p384_double(r: List<int>, ro: int, p: List<int>, po: int) -> void {
     r10 = (s10 ^ ((s10 ^ r10) & sk))
     r11 = (s11 ^ ((s11 ^ r11) & sk))
     r12 = (s12 ^ ((s12 ^ r12) & sk))
-    r13 = (s13 ^ ((s13 ^ r13) & sk))
+    r13 = ((s13 ^ ((s13 ^ r13) & sk)) & 268435455)
     pilot mut t3_0 = r0
     pilot mut t3_1 = r1
     pilot mut t3_2 = r2
@@ -16155,7 +16155,7 @@ task kk_p384_double(r: List<int>, ro: int, p: List<int>, po: int) -> void {
     r10 = (s10 ^ ((s10 ^ h10) & sk))
     r11 = (s11 ^ ((s11 ^ h11) & sk))
     r12 = (s12 ^ ((s12 ^ h12) & sk))
-    r13 = (s13 ^ ((s13 ^ h13) & sk))
+    r13 = ((s13 ^ ((s13 ^ h13) & sk)) & 268435455)
     t3_0 = r0
     t3_1 = r1
     t3_2 = r2
@@ -16518,7 +16518,7 @@ task kk_p384_double(r: List<int>, ro: int, p: List<int>, po: int) -> void {
     r10 = (s10 ^ ((s10 ^ r10) & sk))
     r11 = (s11 ^ ((s11 ^ r11) & sk))
     r12 = (s12 ^ ((s12 ^ r12) & sk))
-    r13 = (s13 ^ ((s13 ^ r13) & sk))
+    r13 = ((s13 ^ ((s13 ^ r13) & sk)) & 268435455)
     pilot mut z3_0 = r0
     pilot mut z3_1 = r1
     pilot mut z3_2 = r2
@@ -16630,7 +16630,7 @@ task kk_p384_double(r: List<int>, ro: int, p: List<int>, po: int) -> void {
     r10 = (s10 ^ ((s10 ^ h10) & sk))
     r11 = (s11 ^ ((s11 ^ h11) & sk))
     r12 = (s12 ^ ((s12 ^ h12) & sk))
-    r13 = (s13 ^ ((s13 ^ h13) & sk))
+    r13 = ((s13 ^ ((s13 ^ h13) & sk)) & 268435455)
     z3_0 = r0
     z3_1 = r1
     z3_2 = r2
@@ -16993,7 +16993,7 @@ task kk_p384_double(r: List<int>, ro: int, p: List<int>, po: int) -> void {
     r10 = (s10 ^ ((s10 ^ r10) & sk))
     r11 = (s11 ^ ((s11 ^ r11) & sk))
     r12 = (s12 ^ ((s12 ^ r12) & sk))
-    r13 = (s13 ^ ((s13 ^ r13) & sk))
+    r13 = ((s13 ^ ((s13 ^ r13) & sk)) & 268435455)
     pilot mut y3_0 = r0
     pilot mut y3_1 = r1
     pilot mut y3_2 = r2
@@ -17204,7 +17204,7 @@ task kk_p384_double(r: List<int>, ro: int, p: List<int>, po: int) -> void {
     r10 = (s10 ^ ((s10 ^ h10) & sk))
     r11 = (s11 ^ ((s11 ^ h11) & sk))
     r12 = (s12 ^ ((s12 ^ h12) & sk))
-    r13 = (s13 ^ ((s13 ^ h13) & sk))
+    r13 = ((s13 ^ ((s13 ^ h13) & sk)) & 268435455)
     pilot mut x3_0 = r0
     pilot mut x3_1 = r1
     pilot mut x3_2 = r2
@@ -17316,7 +17316,7 @@ task kk_p384_double(r: List<int>, ro: int, p: List<int>, po: int) -> void {
     r10 = (s10 ^ ((s10 ^ h10) & sk))
     r11 = (s11 ^ ((s11 ^ h11) & sk))
     r12 = (s12 ^ ((s12 ^ h12) & sk))
-    r13 = (s13 ^ ((s13 ^ h13) & sk))
+    r13 = ((s13 ^ ((s13 ^ h13) & sk)) & 268435455)
     y3_0 = r0
     y3_1 = r1
     y3_2 = r2
@@ -17527,7 +17527,7 @@ task kk_p384_double(r: List<int>, ro: int, p: List<int>, po: int) -> void {
     r10 = (s10 ^ ((s10 ^ h10) & sk))
     r11 = (s11 ^ ((s11 ^ h11) & sk))
     r12 = (s12 ^ ((s12 ^ h12) & sk))
-    r13 = (s13 ^ ((s13 ^ h13) & sk))
+    r13 = ((s13 ^ ((s13 ^ h13) & sk)) & 268435455)
     y3_0 = r0
     y3_1 = r1
     y3_2 = r2
@@ -17890,7 +17890,7 @@ task kk_p384_double(r: List<int>, ro: int, p: List<int>, po: int) -> void {
     r10 = (s10 ^ ((s10 ^ r10) & sk))
     r11 = (s11 ^ ((s11 ^ r11) & sk))
     r12 = (s12 ^ ((s12 ^ r12) & sk))
-    r13 = (s13 ^ ((s13 ^ r13) & sk))
+    r13 = ((s13 ^ ((s13 ^ r13) & sk)) & 268435455)
     y3_0 = r0
     y3_1 = r1
     y3_2 = r2
@@ -18253,7 +18253,7 @@ task kk_p384_double(r: List<int>, ro: int, p: List<int>, po: int) -> void {
     r10 = (s10 ^ ((s10 ^ r10) & sk))
     r11 = (s11 ^ ((s11 ^ r11) & sk))
     r12 = (s12 ^ ((s12 ^ r12) & sk))
-    r13 = (s13 ^ ((s13 ^ r13) & sk))
+    r13 = ((s13 ^ ((s13 ^ r13) & sk)) & 268435455)
     x3_0 = r0
     x3_1 = r1
     x3_2 = r2
@@ -18365,7 +18365,7 @@ task kk_p384_double(r: List<int>, ro: int, p: List<int>, po: int) -> void {
     r10 = (s10 ^ ((s10 ^ h10) & sk))
     r11 = (s11 ^ ((s11 ^ h11) & sk))
     r12 = (s12 ^ ((s12 ^ h12) & sk))
-    r13 = (s13 ^ ((s13 ^ h13) & sk))
+    r13 = ((s13 ^ ((s13 ^ h13) & sk)) & 268435455)
     t3_0 = r0
     t3_1 = r1
     t3_2 = r2
@@ -18477,7 +18477,7 @@ task kk_p384_double(r: List<int>, ro: int, p: List<int>, po: int) -> void {
     r10 = (s10 ^ ((s10 ^ h10) & sk))
     r11 = (s11 ^ ((s11 ^ h11) & sk))
     r12 = (s12 ^ ((s12 ^ h12) & sk))
-    r13 = (s13 ^ ((s13 ^ h13) & sk))
+    r13 = ((s13 ^ ((s13 ^ h13) & sk)) & 268435455)
     t2_0 = r0
     t2_1 = r1
     t2_2 = r2
@@ -18840,7 +18840,7 @@ task kk_p384_double(r: List<int>, ro: int, p: List<int>, po: int) -> void {
     r10 = (s10 ^ ((s10 ^ r10) & sk))
     r11 = (s11 ^ ((s11 ^ r11) & sk))
     r12 = (s12 ^ ((s12 ^ r12) & sk))
-    r13 = (s13 ^ ((s13 ^ r13) & sk))
+    r13 = ((s13 ^ ((s13 ^ r13) & sk)) & 268435455)
     z3_0 = r0
     z3_1 = r1
     z3_2 = r2
@@ -19150,7 +19150,7 @@ task kk_p384_double(r: List<int>, ro: int, p: List<int>, po: int) -> void {
     r10 = (s10 ^ ((s10 ^ h10) & sk))
     r11 = (s11 ^ ((s11 ^ h11) & sk))
     r12 = (s12 ^ ((s12 ^ h12) & sk))
-    r13 = (s13 ^ ((s13 ^ h13) & sk))
+    r13 = ((s13 ^ ((s13 ^ h13) & sk)) & 268435455)
     t3_0 = r0
     t3_1 = r1
     t3_2 = r2
@@ -19262,7 +19262,7 @@ task kk_p384_double(r: List<int>, ro: int, p: List<int>, po: int) -> void {
     r10 = (s10 ^ ((s10 ^ h10) & sk))
     r11 = (s11 ^ ((s11 ^ h11) & sk))
     r12 = (s12 ^ ((s12 ^ h12) & sk))
-    r13 = (s13 ^ ((s13 ^ h13) & sk))
+    r13 = ((s13 ^ ((s13 ^ h13) & sk)) & 268435455)
     z3_0 = r0
     z3_1 = r1
     z3_2 = r2
@@ -19374,7 +19374,7 @@ task kk_p384_double(r: List<int>, ro: int, p: List<int>, po: int) -> void {
     r10 = (s10 ^ ((s10 ^ h10) & sk))
     r11 = (s11 ^ ((s11 ^ h11) & sk))
     r12 = (s12 ^ ((s12 ^ h12) & sk))
-    r13 = (s13 ^ ((s13 ^ h13) & sk))
+    r13 = ((s13 ^ ((s13 ^ h13) & sk)) & 268435455)
     t3_0 = r0
     t3_1 = r1
     t3_2 = r2
@@ -19486,7 +19486,7 @@ task kk_p384_double(r: List<int>, ro: int, p: List<int>, po: int) -> void {
     r10 = (s10 ^ ((s10 ^ h10) & sk))
     r11 = (s11 ^ ((s11 ^ h11) & sk))
     r12 = (s12 ^ ((s12 ^ h12) & sk))
-    r13 = (s13 ^ ((s13 ^ h13) & sk))
+    r13 = ((s13 ^ ((s13 ^ h13) & sk)) & 268435455)
     t0_0 = r0
     t0_1 = r1
     t0_2 = r2
@@ -19948,7 +19948,7 @@ task kk_p384_double(r: List<int>, ro: int, p: List<int>, po: int) -> void {
     r10 = (s10 ^ ((s10 ^ r10) & sk))
     r11 = (s11 ^ ((s11 ^ r11) & sk))
     r12 = (s12 ^ ((s12 ^ r12) & sk))
-    r13 = (s13 ^ ((s13 ^ r13) & sk))
+    r13 = ((s13 ^ ((s13 ^ r13) & sk)) & 268435455)
     t0_0 = r0
     t0_1 = r1
     t0_2 = r2
@@ -20060,7 +20060,7 @@ task kk_p384_double(r: List<int>, ro: int, p: List<int>, po: int) -> void {
     r10 = (s10 ^ ((s10 ^ h10) & sk))
     r11 = (s11 ^ ((s11 ^ h11) & sk))
     r12 = (s12 ^ ((s12 ^ h12) & sk))
-    r13 = (s13 ^ ((s13 ^ h13) & sk))
+    r13 = ((s13 ^ ((s13 ^ h13) & sk)) & 268435455)
     y3_0 = r0
     y3_1 = r1
     y3_2 = r2
@@ -20423,7 +20423,7 @@ task kk_p384_double(r: List<int>, ro: int, p: List<int>, po: int) -> void {
     r10 = (s10 ^ ((s10 ^ r10) & sk))
     r11 = (s11 ^ ((s11 ^ r11) & sk))
     r12 = (s12 ^ ((s12 ^ r12) & sk))
-    r13 = (s13 ^ ((s13 ^ r13) & sk))
+    r13 = ((s13 ^ ((s13 ^ r13) & sk)) & 268435455)
     t0_0 = r0
     t0_1 = r1
     t0_2 = r2
@@ -20535,7 +20535,7 @@ task kk_p384_double(r: List<int>, ro: int, p: List<int>, po: int) -> void {
     r10 = (s10 ^ ((s10 ^ h10) & sk))
     r11 = (s11 ^ ((s11 ^ h11) & sk))
     r12 = (s12 ^ ((s12 ^ h12) & sk))
-    r13 = (s13 ^ ((s13 ^ h13) & sk))
+    r13 = ((s13 ^ ((s13 ^ h13) & sk)) & 268435455)
     t0_0 = r0
     t0_1 = r1
     t0_2 = r2
@@ -20898,7 +20898,7 @@ task kk_p384_double(r: List<int>, ro: int, p: List<int>, po: int) -> void {
     r10 = (s10 ^ ((s10 ^ r10) & sk))
     r11 = (s11 ^ ((s11 ^ r11) & sk))
     r12 = (s12 ^ ((s12 ^ r12) & sk))
-    r13 = (s13 ^ ((s13 ^ r13) & sk))
+    r13 = ((s13 ^ ((s13 ^ r13) & sk)) & 268435455)
     z3_0 = r0
     z3_1 = r1
     z3_2 = r2
@@ -21360,7 +21360,7 @@ task kk_p384_double(r: List<int>, ro: int, p: List<int>, po: int) -> void {
     r10 = (s10 ^ ((s10 ^ r10) & sk))
     r11 = (s11 ^ ((s11 ^ r11) & sk))
     r12 = (s12 ^ ((s12 ^ r12) & sk))
-    r13 = (s13 ^ ((s13 ^ r13) & sk))
+    r13 = ((s13 ^ ((s13 ^ r13) & sk)) & 268435455)
     z3_0 = r0
     z3_1 = r1
     z3_2 = r2
@@ -21472,7 +21472,7 @@ task kk_p384_double(r: List<int>, ro: int, p: List<int>, po: int) -> void {
     r10 = (s10 ^ ((s10 ^ h10) & sk))
     r11 = (s11 ^ ((s11 ^ h11) & sk))
     r12 = (s12 ^ ((s12 ^ h12) & sk))
-    r13 = (s13 ^ ((s13 ^ h13) & sk))
+    r13 = ((s13 ^ ((s13 ^ h13) & sk)) & 268435455)
     z3_0 = r0
     z3_1 = r1
     z3_2 = r2
@@ -21584,7 +21584,7 @@ task kk_p384_double(r: List<int>, ro: int, p: List<int>, po: int) -> void {
     r10 = (s10 ^ ((s10 ^ h10) & sk))
     r11 = (s11 ^ ((s11 ^ h11) & sk))
     r12 = (s12 ^ ((s12 ^ h12) & sk))
-    r13 = (s13 ^ ((s13 ^ h13) & sk))
+    r13 = ((s13 ^ ((s13 ^ h13) & sk)) & 268435455)
     z3_0 = r0
     z3_1 = r1
     z3_2 = r2
