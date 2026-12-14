@@ -1,0 +1,365 @@
+-- ===================================================================
+-- kekkai::ecp: the NIST prime curves P-256 and P-384 (internal layer)
+-- ===================================================================
+-- The arithmetic is generated (kekkai::p256, kekkai::p384 from
+-- tools/gen_ecp.py); this module picks a curve by its size c (256 or
+-- 384) and builds what kekkai::ecdh and kekkai::ecdsa share on top:
+-- the base point, a constant-time scalar multiplication, affine
+-- conversion, and SEC1 point encoding and validation.
+--
+-- A field element (GF(p) or GF(n)) is kk_ec_limbs(c) entries of a
+-- List<int> in Montgomery form, always canonical; a point is three of
+-- them, projective (X : Y : Z), Z = 0 for the point at infinity. The
+-- point formulas are complete (no special cases), so the scalar
+-- multiplication has nothing secret to branch on: it runs the same fixed
+-- windows for every scalar, picking each table entry with masks.
+-- ===================================================================
+
+use self::core::{kk_wipe_list, kk_zeros}
+use self::p256::{kk_p256_f_mul, kk_p256_f_sq, kk_p256_f_add, kk_p256_f_sub, kk_p256_f_frombytes, kk_p256_f_tolist, kk_p256_f_inv, kk_p256_f_sqrt, kk_p256_f_copy, kk_p256_n_mul, kk_p256_n_add, kk_p256_n_frombytes, kk_p256_n_tolist, kk_p256_n_inv, kk_p256_add, kk_p256_double, kk_p256_f_one, kk_p256_f_b, kk_p256_gx, kk_p256_gy}
+use self::p384::{kk_p384_f_mul, kk_p384_f_sq, kk_p384_f_add, kk_p384_f_sub, kk_p384_f_frombytes, kk_p384_f_tolist, kk_p384_f_inv, kk_p384_f_sqrt, kk_p384_f_copy, kk_p384_n_mul, kk_p384_n_add, kk_p384_n_frombytes, kk_p384_n_tolist, kk_p384_n_inv, kk_p384_add, kk_p384_double, kk_p384_f_one, kk_p384_f_b, kk_p384_gx, kk_p384_gy}
+
+-- ------------------------------------------------------------- sizes
+
+task kk_ec_ok(c: int) -> bool {
+    give back c == 256 or c == 384
+}
+
+-- Limbs per field element.
+task kk_ec_limbs(c: int) -> int {
+    if c == 256 { give back 10 }
+    give back 14
+}
+
+-- Bytes of a field element or scalar.
+task kk_ec_bytes(c: int) -> int {
+    give back c / 8
+}
+
+-- Entries of a point.
+task kk_ec_point(c: int) -> int {
+    give back 3 * kk_ec_limbs(c)
+}
+
+-- --------------------------------------------------------- dispatch
+
+task kk_ec_fmul(c: int, r: List<int>, ro: int, a: List<int>, ao: int, b: List<int>, bo: int) -> void {
+    if c == 256 { kk_p256_f_mul(r, ro, a, ao, b, bo) } else { kk_p384_f_mul(r, ro, a, ao, b, bo) }
+}
+
+task kk_ec_fsq(c: int, r: List<int>, ro: int, a: List<int>, ao: int) -> void {
+    if c == 256 { kk_p256_f_sq(r, ro, a, ao) } else { kk_p384_f_sq(r, ro, a, ao) }
+}
+
+task kk_ec_fadd(c: int, r: List<int>, ro: int, a: List<int>, ao: int, b: List<int>, bo: int) -> void {
+    if c == 256 { kk_p256_f_add(r, ro, a, ao, b, bo) } else { kk_p384_f_add(r, ro, a, ao, b, bo) }
+}
+
+task kk_ec_fsub(c: int, r: List<int>, ro: int, a: List<int>, ao: int, b: List<int>, bo: int) -> void {
+    if c == 256 { kk_p256_f_sub(r, ro, a, ao, b, bo) } else { kk_p384_f_sub(r, ro, a, ao, b, bo) }
+}
+
+task kk_ec_finv(c: int, r: List<int>, ro: int, a: List<int>, ao: int) -> void {
+    if c == 256 { kk_p256_f_inv(r, ro, a, ao) } else { kk_p384_f_inv(r, ro, a, ao) }
+}
+
+task kk_ec_fsqrt(c: int, r: List<int>, ro: int, a: List<int>, ao: int) -> void {
+    if c == 256 { kk_p256_f_sqrt(r, ro, a, ao) } else { kk_p384_f_sqrt(r, ro, a, ao) }
+}
+
+task kk_ec_fcopy(c: int, r: List<int>, ro: int, a: List<int>, ao: int) -> void {
+    if c == 256 { kk_p256_f_copy(r, ro, a, ao) } else { kk_p384_f_copy(r, ro, a, ao) }
+}
+
+-- r = the big-endian number in buf[from ..) mod p; true when it was below p.
+task kk_ec_ffrombytes(c: int, r: List<int>, ro: int, buf: ByteBuffer, from: int) -> bool {
+    if c == 256 { give back kk_p256_f_frombytes(r, ro, buf, from) }
+    give back kk_p384_f_frombytes(r, ro, buf, from)
+}
+
+task kk_ec_ftolist(c: int, r: List<int>, ro: int, a: List<int>, ao: int) -> void {
+    if c == 256 { kk_p256_f_tolist(r, ro, a, ao) } else { kk_p384_f_tolist(r, ro, a, ao) }
+}
+
+task kk_ec_nmul(c: int, r: List<int>, ro: int, a: List<int>, ao: int, b: List<int>, bo: int) -> void {
+    if c == 256 { kk_p256_n_mul(r, ro, a, ao, b, bo) } else { kk_p384_n_mul(r, ro, a, ao, b, bo) }
+}
+
+task kk_ec_nadd(c: int, r: List<int>, ro: int, a: List<int>, ao: int, b: List<int>, bo: int) -> void {
+    if c == 256 { kk_p256_n_add(r, ro, a, ao, b, bo) } else { kk_p384_n_add(r, ro, a, ao, b, bo) }
+}
+
+task kk_ec_ninv(c: int, r: List<int>, ro: int, a: List<int>, ao: int) -> void {
+    if c == 256 { kk_p256_n_inv(r, ro, a, ao) } else { kk_p384_n_inv(r, ro, a, ao) }
+}
+
+-- r = the big-endian number in buf[from ..) mod n; true when it was below n.
+task kk_ec_nfrombytes(c: int, r: List<int>, ro: int, buf: ByteBuffer, from: int) -> bool {
+    if c == 256 { give back kk_p256_n_frombytes(r, ro, buf, from) }
+    give back kk_p384_n_frombytes(r, ro, buf, from)
+}
+
+task kk_ec_ntolist(c: int, r: List<int>, ro: int, a: List<int>, ao: int) -> void {
+    if c == 256 { kk_p256_n_tolist(r, ro, a, ao) } else { kk_p384_n_tolist(r, ro, a, ao) }
+}
+
+task kk_ec_add(c: int, r: List<int>, ro: int, p: List<int>, po: int, q: List<int>, qo: int) -> void {
+    if c == 256 { kk_p256_add(r, ro, p, po, q, qo) } else { kk_p384_add(r, ro, p, po, q, qo) }
+}
+
+task kk_ec_double(c: int, r: List<int>, ro: int, p: List<int>, po: int) -> void {
+    if c == 256 { kk_p256_double(r, ro, p, po) } else { kk_p384_double(r, ro, p, po) }
+}
+
+task kk_ec_fone(c: int, r: List<int>, ro: int) -> void {
+    if c == 256 { kk_p256_f_one(r, ro) } else { kk_p384_f_one(r, ro) }
+}
+
+task kk_ec_fb(c: int, r: List<int>, ro: int) -> void {
+    if c == 256 { kk_p256_f_b(r, ro) } else { kk_p384_f_b(r, ro) }
+}
+
+-- ------------------------------------------------------------- points
+
+-- p = the point at infinity (0 : 1 : 0).
+task kk_ec_identity(c: int, p: List<int>, po: int) -> void {
+    pilot l = kk_ec_limbs(c)
+    pilot mut i = 0
+    repeat while i < 3 * l {
+        p[po + i] = 0
+        i += 1
+    }
+    kk_ec_fone(c, p, po + l)
+}
+
+-- p = G, the base point (FIPS 186-5 / SP 800-186 §3.2.1).
+task kk_ec_base(c: int, p: List<int>, po: int) -> void {
+    pilot l = kk_ec_limbs(c)
+    if c == 256 {
+        kk_p256_gx(p, po)
+        kk_p256_gy(p, po + l)
+    } else {
+        kk_p384_gx(p, po)
+        kk_p384_gy(p, po + l)
+    }
+    kk_ec_fone(c, p, po + 2 * l)
+}
+
+-- r = tab entry idx (0..15) of 16 points, picked with masks: every entry
+-- is read, and idx only ever goes into mask arithmetic.
+task kk_ec_select(c: int, r: List<int>, ro: int, tab: List<int>, idx: int) -> void {
+    pilot s = kk_ec_point(c)
+    pilot mut k = 0
+    repeat while k < s {
+        r[ro + k] = 0
+        k += 1
+    }
+    pilot mut j = 0
+    repeat while j < 16 {
+        pilot m = ((idx ^ j) - 1) >> 63
+        pilot base = j * s
+        k = 0
+        repeat while k < s {
+            r[ro + k] = r[ro + k] | (tab[base + k] & m)
+            k += 1
+        }
+        j += 1
+    }
+}
+
+-- r = [k]p for the big-endian scalar bytes k (kk_ec_bytes(c) of them,
+-- any value). Constant time in k: a table of 0p .. 15p, then for every
+-- 4-bit window from the top 4 doublings and one addition of the entry
+-- the window picks (kk_ec_select). The formulas are complete, so the
+-- point at infinity in the accumulator or the table needs no branch.
+-- r may alias p.
+task kk_ec_scalarmult(c: int, r: List<int>, ro: int, p: List<int>, po: int, k: List<int>) -> void {
+    pilot s = kk_ec_point(c)
+    pilot tab = kk_zeros(16 * s)
+    kk_ec_identity(c, tab, 0)
+    pilot mut i = 0
+    repeat while i < s {
+        tab[s + i] = p[po + i]
+        i += 1
+    }
+    pilot mut j = 2
+    repeat while j < 16 {
+        if (j & 1) == 0 {
+            kk_ec_double(c, tab, j * s, tab, (j / 2) * s)
+        } else {
+            kk_ec_add(c, tab, j * s, tab, (j - 1) * s, tab, s)
+        }
+        j += 1
+    }
+    pilot acc = kk_zeros(2 * s)
+    kk_ec_identity(c, acc, 0)
+    pilot nb = kk_ec_bytes(c)
+    pilot mut w = 0
+    repeat while w < 2 * nb {
+        kk_ec_double(c, acc, 0, acc, 0)
+        kk_ec_double(c, acc, 0, acc, 0)
+        kk_ec_double(c, acc, 0, acc, 0)
+        kk_ec_double(c, acc, 0, acc, 0)
+        pilot byte = k[w >> 1]
+        pilot nib = (byte >> (4 - 4 * (w & 1))) & 15
+        kk_ec_select(c, acc, s, tab, nib)
+        kk_ec_add(c, acc, 0, acc, 0, acc, s)
+        w += 1
+    }
+    i = 0
+    repeat while i < s {
+        r[ro + i] = acc[i]
+        i += 1
+    }
+    kk_wipe_list(tab)
+    kk_wipe_list(acc)
+}
+
+-- True when the field element at a is zero (constant time).
+task kk_ec_fzero(c: int, a: List<int>, ao: int) -> bool {
+    pilot l = kk_ec_limbs(c)
+    pilot mut acc = 0
+    pilot mut i = 0
+    repeat while i < l {
+        acc = acc | a[ao + i]
+        i += 1
+    }
+    give back acc == 0
+}
+
+-- True when p is the point at infinity (Z = 0).
+task kk_ec_is_identity(c: int, p: List<int>, po: int) -> bool {
+    give back kk_ec_fzero(c, p, po + 2 * kk_ec_limbs(c))
+}
+
+-- x, y (kk_ec_bytes(c) entries each, big-endian bytes) = the affine
+-- coordinates of p; false (and zeros) for the point at infinity.
+task kk_ec_affine(c: int, x: List<int>, y: List<int>, p: List<int>, po: int) -> bool {
+    pilot l = kk_ec_limbs(c)
+    pilot t = kk_zeros(3 * l)
+    kk_ec_finv(c, t, 0, p, po + 2 * l)
+    kk_ec_fmul(c, t, l, p, po, t, 0)
+    kk_ec_fmul(c, t, 2 * l, p, po + l, t, 0)
+    kk_ec_ftolist(c, x, 0, t, l)
+    kk_ec_ftolist(c, y, 0, t, 2 * l)
+    pilot fine = not kk_ec_is_identity(c, p, po)
+    kk_wipe_list(t)
+    give back fine
+}
+
+-- True when the field elements at a and b are equal (public values).
+task kk_ec_fequal(c: int, a: List<int>, ao: int, b: List<int>, bo: int) -> bool {
+    pilot l = kk_ec_limbs(c)
+    pilot mut i = 0
+    repeat while i < l {
+        if a[ao + i] != b[bo + i] { give back false }
+        i += 1
+    }
+    give back true
+}
+
+-- t[to] = x^3 - 3x + b for x at t[xo] (scratch t[to + l .. to + 2l)).
+task kk_ec_rhs(c: int, t: List<int>, to: int, xo: int) -> void {
+    pilot l = kk_ec_limbs(c)
+    kk_ec_fsq(c, t, to, t, xo)
+    kk_ec_fmul(c, t, to, t, to, t, xo)          -- x^3
+    kk_ec_fadd(c, t, to + l, t, xo, t, xo)
+    kk_ec_fadd(c, t, to + l, t, to + l, t, xo)  -- 3x
+    kk_ec_fsub(c, t, to, t, to, t, to + l)
+    kk_ec_fb(c, t, to + l)
+    kk_ec_fadd(c, t, to, t, to, t, to + l)
+}
+
+-- p = the SEC1 point in buf[from .. from + n) (SEC 1 v2 §2.3.4), checked
+-- (SP 800-56A Rev. 3 §5.6.2.3.3, full public-key validation): 0x04 X Y
+-- (n = 1 + 2 bytes) or 0x02 / 0x03 X (n = 1 + bytes, y recovered and its
+-- parity matched), coordinates below p, the point on the curve. The
+-- point at infinity has no encoding here, and with cofactor 1 every
+-- point on the curve has order n. False for anything else. Public data.
+task kk_ec_decode(c: int, p: List<int>, po: int, buf: ByteBuffer, from: int, n: int) -> bool {
+    pilot l = kk_ec_limbs(c)
+    pilot nb = kk_ec_bytes(c)
+    if from < 0 or n < 1 or from + n > buf.length() { give back false }
+    pilot tag = buf.byte_at(from)
+    pilot t = kk_zeros(4 * l)
+    if tag == 4 {
+        if n != 1 + 2 * nb { give back false }
+        if not kk_ec_ffrombytes(c, t, 0, buf, from + 1) { give back false }
+        if not kk_ec_ffrombytes(c, t, l, buf, from + 1 + nb) { give back false }
+        kk_ec_rhs(c, t, 2 * l, 0)
+        kk_ec_fsq(c, t, l * 1, t, l)
+        -- (t[l] is y^2 now; y itself is read again from buf below)
+        if not kk_ec_fequal(c, t, l, t, 2 * l) { give back false }
+        kk_ec_ffrombytes(c, p, po + l, buf, from + 1 + nb)
+    } else {
+        if tag != 2 and tag != 3 { give back false }
+        if n != 1 + nb { give back false }
+        if not kk_ec_ffrombytes(c, t, 0, buf, from + 1) { give back false }
+        kk_ec_rhs(c, t, 2 * l, 0)
+        kk_ec_fsqrt(c, p, po + l, t, 2 * l)
+        kk_ec_fsq(c, t, l, p, po + l)
+        if not kk_ec_fequal(c, t, l, t, 2 * l) { give back false }
+        pilot yb = kk_zeros(nb)
+        kk_ec_ftolist(c, yb, 0, p, po + l)
+        if (yb[nb - 1] & 1) != (tag & 1) {
+            -- y = p - y (y != 0: no point of order 2 on a prime-order curve)
+            pilot z = kk_zeros(l)
+            kk_ec_fsub(c, p, po + l, z, 0, p, po + l)
+        }
+    }
+    kk_ec_fcopy(c, p, po, t, 0)
+    kk_ec_fone(c, p, po + 2 * l)
+    give back true
+}
+
+-- Append p's uncompressed SEC1 encoding 0x04 X Y; false (nothing
+-- appended) for the point at infinity.
+task kk_ec_encode(c: int, out: ByteBuffer, p: List<int>, po: int) -> bool {
+    pilot nb = kk_ec_bytes(c)
+    pilot x = kk_zeros(nb)
+    pilot y = kk_zeros(nb)
+    if not kk_ec_affine(c, x, y, p, po) { give back false }
+    pilot mut o = out
+    o.reserve(o.length() + 1 + 2 * nb)
+    o.write_byte(4)
+    for each b in x { o.write_byte(b) }
+    for each b in y { o.write_byte(b) }
+    give back o.status() == 0
+}
+
+-- The scalar bytes of buf[from .. from + bytes) as a list; empty when
+-- the number is 0 or not below n (a private key must be in [1, n - 1],
+-- SP 800-56A Rev. 3 §5.6.1.2, FIPS 186-5 §6.2). The range check is the
+-- generated constant-time reduction; only the verdict is branched on.
+task kk_ec_scalar(c: int, buf: ByteBuffer, from: int) -> List<int> {
+    pilot nb = kk_ec_bytes(c)
+    pilot none: List<int> = []
+    if from < 0 or from + nb > buf.length() { give back none }
+    pilot t = kk_zeros(kk_ec_limbs(c))
+    pilot below = kk_ec_nfrombytes(c, t, 0, buf, from)
+    kk_wipe_list(t)
+    pilot k = kk_zeros(nb)
+    pilot mut acc = 0
+    pilot mut i = 0
+    repeat while i < nb {
+        k[i] = buf.byte_at(from + i)
+        acc = acc | k[i]
+        i += 1
+    }
+    if not below or acc == 0 {
+        kk_wipe_list(k)
+        give back none
+    }
+    give back k
+}
+
+-- Append the public key [d]G (uncompressed SEC1) for the scalar bytes d.
+task kk_ec_public_point(c: int, out: ByteBuffer, d: List<int>) -> bool {
+    pilot s = kk_ec_point(c)
+    pilot g = kk_zeros(s)
+    kk_ec_base(c, g, 0)
+    kk_ec_scalarmult(c, g, 0, g, 0, d)
+    pilot fine = kk_ec_encode(c, out, g, 0)
+    kk_wipe_list(g)
+    give back fine
+}
