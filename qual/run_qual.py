@@ -347,6 +347,7 @@ RELEASE_CALL = re.compile(r"^\s*[0-9a-f]+:\s+(call|jmp)\s+[0-9a-f]+\s+<freak_v3_
 HANDLE_TEST = re.compile(r"^\s*[0-9a-f]+:\s+test\s+(%\w+),\1\s*$")
 EPILOGUE = re.compile(r"^\s*[0-9a-f]+:\s+(pop\s+%\w+|add\s+\$0x[0-9a-f]+,%rsp)\s*$")
 RELEASE_WINDOW = 10
+SCHEDULED_LOADS = 2
 HANDLE_LOAD = re.compile(r"^\s*[0-9a-f]+:\s+mov\s+[^,]+,(%\w+)\s*$")
 LEGACY_REGS = {name: base for base, names in {
     "a": ("rax", "eax", "ax", "al", "ah"), "b": ("rbx", "ebx", "bx", "bl", "bh"),
@@ -386,14 +387,21 @@ def is_handle_release_edge(body, by_address, index, target):
     """A je/jne right after `test %R,%R` whose release side passes exactly %R
     to the array release (releases_handle) and whose other side doesn't
     release within the window."""
-    m = HANDLE_TEST.match(body[index - 1]) if index > 0 else None
-    if m is None and index > 1:
-        # The scheduler may put the next handle's load between the test and
-        # the jump: a plain `mov` (no flags) into another register.
-        load = HANDLE_LOAD.match(body[index - 1])
-        m = HANDLE_TEST.match(body[index - 2])
-        if load is None or (m is not None and reg_family(load.group(1)) == reg_family(m.group(1))):
-            m = None
+    # The scheduler may put up to SCHEDULED_LOADS plain `mov` loads (no
+    # flags) into other registers between the test and the jump.
+    m, loads = None, []
+    for back in range(1, SCHEDULED_LOADS + 2):
+        if index - back < 0:
+            break
+        m = HANDLE_TEST.match(body[index - back])
+        if m is not None:
+            break
+        load = HANDLE_LOAD.match(body[index - back])
+        if load is None:
+            break
+        loads.append(reg_family(load.group(1)))
+    if m is not None and reg_family(m.group(1)) in loads:
+        m = None
     if m is None or target not in by_address:
         return False
     jcc = X86_JCC.match(body[index]).group(1)
@@ -401,13 +409,32 @@ def is_handle_release_edge(body, by_address, index, target):
     release_side, skip_side = (fall, taken) if jcc == "je" else (taken, fall)
     if not releases_handle(body, release_side, m.group(1)):
         return False
+    if jcc == "je" and skips_one_release(body, release_side, skip_side, m.group(1)):
+        return True
     return skip_side_keeps_handle(body, skip_side, m.group(1))
+
+
+def skips_one_release(body, release_side, skip_side, reg):
+    """Mid-function release of a call argument (C backend): the jump lands
+    on the instruction right after `[mov %R,%rdi ;] call release`, so both
+    sides run the same code from there and differ only by that release."""
+    after = release_side + (0 if reg == "%rdi" else 1)
+    call = RELEASE_CALL.match(body[after]) if after < len(body) else None
+    if call is None or call.group(1) != "call" or skip_side != after + 1:
+        return False
+    # With the handle tested in %rdi itself, the joined code must not
+    # release %rdi again (it would release the tested handle on the skip side).
+    return reg != "%rdi" or skip_side >= len(body) or not RELEASE_CALL.match(body[skip_side])
 
 
 SKIP_LOAD_RDI = re.compile(r"^\s*[0-9a-f]+:\s+mov\s+(\S+),%rdi\s*$")
 SKIP_TEST = re.compile(r"^\s*[0-9a-f]+:\s+test\s+%\w+,%\w+\s*$")
 SKIP_JCC = re.compile(r"^\s*[0-9a-f]+:\s+j(e|ne)\s+[0-9a-f]+\b")
 RET = re.compile(r"^\s*[0-9a-f]+:\s+ret\b")
+# The return value computed between the last release and the epilogue: a
+# compare, a setcc or a move into %eax/%al (C backend, bool results).
+RETURN_VALUE = re.compile(r"^\s*[0-9a-f]+:\s+(cmp[a-z]?\s+\S+|set[a-z]+\s+%al|"
+                          r"movz[a-z]*\s+%al,%eax|mov[a-z]?\s+\S+,%(?:e|r)ax)\s*$")
 # A chain of exits for a few list parameters is longer than one exit.
 SKIP_WINDOW = 4 * RELEASE_WINDOW
 
@@ -432,7 +459,8 @@ def skip_side_keeps_handle(body, start, reg):
         if load:
             rdi_holds = load.group(1) == reg
             continue
-        if EPILOGUE.match(line) or SKIP_TEST.match(line) or SKIP_JCC.match(line):
+        if (EPILOGUE.match(line) or SKIP_TEST.match(line) or SKIP_JCC.match(line)
+                or RETURN_VALUE.match(line)):
             continue
         return False
     return False
@@ -474,6 +502,18 @@ def self_check_branch_classifier():
                  "je     12c", "mov    %rbx,%rdi", "add    $0x98,%rsp", "pop    %rbx", release,
                  "add    $0x98,%rsp", "pop    %rbx", "ret")
     assert classify_branches(sched) == ([], []), "a load between test and jump is allowed"
+    two = body("test   %r14,%r14", "mov    0x18(%rsp),%r13", "mov    0x20(%rsp),%rbp",
+               "je     118", "mov    %r14,%rdi", "call   9000 <freak_v3_array_release>",
+               "mov    %r15,%rdi")
+    assert classify_branches(two) == ([], []), "two loads between test and jump are allowed"
+    three = body("test   %r14,%r14", "mov    0x18(%rsp),%r13", "mov    0x20(%rsp),%rbp",
+                 "mov    0x28(%rsp),%rbx", "je     11c", "mov    %r14,%rdi",
+                 "call   9000 <freak_v3_array_release>", "mov    %r15,%rdi")
+    assert classify_branches(three)[1] == ["je"], "at most two scheduled loads"
+    clobber2 = body("test   %r14,%r14", "mov    0x18(%rsp),%r14d", "mov    0x20(%rsp),%rbp",
+                    "je     118", "mov    %r14,%rdi", "call   9000 <freak_v3_array_release>",
+                    "mov    %r15,%rdi")
+    assert classify_branches(clobber2)[1] == ["je"], "no scheduled load may replace the handle"
     clobber = body("test   %rdi,%rdi", "mov    0x330(%rsp),%rdi", "je     110",
                    "call   9000 <freak_v3_array_release>", "ret")
     assert classify_branches(clobber)[1] == ["je"], "the load must not replace the tested handle"
@@ -492,6 +532,28 @@ def self_check_branch_classifier():
     busy = body("test   %rbx,%rbx", "je     110", "mov    %rbx,%rdi", release,
                 "xor    %rax,%r12", "ret")
     assert classify_branches(busy)[1] == ["je"], "the skip side may only be an exit"
+    # A bool result computed on the skip side before the epilogue.
+    retval = body("test   %rbp,%rbp", "je     110", "mov    %rbp,%rdi",
+                  "call   9000 <freak_v3_array_release>", "cmpq   $0x10000000,0x78(%rsp)",
+                  "setae  %al", "add    $0xf8,%rsp", "pop    %rbp", "ret")
+    assert classify_branches(retval) == ([], []), "a return value may be computed on the skip side"
+    store = body("test   %rbp,%rbp", "je     110", "mov    %rbp,%rdi", release,
+                 "mov    %rax,0x8(%rsp)", "ret")
+    assert classify_branches(store)[1] == ["je"], "only %eax/%al results, no stores"
+    # A call argument released mid-function: the jump lands right after it.
+    mid = body("call   8000 <kk_p256_f_sq>", "test   %rbx,%rbx", "je     114",
+               "mov    %rbx,%rdi", "call   9000 <freak_v3_array_release>",
+               "test   %r12,%r12", "je     124", "mov    %r12,%rdi",
+               "call   9000 <freak_v3_array_release>", "mov    %r15,%rdi")
+    assert classify_branches(mid) == ([], []), "a skipped mid-function release must be exempt"
+    past = body("test   %rbx,%rbx", "je     114", "mov    %rbx,%rdi",
+                "call   9000 <freak_v3_array_release>", "xor    %rax,%r12", "mov    %r15,%rdi")
+    assert classify_branches(past)[1] == ["je"], "the jump must land right after the release"
+    tail = body("test   %rbx,%rbx", "je     110", "mov    %rbx,%rdi", release, "xor    %rax,%r12")
+    assert classify_branches(tail)[1] == ["je"], "a tail jump is not a skipped call"
+    mid_wrong = body("test   %rcx,%rcx", "je     110", "mov    %rbx,%rdi",
+                     "call   9000 <freak_v3_array_release>", "mov    %r15,%rdi")
+    assert classify_branches(mid_wrong)[1] == ["je"], "the skipped release must be the tested handle"
 
 
 def classify_branches(body):
