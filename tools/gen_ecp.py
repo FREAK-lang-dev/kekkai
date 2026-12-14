@@ -20,10 +20,11 @@ give the right answer for every pair of points, the point at infinity
 (0 : 1 : 0) and P + P and P + (-P) included, so a scalar multiplication
 built from them has no exceptional case to branch on.
 
-Each circuit is written once against a backend and runs twice: on
-Python integers that model V3.5 exactly (an int64 + - * overflow raises,
-like the V3.5 trap), checked against Python big integers; and to print
-FREAK.
+Each circuit is written once against a backend and runs three ways: on
+Python integers that model V3.5 (an int64 + - * overflow raises),
+checked against Python big integers; on ranges (Bound), which proves no
++ - * leaves int64 for any input, so the FREAK can use wrapping_* with
+no overflow branch; and to print FREAK.
 
     python3 -I tools/gen_ecp.py 256 > src/p256.fk
     python3 -I tools/gen_ecp.py 384 > src/p384.fk
@@ -130,6 +131,81 @@ class Eval:
         return c
 
 
+class Bound:
+    """Interval arithmetic over the same circuits: a value is (lo, hi), the
+    range it can take for every input in the ranges given. add / sub / mul
+    raise when a range leaves int64, so a pass proves that no input in
+    range makes an operation wrap: the generated wrapping_* never does.
+    & and ^ are bounded only where an operand is nonnegative or the -1 / 0
+    mask of the circuits; anything else is int64's full range, which then
+    fails the next + - *."""
+
+    FULL = (-I64, I64 - 1)
+
+    def __init__(self):
+        self.peak = 0
+
+    def line(self, text):
+        pass
+
+    @staticmethod
+    def iv(x):
+        return x if isinstance(x, tuple) else (int(x), int(x))
+
+    def _chk(self, lo, hi):
+        if not (-I64 <= lo and hi < I64):
+            raise OverflowError(f"range [{lo}, {hi}] leaves int64")
+        self.peak = max(self.peak, abs(lo), abs(hi))
+        return (lo, hi)
+
+    def let(self, name, v):
+        return v
+
+    def add(self, a, b):
+        (al, ah), (bl, bh) = self.iv(a), self.iv(b)
+        return self._chk(al + bl, ah + bh)
+
+    def sub(self, a, b):
+        (al, ah), (bl, bh) = self.iv(a), self.iv(b)
+        return self._chk(al - bh, ah - bl)
+
+    def mul(self, a, b):
+        (al, ah), (bl, bh) = self.iv(a), self.iv(b)
+        c = (al * bl, al * bh, ah * bl, ah * bh)
+        return self._chk(min(c), max(c))
+
+    def sar(self, a, n):
+        lo, hi = self.iv(a)
+        return (lo >> n, hi >> n)
+
+    def band(self, a, b):
+        (al, ah), (bl, bh) = self.iv(a), self.iv(b)
+        if al >= 0 and bl >= 0:
+            return (0, min(ah, bh))
+        if al >= 0 or bl >= 0:
+            return (0, ah if al >= 0 else bh)
+        if bl >= -1 and bh <= 0:             # x & mask, mask in {-1, 0}
+            return (min(0, al), max(0, ah))
+        if al >= -1 and ah <= 0:
+            return (min(0, bl), max(0, bh))
+        return self.FULL
+
+    def bxor(self, a, b):
+        (al, ah), (bl, bh) = self.iv(a), self.iv(b)
+        if al >= 0 and bl >= 0:
+            return (0, (1 << max(ah, bh).bit_length()) - 1)
+        return self.FULL
+
+    def const(self, c):
+        return c
+
+
+def receiver(a):
+    """a as the receiver of a method call: a bare literal gets parentheses."""
+    a = str(a)
+    return f"({a})" if a[0].isdigit() or a[0] == "-" else a
+
+
 class Emit:
     def __init__(self):
         self.lines = []
@@ -149,14 +225,19 @@ class Emit:
             self.line(f"pilot mut {name} = {v}")
         return name
 
+    # Limb arithmetic is printed as wrapping_* (Freak-lang #469): no
+    # overflow test and branch per operation, which made the inlined point
+    # formulas slow to compile and slow to run. They never wrap: Bound
+    # (below) proves every + - * of every circuit stays inside int64 for
+    # all canonical inputs, and Eval checks the same on the tested values.
     def add(self, a, b):
-        return f"({a} + {b})"
+        return f"{receiver(a)}.wrapping_add({b})"
 
     def sub(self, a, b):
-        return f"({a} - {b})"
+        return f"{receiver(a)}.wrapping_sub({b})"
 
     def mul(self, a, b):
-        return f"({a} * {b})"
+        return f"{receiver(a)}.wrapping_mul({b})"
 
     def sar(self, a, n):
         return f"({a} >> {n})"
@@ -701,12 +782,38 @@ def curve_test(rng, E, C):
     return n
 
 
+def bound_test(C):
+    """Bound passes over every circuit the generator prints, for all inputs
+    with limbs in [0, 2^28) (a superset of the canonical elements the
+    tasks take) and bytes in [0, 256): field and scalar mul / sq / add /
+    sub, frombytes, tolist, and the point formulas run whole (a product's
+    top limb may run past 2^28 into the next operation, and the pass
+    carries that range on). Returns (circuits, largest bound)."""
+    peak, n = 0, 0
+    for F in (C.F, C.N):
+        B = Bound()
+        x = [(0, MASK)] * F.L
+        mmul(B, F, x, x)
+        msq(B, F, x)
+        madd(B, F, x, x)
+        msub(B, F, x, x)
+        h = cond_sub(B, F, from_bytes_raw(B, F, [(0, 255)] * F.nbytes), "c")
+        mmul(B, F, h, const_limbs(F.r2, F.L))
+        to_bytes(B, F, mmul(B, F, x, const_limbs(1, F.L)))
+        peak, n = max(peak, B.peak), n + 6
+    B = Bound()
+    P = [[(0, MASK)] * C.F.L for _ in range(3)]
+    pt_add(LimbOps(B, C), P, P)
+    pt_double(LimbOps(B, C), P)
+    return n + 2, max(peak, B.peak)
+
+
 def self_test():
     if not __debug__:
         sys.exit("--self-test checks with assert: run it without python -O")
     rng = random.Random(186)
     E = Eval()
-    n = 0
+    n, nb, peak = 0, 0, 0
     for bits in (256, 384):
         C = Curve(bits)
         n += field_test(rng, E, C.F)
@@ -714,7 +821,10 @@ def self_test():
         n += chain_test(rng, E, C.F, "p")
         n += chain_test(rng, E, C.N, "n")
         n += curve_test(rng, E, C)
-    return f"P-256/P-384 model: {n} checks pass, largest intermediate 2^{E.peak.bit_length()}"
+        k, top = bound_test(C)
+        nb, peak = nb + k, max(peak, top)
+    return (f"P-256/P-384 model: {n} checks pass, largest intermediate 2^{E.peak.bit_length()}; "
+            f"bounds: {nb} circuits proved inside int64 for every input, largest bound 2^{peak.bit_length()}")
 
 
 # ------------------------------------------------------------- FREAK text
@@ -859,8 +969,10 @@ def generate(bits):
         "-- canonical (below the modulus, every limb in [0, 2^28)). Every",
         "-- operation reads its inputs into locals first, so the output may alias",
         "-- an input. Nothing branches, indexes or loops on a limb value; the",
-        "-- generator's model checks the int64 bounds and every operation and",
-        "-- formula against big integers (tools/gen_ecp.py --self-test).",
+        "-- generator proves every limb + - * stays inside int64 for all inputs",
+        "-- (so they are wrapping_*, without overflow branches) and checks every",
+        "-- operation and formula against big integers (tools/gen_ecp.py",
+        "-- --self-test).",
         "-- ===================================================================",
         "",
         "-- Limbs per element.",
