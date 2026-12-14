@@ -23,10 +23,11 @@
 --     signatures that sign nothing in particular.
 -- Signing and key generation use constant-time scalar multiplication
 -- (fixed 4-bit windows, table entries picked by masks); verification
--- handles only public data and uses the same routine.
+-- handles only public data and computes [S]B - [k]A in one variable-time
+-- pass (shared doublings, table entries read at the nibbles).
 -- ===================================================================
 
-use self::fe25519::{kk_fe_mul, kk_fe_sq, kk_fe_add, kk_fe_sub, kk_fe_neg, kk_fe_frombytes, kk_fe_tolist, kk_fe_copy, kk_fe_set, kk_fe_d, kk_fe_sqrtm1, kk_fe_base_x, kk_fe_base_y, kk_ge_add, kk_ge_double, kk_ge_scalarmult_table}
+use self::fe25519::{kk_fe_mul, kk_fe_sq, kk_fe_add, kk_fe_sub, kk_fe_neg, kk_fe_frombytes, kk_fe_tolist, kk_fe_copy, kk_fe_set, kk_fe_d, kk_fe_sqrtm1, kk_fe_base_x, kk_fe_base_y, kk_ge_add, kk_ge_double, kk_ge_scalarmult_table, kk_ge_double_scalarmult_vartime}
 use self::x25519::{kk_fe_invert, kk_fe_pow22523}
 use self::core::{kk_wipe_list, kk_wipe_bytes, kk_zeros, kk_same_buffer, kk_room_for}
 use self::sha2::{kk_sha2_init, kk_sha2_absorb, kk_sha2_absorb_range, kk_sha2_final}
@@ -149,6 +150,13 @@ task kk_ge_neg(r: List<int>, ro: int, p: List<int>, po: int) -> void {
 -- doublings and one addition of an entry picked with masks from all 16
 -- (kk_ge_scalarmult_table, generated, in locals).
 task kk_ge_scalarmult(r: List<int>, ro: int, p: List<int>, po: int, s: List<int>) -> void {
+    pilot table = kk_ge_table(p, po)
+    kk_ge_scalarmult_table(r, ro, table, s)
+    kk_wipe_list(table)
+}
+
+-- The 16 points 0p, 1p, .., 15p (40 entries each) for the window tables.
+task kk_ge_table(p: List<int>, po: int) -> List<int> {
     pilot table = kk_zeros(16 * KK_GE)
     kk_ge_identity(table, 0)
     pilot mut i = 1
@@ -156,8 +164,7 @@ task kk_ge_scalarmult(r: List<int>, ro: int, p: List<int>, po: int, s: List<int>
         kk_ge_add(table, i * KK_GE, table, (i - 1) * KK_GE, p, po)
         i += 1
     }
-    kk_ge_scalarmult_table(r, ro, table, s)
-    kk_wipe_list(table)
+    give back table
 }
 
 -- The 32-byte encoding of p (RFC 8032 §5.1.2): y, with the low bit of x
@@ -416,11 +423,13 @@ task kk_ed25519_verify(public: ByteBuffer, msg: ByteBuffer, sig: ByteBuffer) -> 
         sb[i] = sig.byte_at(32 + i)
         i += 1
     }
-    kk_ge_scalarmult(pts, KK_GE, pts, 0, k)
-    kk_ge_neg(pts, KK_GE, pts, KK_GE)
+    -- Everything here is public: one pass of shared doublings, entries
+    -- read straight at the nibbles.
+    kk_ge_neg(pts, KK_GE, pts, 0)
     kk_ge_base(pts, 2 * KK_GE)
-    kk_ge_scalarmult(pts, 2 * KK_GE, pts, 2 * KK_GE, sb)
-    kk_ge_add(pts, 0, pts, 2 * KK_GE, pts, KK_GE)
+    pilot ta = kk_ge_table(pts, KK_GE)
+    pilot tb = kk_ge_table(pts, 2 * KK_GE)
+    kk_ge_double_scalarmult_vartime(pts, 0, ta, k, tb, sb)
     pilot rr = ByteBuffer::with_capacity(32)
     kk_ge_encode(rr, pts, 0)
     i = 0
