@@ -2,7 +2,7 @@
 -- level and records the numbers next to the qualification report).
 -- Prints "bench <name> <iterations> <total ns>" lines; the runner turns
 -- them into per-operation figures. Inputs are fixed so runs compare.
-use self::core::{kk_secret_buffer, kk_wipe_bytes}
+use self::core::{kk_secret_buffer, kk_wipe_bytes, kk_unhex}
 use self::hash::{kk_sha3_256, kk_shake128}
 use self::sha2::{kk_sha256, kk_sha512}
 use self::hmac::{kk_hmac_sha256}
@@ -14,6 +14,9 @@ use self::gcm::{kk_aes_gcm_seal, kk_aes_gcm_open}
 use self::mlkem::{kk_mlkem_keygen_derand, kk_mlkem_encaps_derand, kk_mlkem_decaps, kk_mlkem_dk_bytes}
 use self::x25519::{kk_x25519, kk_x25519_public}
 use self::ed25519::{kk_ed25519_public, kk_ed25519_sign, kk_ed25519_verify}
+use self::ecdh::{kk_ec_public, kk_ecdh}
+use self::ecdsa::{kk_ecdsa_sign, kk_ecdsa_verify}
+use self::rsa::{kk_rsa_pss_verify}
 
 task filled(n: int, seed: int) -> ByteBuffer {
     pilot b = ByteBuffer::with_capacity(n + 1)
@@ -235,9 +238,100 @@ task bench_curves(iterations: int) -> void {
     sig.release()
 }
 
+-- P-256 / P-384: a public key, an ECDH shared secret, an ECDSA signature
+-- (SHA-256 / SHA-384, DER) and its verification over a 64-byte message.
+task bench_nist(c: int, iterations: int) -> void {
+    pilot nb = c / 8
+    pilot h = c
+    pilot k = filled(nb, 11)
+    pilot msg = filled(64, 13)
+    pilot peer = ByteBuffer::new()
+    pilot pk_seed = filled(nb, 12)
+    kk_ec_public(c, pk_seed, peer)
+    pilot name = "p" + c.to_word()
+    pilot mut t = time::monotonic_ns()
+    repeat iterations times {
+        pilot out = ByteBuffer::new()
+        kk_ec_public(c, k, out)
+        out.release()
+    }
+    report(name + "/public", iterations, t)
+    t = time::monotonic_ns()
+    repeat iterations times {
+        pilot out = kk_secret_buffer(nb)
+        kk_ecdh(c, k, peer, out)
+        kk_wipe_bytes(out)
+    }
+    report(name + "/ecdh", iterations, t)
+    t = time::monotonic_ns()
+    repeat iterations times {
+        pilot sig = ByteBuffer::new()
+        kk_ecdsa_sign(c, h, k, msg, sig)
+        sig.release()
+    }
+    report(name + "/sign", iterations, t)
+    pilot pk = ByteBuffer::new()
+    kk_ec_public(c, k, pk)
+    pilot sig = ByteBuffer::new()
+    kk_ecdsa_sign(c, h, k, msg, sig)
+    t = time::monotonic_ns()
+    repeat iterations times {
+        kk_ecdsa_verify(c, h, pk, msg, sig)
+    }
+    report(name + "/verify", iterations, t)
+    k.release()
+    msg.release()
+    peer.release()
+    pk_seed.release()
+    pk.release()
+    sig.release()
+}
+
+-- RSA-2048 PSS verification (SHA-256, MGF1-SHA-256, 32-byte salt, e =
+-- 65537) of the first such valid Wycheproof case (empty message).
+task bench_rsa(iterations: int) -> void {
+    pilot n = ByteBuffer::new()
+    pilot e = ByteBuffer::new()
+    pilot sig = ByteBuffer::new()
+    pilot msg = ByteBuffer::new()
+    kk_unhex("00a2b451a07d0aa5f96e455671513550514a8a5b462ebef717094fa1fee82224" +
+        "e637f9746d3f7cafd31878d80325b6ef5a1700f65903b469429e89d6eac88450" +
+        "97b5ab393189db92512ed8a7711a1253facd20f79c15e8247f3d3e42e46e48c9" +
+        "8e254a2fe9765313a03eff8f17e1a029397a1fa26a8dce26f490ed81299615d9" +
+        "814c22da610428e09c7d9658594266f5c021d0fceca08d945a12be82de4d1ece" +
+        "6b4c03145b5d3495d4ed5411eb878daf05fd7afc3e09ada0f1126422f590975a" +
+        "1969816f48698bcbba1b4d9cae79d460d8f9f85e7975005d9bc22c4e5ac0f7c1" +
+        "a45d12569a62807d3b9a02e5a530e773066f453d1f5b4c2e9cf7820283f742b9" +
+        "d5", n)
+    kk_unhex("010001", e)
+    kk_unhex("4f01e0c12b08625ecac89a69231906edf826380f37c959a96690d046316d68ff" +
+        "ce9d5c471694fcebfc6b45534864689256e4fc81c78e583f675d0c94b4496474" +
+        "51e81beff01a11a516d5e5ce3f1a910437cb8a3a5096b19fb15f4524a35b23d8" +
+        "9cdba12cf5b71aac1047b28c562df7c5542c34ce23a182cf7e0e231934b17294" +
+        "799d44877a1d68ef1b8f073619b7618e6b7c22db20030d98cf591ffc3d4da5f5" +
+        "8613ecd5ecfc3b40a1d02f40891ca43695cd4c088b05a8054c89c595a47e2748" +
+        "16f35384226f74459ee63e25a1bfc03c360490552ec38343f8ace502f065303b" +
+        "00bc0ec320711b211fde92e57feb9013c3609342495ec0d7cabdec21e54acc38", sig)
+    pilot t = time::monotonic_ns()
+    repeat iterations times {
+        kk_rsa_pss_verify(256, n, e, msg, sig)
+    }
+    report("rsa2048/pss_verify", iterations, t)
+    n.release()
+    e.release()
+    sig.release()
+    msg.release()
+}
+
 task main() {
     if process::env("KK_BENCH_ONLY") == "curves" {
         bench_curves(200)
+        give back
+    }
+    if process::env("KK_BENCH_ONLY") == "nist" {
+        bench_nist(256, 50)
+        bench_nist(384, 50)
+        bench_rsa(50)
         give back
     }
     bench_hash()
@@ -246,4 +340,7 @@ task main() {
     bench_mlkem(768, 200)
     bench_mlkem(1024, 200)
     bench_curves(200)
+    bench_nist(256, 50)
+    bench_nist(384, 50)
+    bench_rsa(50)
 }
