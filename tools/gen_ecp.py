@@ -24,7 +24,9 @@ Each circuit is written once against a backend and runs three ways: on
 Python integers that model V3.5 (an int64 + - * overflow raises),
 checked against Python big integers; on ranges (Bound), which proves no
 + - * leaves int64 for any input, so the FREAK can use wrapping_* with
-no overflow branch; and to print FREAK.
+no overflow branch; and to print FREAK. The point formulas are printed
+whole, every field operation inlined on locals, so a point add or double
+reads its inputs from the list once and writes the result once.
 
     python3 -I tools/gen_ecp.py 256 > src/p256.fk
     python3 -I tools/gen_ecp.py 384 > src/p384.fk
@@ -482,39 +484,6 @@ class LimbOps:
         return into(self.B, self.F, pre, msub(self.B, self.F, f, g))
 
 
-class CallOps:
-    """The same formulas as FREAK calls on field elements in lists: an
-    element is (list, offset); destinations are slots of the scratch list
-    w (b sits in a slot of its own)."""
-
-    SLOTS = ["t0_", "t1_", "t2_", "t3_", "t4_", "x3_", "y3_", "z3_", "b"]
-
-    def __init__(self, pre, F):
-        self.pre, self.F, self.lines = pre, F, []
-        self.b = self.slot("b")
-
-    def slot(self, name):
-        return ("w", str(self.F.L * self.SLOTS.index(name)))
-
-    def call(self, op, pre, *args):
-        d = self.slot(pre)
-        flat = ", ".join(f"{l}, {o}" for l, o in (d,) + args)
-        self.lines.append(f"    {self.pre}_f_{op}({flat})")
-        return d
-
-    def mul(self, pre, f, g):
-        return self.call("mul", pre, f, g)
-
-    def sq(self, pre, f):
-        return self.call("sq", pre, f)
-
-    def add(self, pre, f, g):
-        return self.call("add", pre, f, g)
-
-    def sub(self, pre, f, g):
-        return self.call("sub", pre, f, g)
-
-
 def pt_add(O, p, q):
     """Renes-Costello-Batina 2016 Algorithm 4: complete addition for
     a = -3. p, q, result: (X, Y, Z)."""
@@ -786,9 +755,9 @@ def bound_test(C):
     """Bound passes over every circuit the generator prints, for all inputs
     with limbs in [0, 2^28) (a superset of the canonical elements the
     tasks take) and bytes in [0, 256): field and scalar mul / sq / add /
-    sub, frombytes, tolist, and the point formulas run whole (a product's
-    top limb may run past 2^28 into the next operation, and the pass
-    carries that range on). Returns (circuits, largest bound)."""
+    sub, frombytes, tolist, and the point formulas whole, as inlined (a
+    product's top limb may run past 2^28 into the next operation, and the
+    pass carries that range on). Returns (circuits, largest bound)."""
     peak, n = 0, 0
     for F in (C.F, C.N):
         B = Bound()
@@ -918,33 +887,32 @@ def wipe(name, n):
 
 
 def gen_points(pre, C):
+    """Point add / double generated whole: inputs read into locals, every
+    field operation inlined on locals (the formulas' b as constant limbs),
+    the result stored at the end. No list traffic in between, and r may
+    alias p or q."""
     F = C.F
     L = F.L
     out = []
-    size = L * len(CallOps.SLOTS)
 
-    def emit(name, sig, doc, fn, args):
-        O = CallOps(pre, F)
-        body = [f"    pilot w = List::filled(0, {size})",
-                f"    {pre}_f_b(w, {O.b[1]})"]
-        res = fn(O, *args)
-        body += O.lines
-        for c, (l, o) in enumerate(res):
-            body.append(f"    {pre}_f_copy(r, ro + {L * c}, {l}, {o})")
-        body += wipe("w", size)
-        return task(sig, doc, body)
+    def emit(sig, doc, fn, names):
+        B = Emit()
+        pts = []
+        for lst, off, tag in names:
+            pts.append([load(B, F, lst, f"{off} + {L * c}", f"{tag}{'xyz'[c]}") for c in range(3)])
+        res = fn(LimbOps(B, C), *pts)
+        for c, h in enumerate(res):
+            store(B, F, h, "r", f"ro + {L * c}")
+        return task(sig, doc, B.lines)
 
-    pt = lambda lst, off: [(lst, f"{off} + {L * c}") for c in range(3)]
-    out.append(emit("add",
-                    f"{pre}_add(r: List<int>, ro: int, p: List<int>, po: int, q: List<int>, qo: int) -> void",
+    out.append(emit(f"{pre}_add(r: List<int>, ro: int, p: List<int>, po: int, q: List<int>, qo: int) -> void",
                     f"-- r = p + q on projective points of {3 * L} limbs (X, Y, Z in Montgomery\n"
                     "-- form): Renes-Costello-Batina Algorithm 4, complete for every pair of\n"
                     "-- points (infinity, p = q and p = -q included); r may alias p or q.",
-                    pt_add, (pt("p", "po"), pt("q", "qo"))))
-    out.append(emit("double",
-                    f"{pre}_double(r: List<int>, ro: int, p: List<int>, po: int) -> void",
+                    pt_add, (("p", "po", "p"), ("q", "qo", "q"))))
+    out.append(emit(f"{pre}_double(r: List<int>, ro: int, p: List<int>, po: int) -> void",
                     "-- r = 2p: Renes-Costello-Batina Algorithm 6 (complete); r may alias p.",
-                    pt_double, (pt("p", "po"),)))
+                    pt_double, (("p", "po", "p"),)))
     return out
 
 
