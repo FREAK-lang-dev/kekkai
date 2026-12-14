@@ -93,6 +93,8 @@ task refusals() -> void {
     test_assert("negative salt refused", not kk_rsa_pss_verify_params(h, mgf, 0 - 1, n, e, m, sig))
     test_assert("even modulus refused", not kk_rsa_pss_verify_params(h, mgf, slen, flip(n, n.length() - 1, 1), e, m, sig))
     test_assert("e = 1 refused", not kk_rsa_pss_verify_params(h, mgf, slen, n, unhex("01"), m, sig))
+    test_assert("salt longer than the encoding refused", not kk_rsa_pss_verify_params(h, mgf, n.length() - h / 8 - 1, n, e, m, sig))
+    test_assert("largest int salt length refused", not kk_rsa_pss_verify_params(h, mgf, 9223372036854775807, n, e, m, sig))
     test_assert("even e refused", not kk_rsa_pss_verify_params(h, mgf, slen, n, unhex("010000"), m, sig))
     test_assert("e = n refused", not kk_rsa_pss_verify_params(h, mgf, slen, n, n, m, sig))
     test_assert("signature = n refused", not kk_rsa_pss_verify_params(h, mgf, slen, n, e, m, n))
