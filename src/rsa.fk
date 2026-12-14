@@ -305,7 +305,9 @@ task kk_rsa_mgf1_xor(h: int, seed: List<int>, from: int, count: int, db: List<in
 task kk_rsa_emsa_pss_verify(h: int, mgf: int, slen: int, mhash: ByteBuffer, em: List<int>, embits: int) -> bool {
     pilot hb = h / 8
     pilot emlen = em.length()
-    if emlen < hb + slen + 2 { give back false }                   -- 3
+    -- 3 (emLen >= hLen + sLen + 2), compared without adding sLen: a
+    -- caller's sLen may be any int and the sum would overflow.
+    if emlen < hb + 2 or slen > emlen - hb - 2 { give back false }
     if em[emlen - 1] != 0xbc { give back false }                   -- 4
     pilot dblen = emlen - hb - 1
     pilot zbits = 8 * emlen - embits
