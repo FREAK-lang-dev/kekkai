@@ -8,7 +8,7 @@
   circuit on a model of V3.5 integers (largest intermediate 2^60) against
   Python big integers first, with the curve constants, field operations,
   inversion and square-root chains and the complete Renes-Costello-Batina
-  point formulas (a = -3) checked against affine arithmetic (92,480
+  point formulas (a = -3) checked against affine arithmetic (92,522
   checks). Scratch lists are wiped with straight-line stores.
 - `ecp`: SEC1 point decoding (uncompressed and compressed) with full
   public-key validation (SP 800-56A §5.6.2.3.3: coordinates below p, on
