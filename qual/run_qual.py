@@ -337,6 +337,21 @@ HANDLE_TEST = re.compile(r"^\s*[0-9a-f]+:\s+test\s+(%\w+),\1\s*$")
 EPILOGUE = re.compile(r"^\s*[0-9a-f]+:\s+(pop\s+%\w+|add\s+\$0x[0-9a-f]+,%rsp)\s*$")
 RELEASE_WINDOW = 10
 HANDLE_LOAD = re.compile(r"^\s*[0-9a-f]+:\s+mov\s+[^,]+,(%\w+)\s*$")
+LEGACY_REGS = {name: base for base, names in {
+    "a": ("rax", "eax", "ax", "al", "ah"), "b": ("rbx", "ebx", "bx", "bl", "bh"),
+    "c": ("rcx", "ecx", "cx", "cl", "ch"), "d": ("rdx", "edx", "dx", "dl", "dh"),
+    "si": ("rsi", "esi", "si", "sil"), "di": ("rdi", "edi", "di", "dil"),
+    "bp": ("rbp", "ebp", "bp", "bpl"), "sp": ("rsp", "esp", "sp", "spl"),
+}.items() for name in names}
+
+
+def reg_family(reg):
+    """The 64-bit register a register name writes (%edi, %dil -> di;
+    %r12d -> r12): a write to any alias changes the tested handle."""
+    name = reg.lstrip("%")
+    if name in LEGACY_REGS:
+        return LEGACY_REGS[name]
+    return re.sub(r"^(r(?:[89]|1[0-5]))[dwb]?$", r"\1", name)
 
 
 def releases_handle(body, start, reg):
@@ -366,7 +381,7 @@ def is_handle_release_edge(body, by_address, index, target):
         # the jump: a plain `mov` (no flags) into another register.
         load = HANDLE_LOAD.match(body[index - 1])
         m = HANDLE_TEST.match(body[index - 2])
-        if load is None or (m is not None and load.group(1) == m.group(1)):
+        if load is None or (m is not None and reg_family(load.group(1)) == reg_family(m.group(1))):
             m = None
     if m is None or target not in by_address:
         return False
@@ -451,6 +466,13 @@ def self_check_branch_classifier():
     clobber = body("test   %rdi,%rdi", "mov    0x330(%rsp),%rdi", "je     110",
                    "call   9000 <freak_v3_array_release>", "ret")
     assert classify_branches(clobber)[1] == ["je"], "the load must not replace the tested handle"
+    # CodeRabbit's counterexample: a write to %edi is a write to %rdi.
+    alias = body("test   %rdi,%rdi", "mov    $0x1,%edi", "je     110",
+                 "call   9000 <freak_v3_array_release>", "ret")
+    assert classify_branches(alias)[1] == ["je"], "a partial-register write replaces the handle"
+    alias12 = body("test   %r12,%r12", "mov    0x8(%rsp),%r12d", "je     118", "mov    %r12,%rdi",
+                   "add    $0x18,%rsp", release, "ret")
+    assert classify_branches(alias12)[1] == ["je"], "%r12d is %r12"
     # The skip side reaches a release of the tested handle (%rdi kept).
     keep = body("mov    0x28(%rsp),%rdi", "test   %rdi,%rdi", "je     110",
                 "call   9000 <freak_v3_array_release>", "call   9000 <freak_v3_array_release>", "ret")
