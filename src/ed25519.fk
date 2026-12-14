@@ -10,7 +10,9 @@
 -- answers false (and appends nothing) for a bad argument: a key or
 -- signature of the wrong length, a buffer whose status isn't 0, an output
 -- that aliases an input, or a seed output that would have to grow.
--- Inputs keep their read positions.
+-- Hashed inputs (seed, message, public key, signature) are hashed whole,
+-- whatever their read position, and are left at read position 0, like
+-- every other Kekkai input that goes through a hash.
 --
 -- Verification (RFC 8032 §5.1.7) is the cofactorless equation
 -- [S]B = R + [k]A, checked by encoding [S]B - [k]A and comparing it with
@@ -305,6 +307,7 @@ task kk_ed25519_public(seed: ByteBuffer, out: ByteBuffer) -> bool {
     o.reserve(o.length() + 32)
     kk_ed_base_encode(o, s)
     kk_wipe_bytes(h)
+    h.release()
     kk_wipe_list(s)
     give back o.status() == 0
 }
@@ -327,6 +330,7 @@ task kk_ed25519_keypair(seed_out: ByteBuffer, public_out: ByteBuffer) -> bool {
         fine = so.status() == 0
     }
     kk_wipe_bytes(seed)
+    seed.release()
     give back fine
 }
 
@@ -384,6 +388,8 @@ task kk_ed25519_sign(seed: ByteBuffer, msg: ByteBuffer, sig_out: ByteBuffer) -> 
     for each b in sig_s { o.write_byte(b) }
     kk_wipe_bytes(h)
     kk_wipe_bytes(rd)
+    h.release()
+    rd.release()
     kk_wipe_list(s)
     kk_wipe_list(r)
     kk_wipe_list(k)

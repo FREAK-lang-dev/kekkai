@@ -13,9 +13,11 @@
 --
 -- Every call answers false (and appends nothing) for a bad argument: an
 -- input that isn't exactly 32 bytes, a buffer whose status isn't 0, an
--- output that aliases an input or would have to grow (it holds a secret:
--- a move would leave the old storage unwiped). Inputs keep their read
--- positions.
+-- output that aliases an input, or an output for a secret (the shared
+-- secret, the private key) that would have to grow: a move would leave
+-- the old storage unwiped, so give secrets an empty buffer with room
+-- (kk_secret_buffer). Public keys may go into any buffer, growing it.
+-- Inputs keep their read positions (they are read with byte_at).
 --
 -- The Montgomery ladder (generated into kekkai::fe25519, state in
 -- locals) runs 255 steps for every scalar; the swap is a mask and the
@@ -178,6 +180,7 @@ task kk_x25519_keypair(secret_out: ByteBuffer, public_out: ByteBuffer) -> bool {
         fine = so.status() == 0 and kk_x25519_public(s, public_out)
     }
     kk_wipe_bytes(s)
+    s.release()
     give back fine
 }
 
