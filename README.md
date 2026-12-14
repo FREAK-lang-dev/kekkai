@@ -174,8 +174,10 @@ peer key, RFC 7748 §6.1); feed it to HKDF, never use it as a key directly.
 For signatures, `kk_ed25519_keypair(seed_out, public_out)`,
 `kk_ed25519_sign(seed, msg, sig_out)` and `kk_ed25519_verify(public, msg,
 sig)`; verification is strict (cofactorless, S below L, canonical
-encodings, small-order public keys refused), so it may refuse signatures
-that looser libraries accept, never the other way round.
+encodings, small-order public keys refused). Ed25519 libraries differ on
+these edge cases in both directions: Kekkai refuses small-order keys that
+OpenSSL accepts, and accepts mixed-order keys that PyCryptodome refuses
+(details in the latest evidence record).
 
 For passwords, `kk_argon2id(password, salt, secret, ad, t, m_kib, lanes, n,
 out)`; RFC 9106 §4 suggests t = 3, 64 MiB, 4 lanes when memory is tight
