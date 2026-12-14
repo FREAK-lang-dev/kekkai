@@ -17,28 +17,16 @@
 -- a move would leave the old storage unwiped). Inputs keep their read
 -- positions.
 --
--- The Montgomery ladder runs 255 steps for every scalar; the swap is a
--- mask, the field arithmetic is kekkai::fe25519 (straight-line, no
--- data-dependent branch or index). The final zero check looks at the
--- result as a whole, after the secret part is done.
+-- The Montgomery ladder (generated into kekkai::fe25519, state in
+-- locals) runs 255 steps for every scalar; the swap is a mask and the
+-- field arithmetic is straight-line, with no data-dependent branch or
+-- index. The final zero check looks at the result as a whole, after
+-- the secret part is done.
 -- ===================================================================
 
-use self::fe25519::{kk_fe_mul, kk_fe_sq, kk_fe_add, kk_fe_sub, kk_fe_mul_small, kk_fe_frombytes, kk_fe_tolist, kk_fe_cswap, kk_fe_copy, kk_fe_set}
+use self::fe25519::{kk_fe_mul, kk_fe_sq, kk_fe_sq_n, kk_fe_frombytes, kk_fe_tolist, kk_x25519_ladder}
 use self::core::{kk_wipe_list, kk_wipe_bytes, kk_zeros, kk_same_buffer, kk_room_for, kk_ct_nonzero_mask}
 use self::random::{kk_random_fill}
-
--- (A - 2) / 4 for curve25519's A = 486662 (RFC 7748 §5).
-pilot KK_X25519_A24 = 121665
-
--- r = a^(2^n) for n >= 1 (r may be a).
-task kk_fe_sq_n(r: List<int>, ro: int, a: List<int>, ao: int, n: int) -> void {
-    kk_fe_sq(r, ro, a, ao)
-    pilot mut i = 1
-    repeat while i < n {
-        kk_fe_sq(r, ro, r, ro)
-        i += 1
-    }
-}
 
 -- r = a^(p - 2) = 1/a (0 for a = 0), by the ref10 addition chain:
 -- 254 squarings, 11 multiplications, the same for every a.
@@ -98,61 +86,13 @@ task kk_fe_pow22523(r: List<int>, ro: int, a: List<int>, ao: int) -> void {
     kk_wipe_list(t)
 }
 
--- The ladder workspace: one field element every 10 entries.
+-- The ladder workspace (kekkai::fe25519 kk_x25519_ladder): u in, then
+-- x2 / z2 out, and room for 1/z2.
 pilot KK_XW_X1 = 0
 pilot KK_XW_X2 = 10
 pilot KK_XW_Z2 = 20
-pilot KK_XW_X3 = 30
-pilot KK_XW_Z3 = 40
-pilot KK_XW_A = 50
-pilot KK_XW_AA = 60
-pilot KK_XW_B = 70
-pilot KK_XW_BB = 80
-pilot KK_XW_E = 90
-pilot KK_XW_C = 100
-pilot KK_XW_D = 110
-pilot KK_XW_DA = 120
-pilot KK_XW_CB = 130
-pilot KK_XW_SIZE = 140
-
--- The RFC 7748 §5 ladder: k (32 clamped scalar bytes, a list) times the
--- u held in w[KK_XW_X1]; leaves x2 / z2 in w. 255 steps whatever k is.
-task kk_x25519_ladder(w: List<int>, k: List<int>) -> void {
-    kk_fe_set(w, KK_XW_X2, 1)
-    kk_fe_set(w, KK_XW_Z2, 0)
-    kk_fe_copy(w, KK_XW_X3, w, KK_XW_X1)
-    kk_fe_set(w, KK_XW_Z3, 1)
-    pilot mut swap = 0
-    pilot mut t = 254
-    repeat while t >= 0 {
-        pilot kt = (k[t >> 3] >> (t & 7)) & 1
-        swap = swap ^ kt
-        kk_fe_cswap(w, KK_XW_X2, w, KK_XW_X3, 0 - swap)
-        kk_fe_cswap(w, KK_XW_Z2, w, KK_XW_Z3, 0 - swap)
-        swap = kt
-        kk_fe_add(w, KK_XW_A, w, KK_XW_X2, w, KK_XW_Z2)
-        kk_fe_sq(w, KK_XW_AA, w, KK_XW_A)
-        kk_fe_sub(w, KK_XW_B, w, KK_XW_X2, w, KK_XW_Z2)
-        kk_fe_sq(w, KK_XW_BB, w, KK_XW_B)
-        kk_fe_sub(w, KK_XW_E, w, KK_XW_AA, w, KK_XW_BB)
-        kk_fe_add(w, KK_XW_C, w, KK_XW_X3, w, KK_XW_Z3)
-        kk_fe_sub(w, KK_XW_D, w, KK_XW_X3, w, KK_XW_Z3)
-        kk_fe_mul(w, KK_XW_DA, w, KK_XW_D, w, KK_XW_A)
-        kk_fe_mul(w, KK_XW_CB, w, KK_XW_C, w, KK_XW_B)
-        kk_fe_add(w, KK_XW_X3, w, KK_XW_DA, w, KK_XW_CB)
-        kk_fe_sq(w, KK_XW_X3, w, KK_XW_X3)
-        kk_fe_sub(w, KK_XW_Z3, w, KK_XW_DA, w, KK_XW_CB)
-        kk_fe_sq(w, KK_XW_Z3, w, KK_XW_Z3)
-        kk_fe_mul(w, KK_XW_Z3, w, KK_XW_X1, w, KK_XW_Z3)
-        kk_fe_mul(w, KK_XW_X2, w, KK_XW_AA, w, KK_XW_BB)
-        kk_fe_mul_small(w, KK_XW_Z2, w, KK_XW_E, KK_X25519_A24)
-        kk_fe_add(w, KK_XW_Z2, w, KK_XW_AA, w, KK_XW_Z2)
-        kk_fe_mul(w, KK_XW_Z2, w, KK_XW_E, w, KK_XW_Z2)
-        t -= 1
-    }
-    kk_fe_cswap(w, KK_XW_X2, w, KK_XW_X3, 0 - swap)
-    kk_fe_cswap(w, KK_XW_Z2, w, KK_XW_Z3, 0 - swap)
-}
+pilot KK_XW_Z3 = 30
+pilot KK_XW_SIZE = 40
 
 -- The 32 bytes of a buffer that holds exactly 32, clamped as an X25519
 -- scalar (RFC 7748 §5 decodeScalar25519); empty for any other buffer.
