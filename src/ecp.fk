@@ -210,6 +210,41 @@ task kk_ec_scalarmult(c: int, r: List<int>, ro: int, p: List<int>, po: int, k: L
     kk_wipe_list(acc)
 }
 
+-- r = [k1]p + [k2]q (Straus / Shamir): both tables, one run of
+-- doublings, two table additions per window: about half the doublings
+-- of two kk_ec_scalarmult calls. Constant time in k1 and k2 like
+-- kk_ec_scalarmult. r may alias p or q.
+task kk_ec_scalarmult2(c: int, r: List<int>, ro: int, p: List<int>, po: int, k1: List<int>, q: List<int>, qo: int, k2: List<int>) -> void {
+    pilot s = kk_ec_point(c)
+    pilot tab = kk_zeros(16 * s)
+    kk_ec_table(c, tab, p, po)
+    pilot tab2 = kk_zeros(16 * s)
+    kk_ec_table(c, tab2, q, qo)
+    pilot acc = kk_zeros(2 * s)
+    kk_ec_identity(c, acc, 0)
+    pilot nb = kk_ec_bytes(c)
+    pilot mut w = 0
+    repeat while w < 2 * nb {
+        kk_ec_double(c, acc, 0, acc, 0)
+        kk_ec_double(c, acc, 0, acc, 0)
+        kk_ec_double(c, acc, 0, acc, 0)
+        kk_ec_double(c, acc, 0, acc, 0)
+        kk_ec_select(c, acc, s, tab, kk_ec_window(k1, w))
+        kk_ec_add(c, acc, 0, acc, 0, acc, s)
+        kk_ec_select(c, acc, s, tab2, kk_ec_window(k2, w))
+        kk_ec_add(c, acc, 0, acc, 0, acc, s)
+        w += 1
+    }
+    pilot mut i = 0
+    repeat while i < s {
+        r[ro + i] = acc[i]
+        i += 1
+    }
+    kk_wipe_list(tab)
+    kk_wipe_list(tab2)
+    kk_wipe_list(acc)
+}
+
 -- True when the field element at a is zero (constant time).
 task kk_ec_fzero(c: int, a: List<int>, ao: int) -> bool {
     pilot l = kk_ec_limbs(c)

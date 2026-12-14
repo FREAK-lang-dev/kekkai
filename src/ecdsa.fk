@@ -36,7 +36,7 @@
 use self::core::{kk_wipe_list, kk_wipe_bytes, kk_zeros, kk_same_buffer, kk_secret_buffer}
 use self::sha2::{kk_sha2}
 use self::hmac::{kk_hmac}
-use self::ecp::{kk_ec_ok, kk_ec_bytes, kk_ec_limbs, kk_ec_point, kk_ec_decode, kk_ec_scalar, kk_ec_scalarmult, kk_ec_affine, kk_ec_base, kk_ec_add, kk_ec_nmul, kk_ec_nadd, kk_ec_ninv, kk_ec_nfrombytes, kk_ec_ntolist}
+use self::ecp::{kk_ec_ok, kk_ec_bytes, kk_ec_limbs, kk_ec_point, kk_ec_decode, kk_ec_scalar, kk_ec_scalarmult, kk_ec_scalarmult2, kk_ec_affine, kk_ec_base, kk_ec_nmul, kk_ec_nadd, kk_ec_ninv, kk_ec_nfrombytes, kk_ec_ntolist}
 
 task kk_ecdsa_hash_ok(h: int) -> bool {
     give back h == 256 or h == 384 or h == 512
@@ -351,11 +351,9 @@ task kk_ecdsa_check(c: int, h: int, public: ByteBuffer, msg: ByteBuffer, rs: Lis
     pilot u2 = kk_zeros(nb)
     kk_ec_ntolist(c, u1, 0, t, l)
     kk_ec_ntolist(c, u2, 0, t, 2 * l)
-    -- X = [u1]G + [u2]Q.
+    -- X = [u1]G + [u2]Q, one joint run of doublings.
     kk_ec_base(c, q, 0)
-    kk_ec_scalarmult(c, q, 0, q, 0, u1)
-    kk_ec_scalarmult(c, q, s, q, s, u2)
-    kk_ec_add(c, q, 0, q, 0, q, s)
+    kk_ec_scalarmult2(c, q, 0, q, 0, u1, q, s, u2)
     pilot xb = kk_zeros(nb)
     pilot yb = kk_zeros(nb)
     if not kk_ec_affine(c, xb, yb, q, 0) { give back false }
