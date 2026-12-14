@@ -34,6 +34,7 @@ task wycheproof_checks(path: word) -> int {
     pilot body = fs::read(path)
     test_assert("vector file read: " + path, body.byte_length() > 0)
     pilot mut count = 0
+    pilot mut valid = 0
     pilot mut tampered = 0
     for each line in body.split("\n") {
         if line == "" { continue }
@@ -54,7 +55,7 @@ task wycheproof_checks(path: word) -> int {
                 test_assert("TLS parameters verify", kk_rsa_pss_verify(h, n, e, m, sig))
             }
             -- Every 64th valid case: one changed byte anywhere is refused.
-            if (count & 63) == 0 {
+            if (valid & 63) == 0 {
                 test_assert("changed signature refused", not kk_rsa_pss_verify_params(h, mgf, slen, n, e, m, flip(sig, sig.length() - 1 - (count % sig.length()), 1)))
                 test_assert("other salt length refused", not kk_rsa_pss_verify_params(h, mgf, slen + 1, n, e, m, sig))
                 if m.length() > 0 {
@@ -62,6 +63,7 @@ task wycheproof_checks(path: word) -> int {
                 }
                 tampered += 1
             }
+            valid += 1
         } else {
             test_assert("wycheproof invalid refused: " + f[8], not good)
         }
@@ -71,7 +73,7 @@ task wycheproof_checks(path: word) -> int {
         sig.release()
         count += 1
     }
-    test_assert("tampered cases ran", tampered * 64 >= count - 63)
+    test_assert("tampered cases ran", tampered * 64 >= valid and (valid == 0 or tampered > 0))
     give back count
 }
 
