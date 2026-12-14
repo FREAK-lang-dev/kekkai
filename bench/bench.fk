@@ -12,6 +12,8 @@ use self::argon2::{kk_argon2id}
 use self::aead::{kk_chacha20_poly1305_seal, kk_chacha20_poly1305_open}
 use self::gcm::{kk_aes_gcm_seal, kk_aes_gcm_open}
 use self::mlkem::{kk_mlkem_keygen_derand, kk_mlkem_encaps_derand, kk_mlkem_decaps, kk_mlkem_dk_bytes}
+use self::x25519::{kk_x25519, kk_x25519_public}
+use self::ed25519::{kk_ed25519_public, kk_ed25519_sign, kk_ed25519_verify}
 
 task filled(n: int, seed: int) -> ByteBuffer {
     pilot b = ByteBuffer::with_capacity(n + 1)
@@ -183,10 +185,65 @@ task bench_mlkem(level: int, iterations: int) -> void {
     m.release()
 }
 
+-- X25519 (one shared secret, one public key) and Ed25519 (public key,
+-- sign and verify a 64-byte message).
+task bench_curves(iterations: int) -> void {
+    pilot k = filled(32, 11)
+    pilot u = filled(32, 12)
+    pilot msg = filled(64, 13)
+    pilot mut t = time::monotonic_ns()
+    repeat iterations times {
+        pilot out = kk_secret_buffer(32)
+        kk_x25519(k, u, out)
+        kk_wipe_bytes(out)
+    }
+    report("x25519/shared", iterations, t)
+    t = time::monotonic_ns()
+    repeat iterations times {
+        pilot out = ByteBuffer::new()
+        kk_x25519_public(k, out)
+        out.release()
+    }
+    report("x25519/public", iterations, t)
+    t = time::monotonic_ns()
+    repeat iterations times {
+        pilot out = ByteBuffer::new()
+        kk_ed25519_public(k, out)
+        out.release()
+    }
+    report("ed25519/public", iterations, t)
+    pilot pk = ByteBuffer::new()
+    kk_ed25519_public(k, pk)
+    t = time::monotonic_ns()
+    repeat iterations times {
+        pilot sig = ByteBuffer::new()
+        kk_ed25519_sign(k, msg, sig)
+        sig.release()
+    }
+    report("ed25519/sign", iterations, t)
+    pilot sig = ByteBuffer::new()
+    kk_ed25519_sign(k, msg, sig)
+    t = time::monotonic_ns()
+    repeat iterations times {
+        kk_ed25519_verify(pk, msg, sig)
+    }
+    report("ed25519/verify", iterations, t)
+    k.release()
+    u.release()
+    msg.release()
+    pk.release()
+    sig.release()
+}
+
 task main() {
+    if process::env("KK_BENCH_ONLY") == "curves" {
+        bench_curves(200)
+        give back
+    }
     bench_hash()
     bench_mac()
     bench_mlkem(512, 200)
     bench_mlkem(768, 200)
     bench_mlkem(1024, 200)
+    bench_curves(200)
 }

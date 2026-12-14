@@ -39,12 +39,14 @@ needs a new run.
 | `test:aead` | RFC 8439 §2.4.2 and §2.5.2, keystream prefixes for every length 0..80, all 325 Wycheproof ChaCha20-Poly1305 cases (invalid ones refused with no plaintext written), every single-bit change of ciphertext, tag, aad, nonce and key refused, sealer nonces unique/counting/used-up/refused-seal-doesn't-spend, aliasing and no-room refusals | `tests/aead_test.fk` |
 | `test:gcm` | FIPS 197 C.1-C.3 and all 2138 ACVP AES-ECB cases through the CTR core, GCM test cases 1-2 and PyCryptodome known answers for AES-192/256, all 30 ACVP and 197 Wycheproof AES-GCM cases with 96-bit nonces (invalid ones refused with no plaintext written), every single-bit change of ciphertext, tag, aad, nonce and key refused, sealer nonces for every key size, key/nonce size, aliasing and no-room refusals | `tests/gcm_test.fk` |
 | `test:argon2` | RFC 7693 Appendix A and hashlib BLAKE2b answers (empty, one block, multi-block, 1- to 64-byte digests), RFC 9106 §5.3, pyca Argon2id known answers (smallest parameters, a 100-byte tag over two lanes with secret and ad, 1 MiB), each input and parameter changes the tag, refusals for every bound, short salts, aliasing, failed buffers and no room | `tests/argon2_test.fk` |
+| `test:x25519` | RFC 7748 §5.2 vectors, 1 and 1000 iterations, §6.1 Diffie-Hellman, all 518 Wycheproof X25519 cases (the 31 all-zero results refused, every other shared secret equal), short inputs, aliasing, no-room and failed-buffer refusals, key pairs that agree | `tests/x25519_test.fk` |
+| `test:ed25519` | RFC 8032 §7.1 TEST 1-3 (keys, signatures, verify), all 210 Wycheproof Ed25519 cases (valid verify, invalid refused, small-order public keys refused, mixed-order keys counted), every one of 512 signature bit flips and 16 message bit flips refused, S + L refused, key pairs sign and verify | `tests/ed25519_test.fk` |
 | `test:readme` | the README's ML-KEM and HMAC/HKDF examples compile and give the printed answers | `tests/readme_example.fk` |
 | `test:entropy` | the OS randomness path fills and refuses bad sizes | `tests/entropy_test.fk` |
 | `trap:*` (11) | overflow on `+ - *` and negation, division and remainder by zero, `INT_MIN / -1`, list index out of bounds (get, set, negative) and use of a released buffer each stop the program before it goes on | `qual/traps/*.fk` |
 | `entropy:*` (2) | with the OS generator failing (getrandom EIO; no source at all), the program stops between BEFORE and AFTER: nothing random is handed out | `qual/entropy/*.c` (LD_PRELOAD) |
 | `ct-shape:canary` | the shape check still sees a secret-dependent loop (if it doesn't, every shape result is void) | `qual/ct/canary.fk` |
-| `ct-shape:kekkai::core`, `::mlkem`, `::aesblock` | the listed helpers secrets pass through (incl. the packed-polynomial slot helpers, the AES S-box circuit in `kk_aes_sub_word`, round-key bitslicing and the unrolled GHASH multiply) compile to code whose only conditional jumps are overflow-trap edges; a listed helper with no out-of-line body (inlined everywhere) makes the group "not testable", not a pass | `BRANCH_FREE` in `qual/run_qual.py` |
+| `ct-shape:kekkai::core`, `::mlkem`, `::aesblock`, `::blake2block`, `::fe25519` | the listed helpers secrets pass through (incl. the packed-polynomial slot helpers, the AES S-box circuit in `kk_aes_sub_word`, round-key bitslicing, the unrolled GHASH multiply, BLAKE2b and Argon2's G, the GF(2^255 - 19) operations and the Ed25519 point add / double) compile to code whose only conditional jumps are overflow-trap edges and the C backend's list-handle release exits (a null test of the parameter handle itself, a public value, followed only by its release, the epilogue or the next handle's exit); a listed helper with no out-of-line body (inlined everywhere) makes the group "not testable", not a pass | `BRANCH_FREE` in `qual/run_qual.py` |
 
 ## Differential runs
 
@@ -159,7 +161,22 @@ Slice 3 exit item; not a measurement):
   choice. Memory is a list (no wipe guarantee, Freak-lang #463), zeroed
   at the end.
 
-Not covered: the shape check doesn't inspect the SHA-2, ChaCha20 or AES-CTR loop functions (their
+- **X25519 / Ed25519** (`fe25519` generated, `x25519`, `ed25519`): field
+  elements are ref10's ten signed limbs; every operation is straight-line
+  multiplies, adds and arithmetic shifts, and the generator's model checks
+  that no int64 intermediate can pass 2^63 (largest 2^59), so the V3.5
+  overflow trap can't fire on any input. The X25519 ladder runs all 255
+  steps with a masked swap; Ed25519 signing uses fixed 4-bit windows (64
+  windows, 4 doublings each, every one of the 16 table entries read and
+  masked in). Ladder state, table and accumulator live in locals. The
+  ct-shape gate checks the field operations and point add / double; the
+  ladder and window loops branch on public counters only. Verification
+  handles public data and reads table entries at the nibbles (variable
+  time on purpose). Secret scalars and intermediates in locals and on the
+  stack can't be wiped (the same as ref10); lists that held them are
+  zeroed.
+
+Not covered: the shape check doesn't inspect the SHA-2, ChaCha20, AES-CTR, X25519 ladder or scalar multiplication loop functions (their
 loop branch is public, but the check can't tell public branches from
 secret ones), and no statistical timing test has run (plan §6 layer D).
 

@@ -1,0 +1,198 @@
+-- Ed25519 (RFC 8032 §5.1), Slice 4 exit gate (implementation plan §5):
+--   * RFC 8032 §7.1 TEST 1-3: public key, signature, verification.
+--   * Wycheproof ed25519 (vectors/ed25519-wycheproof.txt, pinned in
+--     docs/standards.md): every valid case verifies, every invalid case
+--     is refused, acceptable cases (small- and mixed-order public keys)
+--     follow Kekkai's stated policy.
+--   * Tampering: every single-bit flip of the signature and of the
+--     message is refused; S + L is refused.
+--   * Refusals: wrong lengths, aliasing.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::core::{kk_hex, kk_unhex}
+use self::ed25519::{kk_ed25519_public, kk_ed25519_keypair, kk_ed25519_sign, kk_ed25519_verify}
+
+task unhex(h: word) -> ByteBuffer {
+    pilot b = ByteBuffer::new()
+    if h != "-" { test_assert("hex " + h, kk_unhex(h, b)) }
+    give back b
+}
+
+task rfc8032_case(name: word, sk: word, pk: word, msg: word, sig: word) -> void {
+    pilot seed = unhex(sk)
+    pilot m = unhex(msg)
+    pilot p = ByteBuffer::new()
+    test_assert("public " + name, kk_ed25519_public(seed, p))
+    test_assert_word("rfc8032 " + name + " public", pk, kk_hex(p))
+    pilot s = ByteBuffer::new()
+    test_assert("sign " + name, kk_ed25519_sign(seed, m, s))
+    test_assert_word("rfc8032 " + name + " signature", sig, kk_hex(s))
+    test_assert("verify " + name, kk_ed25519_verify(p, m, s))
+    test_assert_int("inputs keep position", 0, seed.position() + m.position() + p.position() + s.position())
+    seed.release()
+    m.release()
+    p.release()
+    s.release()
+}
+
+task rfc8032_checks() -> void {
+    rfc8032_case("TEST 1", "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", "-", "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")
+    rfc8032_case("TEST 2", "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb", "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c", "72", "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00")
+    rfc8032_case("TEST 3", "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7", "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025", "af82", "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a")
+}
+
+-- Every case: <public> <msg> <sig> <valid|acceptable|invalid> <flags>.
+-- valid verifies, invalid is refused. Acceptable cases are public keys of
+-- small or mixed order: a small-order key is always refused (Kekkai's
+-- policy, see src/ed25519.fk); a mixed-order key is checked with the
+-- cofactorless equation, either answer is allowed, and the count of each
+-- is reported.
+task wycheproof_checks(path: word) -> int {
+    pilot text = fs::read(path)
+    test_assert("vector file read: " + path, text.byte_length() > 0)
+    pilot mut count = 0
+    pilot mut mixed_yes = 0
+    pilot mut mixed_no = 0
+    for each line in text.split("\n") {
+        if line == "" { continue }
+        pilot f = line.split(" ")
+        test_assert_int("vector fields", 5, f.length())
+        pilot pk = unhex(f[0])
+        pilot m = unhex(f[1])
+        pilot sig = unhex(f[2])
+        pilot fine = kk_ed25519_verify(pk, m, sig)
+        if f[3] == "valid" {
+            test_assert("wycheproof valid verifies: " + f[4] + " " + f[2], fine)
+        } else if f[3] == "invalid" {
+            test_assert("wycheproof invalid refused: " + f[4] + " " + f[2], not fine)
+        } else {
+            test_assert_word("acceptable", "acceptable", f[3])
+            if f[4] == "SmallOrderPublicKey" {
+                test_assert("small-order key refused", not fine)
+            } else {
+                test_assert_word("acceptable flag", "MixedOrderPublicKey", f[4])
+                if fine { mixed_yes += 1 } else { mixed_no += 1 }
+            }
+        }
+        test_assert_int("inputs keep position", 0, pk.position() + m.position() + sig.position())
+        pk.release()
+        m.release()
+        sig.release()
+        count += 1
+    }
+    say "wycheproof ed25519 mixed-order keys: " + mixed_yes.to_word() + " verified, " + mixed_no.to_word() + " refused"
+    give back count
+}
+
+-- Flip each bit of the signature, and each bit of the message, in turn:
+-- every flip is refused. S + L (same value mod L) is refused.
+task tampering() -> void {
+    pilot seed = unhex("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7")
+    pilot pk = unhex("fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025")
+    pilot m = unhex("af82")
+    pilot sig = unhex("6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a")
+    test_assert("unmodified verifies", kk_ed25519_verify(pk, m, sig))
+    pilot mut s = sig
+    pilot mut i = 0
+    repeat while i < 512 {
+        pilot old = s.byte_at(i >> 3)
+        s.set_byte(i >> 3, old ^ (1 << (i & 7)))
+        test_assert("signature bit " + i.to_word() + " flipped refused", not kk_ed25519_verify(pk, m, sig))
+        s.set_byte(i >> 3, old)
+        i += 1
+    }
+    pilot mut mm = m
+    i = 0
+    repeat while i < 16 {
+        pilot old = mm.byte_at(i >> 3)
+        mm.set_byte(i >> 3, old ^ (1 << (i & 7)))
+        test_assert("message bit " + i.to_word() + " flipped refused", not kk_ed25519_verify(pk, m, sig))
+        mm.set_byte(i >> 3, old)
+        i += 1
+    }
+    -- S + L: add L (little-endian) to the S half, with carries.
+    pilot l: List<int> = [0xED, 0xD3, 0xF5, 0x5C, 0x1A, 0x63, 0x12, 0x58, 0xD6, 0x9C, 0xF7, 0xA2, 0xDE, 0xF9, 0xDE, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10]
+    pilot big = unhex("6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a")
+    pilot mut bg = big
+    pilot mut carry = 0
+    i = 0
+    repeat while i < 32 {
+        pilot v = bg.byte_at(32 + i) + l[i] + carry
+        bg.set_byte(32 + i, v & 255)
+        carry = v >> 8
+        i += 1
+    }
+    test_assert_int("S + L fits 256 bits", 0, carry)
+    test_assert("S + L refused", not kk_ed25519_verify(pk, m, big))
+    -- Refusals.
+    pilot out = ByteBuffer::new()
+    pilot short = unhex("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458")
+    test_assert("short seed: no public key", not kk_ed25519_public(short, out))
+    test_assert("short seed: no signature", not kk_ed25519_sign(short, m, out))
+    test_assert("signature aliasing the message refused", not kk_ed25519_sign(seed, m, m))
+    test_assert("signature aliasing the seed refused", not kk_ed25519_sign(seed, m, seed))
+    test_assert_int("nothing appended", 0, out.length())
+    test_assert("short public key refused", not kk_ed25519_verify(short, m, sig))
+    -- Key pairs: fresh, and they sign and verify.
+    pilot s1 = ByteBuffer::new()
+    pilot p1 = ByteBuffer::new()
+    test_assert("keypair", kk_ed25519_keypair(s1, p1))
+    test_assert_int("seed 32 bytes", 32, s1.length())
+    pilot sg = ByteBuffer::new()
+    test_assert("keypair signs", kk_ed25519_sign(s1, m, sg))
+    test_assert("keypair verifies", kk_ed25519_verify(p1, m, sg))
+    test_assert("other key refused", not kk_ed25519_verify(pk, m, sg))
+    -- An empty seed output is reserved to 32 bytes up front, not grown
+    -- byte by byte (20 bytes of room would double to 40 and leave the
+    -- first 20 seed bytes in freed storage).
+    pilot roomy = ByteBuffer::with_capacity(20)
+    pilot rp = ByteBuffer::new()
+    test_assert("keypair into a 20-byte seed output", kk_ed25519_keypair(roomy, rp))
+    test_assert_int("seed output reserved, not grown", 32, roomy.capacity())
+}
+
+-- Every case: <seed> <public> <msg> <sig> <bad msg> <bad sig>, from
+-- qual/ref/differential.py: the same public key and signature, the
+-- signature verifies, the changed pair (one bit flipped) is refused.
+task differential_checks(path: word) -> int {
+    pilot text = fs::read(path)
+    test_assert("vector file read: " + path, text.byte_length() > 0)
+    pilot mut count = 0
+    for each line in text.split("\n") {
+        if line == "" { continue }
+        pilot f = line.split(" ")
+        test_assert_int("vector fields", 6, f.length())
+        pilot seed = unhex(f[0])
+        pilot m = unhex(f[2])
+        pilot pk = ByteBuffer::new()
+        pilot sig = ByteBuffer::new()
+        test_assert("public", kk_ed25519_public(seed, pk))
+        test_assert_word("differential public " + f[0], f[1], kk_hex(pk))
+        test_assert("sign", kk_ed25519_sign(seed, m, sig))
+        test_assert_word("differential signature " + f[0], f[3], kk_hex(sig))
+        test_assert("differential verifies " + f[0], kk_ed25519_verify(pk, m, sig))
+        pilot bm = unhex(f[4])
+        pilot bs = unhex(f[5])
+        test_assert("differential changed pair refused " + f[0], not kk_ed25519_verify(pk, bm, bs))
+        seed.release()
+        m.release()
+        pk.release()
+        sig.release()
+        bm.release()
+        bs.release()
+        count += 1
+    }
+    give back count
+}
+
+task main() {
+    pilot diff_file = process::env("KEKKAI_ED25519_FILE")
+    if diff_file != "" {
+        pilot cases = differential_checks(diff_file)
+        say "kekkai ed25519 differential: " + cases.to_word() + " cases agree"
+        give back
+    }
+    rfc8032_checks()
+    tampering()
+    test_assert_int("wycheproof ed25519 cases", 210, wycheproof_checks("vectors/ed25519-wycheproof.txt"))
+    say "ed25519: PASS"
+}

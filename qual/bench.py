@@ -5,7 +5,7 @@ Builds bench/bench.fk per backend and opt level, runs it --runs times and
 keeps each operation's best run (least disturbed by the machine). For
 context it times the same operations in reference implementations on the
 same machine: CPython hashlib / hmac (OpenSSL C) for SHA-3/SHAKE, SHA-2
-and HMAC, pyca/cryptography for HKDF and ChaCha20-Poly1305
+and HMAC, pyca/cryptography for HKDF, ChaCha20-Poly1305, X25519, Ed25519
 and ML-KEM-768/1024 (OpenSSL / AWS-LC C) and kyber-py (pure Python).
 These are context, not targets: Kekkai is a portable FREAK implementation
 without vector code.
@@ -128,6 +128,28 @@ def reference_numbers():
                            ("encaps", lambda: pk.encapsulate()),
                            ("decaps", lambda: sk.decapsulate(c))):
                 refs.setdefault(f"mlkem{level}/{op}", {})["pyca/cryptography (C)"] = timed(fn, 500)
+    except ImportError:
+        pass
+    try:
+        from cryptography.hazmat.primitives.asymmetric import ed25519, x25519
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        raw = (Encoding.Raw, PublicFormat.Raw)  # public_bytes_raw() needs cryptography 40+
+        # The same fixed inputs as bench_curves in bench/bench.fk.
+        k = bytes((i * 131 + 11) & 255 for i in range(32))
+        u = bytes((i * 131 + 12) & 255 for i in range(32))
+        cm = bytes((i * 131 + 13) & 255 for i in range(64))
+        xk = x25519.X25519PrivateKey.from_private_bytes(k)
+        xu = x25519.X25519PublicKey.from_public_bytes(u)
+        refs["x25519/shared"] = {"pyca/cryptography (C)": timed(lambda: xk.exchange(xu), 2000)}
+        refs["x25519/public"] = {"pyca/cryptography (C)": timed(
+            lambda: x25519.X25519PrivateKey.from_private_bytes(k).public_key().public_bytes(*raw), 2000)}
+        ek = ed25519.Ed25519PrivateKey.from_private_bytes(k)
+        epk = ek.public_key()
+        esig = ek.sign(cm)
+        refs["ed25519/public"] = {"pyca/cryptography (C)": timed(
+            lambda: ed25519.Ed25519PrivateKey.from_private_bytes(k).public_key().public_bytes(*raw), 2000)}
+        refs["ed25519/sign"] = {"pyca/cryptography (C)": timed(lambda: ek.sign(cm), 2000)}
+        refs["ed25519/verify"] = {"pyca/cryptography (C)": timed(lambda: epk.verify(esig, cm), 2000)}
     except ImportError:
         pass
     return refs

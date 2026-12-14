@@ -5,7 +5,8 @@ below. The hashes pin the bytes we read; a new revision, errata sheet or
 vector set is a deliberate change: update this file, re-run the vectors, and
 say so in the changelog.
 
-Frozen on 2026-12-09; Slice 3 rows added 2026-12-12.
+Frozen on 2026-12-09; Slice 3 rows added 2026-12-12; Slice 4 rows (X25519,
+Ed25519) added 2026-12-13.
 
 ## Implemented or in progress
 
@@ -34,6 +35,8 @@ on 2026-12-12.
 | PBKDF2-HMAC-SHA256 vector | [RFC 7914](https://www.rfc-editor.org/rfc/rfc7914) §11 | `df55932f8b6a5d271f36a634d91a25903724e189ba6c120bf7257cd47f10b197` |
 | Argon2id | [RFC 9106](https://www.rfc-editor.org/rfc/rfc9106) | `855c06f060379e34285e83a217e9069b5c72e161a1e54df9af5cd88dbb231f31` |
 | BLAKE2b (inside Argon2) | [RFC 7693](https://www.rfc-editor.org/rfc/rfc7693) | `c943754888364fe29bbd0bb3c71c6658ef392371497eaa4a9d9dde015b0721e5` |
+| X25519 | [RFC 7748](https://www.rfc-editor.org/rfc/rfc7748) | `279ca0ecc5e92e2962e27b846986aeb74729d9dd34bd4a04a362f80dcb596ad3` |
+| Ed25519 | [RFC 8032](https://www.rfc-editor.org/rfc/rfc8032) §5.1 | `ed63657ff389301282b169b0abde9b5dd2c7e4d524fdfa5da6ff3094fc93c4c3` |
 
 ### FIPS 180-4, FIPS 197, FIPS 198-1, SP 800-38D and the RFCs: errata and status (checked 2026-12-12)
 
@@ -207,10 +210,46 @@ invalid: changed tags and ciphertexts). The other 30 ACVP
 cases (120-bit IVs, 32-bit tags) and 119 Wycheproof cases (other IV sizes)
 are counted and reported by the converter.
 
+X25519 and Ed25519 have no NIST ACVP sets Kekkai's API can use (ACVP's
+EDDSA sets exist, but the pinned ACVP-Server commit is a Slice 0-3
+freeze). Their vectors are the RFCs' own (RFC 7748 §5.2 including the
+1,000-iteration test, §6.1; RFC 8032 §7.1 TEST 1-3) and Wycheproof at the
+same commit:
+
+| File | SHA-256 |
+|---|---|
+| x25519_test.json | `35c3f5231cf25cc640b524d403461deee9e49441d5d915a3a25b2c8ff5adbe7d` |
+| ed25519_test.json | `ea80ffebac085e21cb9d3e903e7fa2b448d96702da5b31f061d0b83b430b74b3` |
+
+518 X25519 cases (264 valid, 254 acceptable: twist points, non-canonical
+and low-order u; the 31 whose shared secret is all zero must be refused,
+the rest must match) and 210 Ed25519 cases (117 valid, 64 invalid, 29
+acceptable small- and mixed-order public keys).
+
 Argon2id has no NIST ACVP set, and the pinned Wycheproof commit has no
 Argon2 vectors. Its evidence is RFC 9106 §5.3, RFC 7693 Appendix A for
 BLAKE2b, known answers from pyca/cryptography, and the `argon2`
 differential (pyca and argon2-cffi, the reference C implementation).
+
+### RFC 7748 and RFC 8032: errata (checked 2026-12-13, rfc-editor.org errata.json)
+
+- **RFC 7748:** verified 4730 (the v of the base point in §4.1; Kekkai
+  uses only u), 5028 and 7095 (editorial), 7625 (the ladder's `swap ^=`
+  means XOR; Kekkai's ladder XORs). Held 7096 (Sage code). None change
+  X25519's computation.
+- **RFC 8032:** verified 5519 and 5968 (S must satisfy 0 <= S < L;
+  Kekkai refuses S >= L), 5930 (the reference code's missing `raise` on a
+  bad signature length; Kekkai refuses any length but 64), 6348, 6851 and
+  8197 (notation and references). Held 5758 (an equivalent square-root
+  formula; Kekkai uses the original), 6306 (naming R vs R' in §5.1.7) and
+  7031 (adds the "Taming the many EdDSAs" vectors; Wycheproof covers the
+  same edge cases). None change Ed25519's computation.
+- **Verification policy** (RFC 8032 allows a choice, §5.1.7 step 3):
+  Kekkai checks the cofactorless equation [S]B = R + [k]A, refuses
+  S >= L, non-canonical A, any R that isn't the canonical encoding of
+  [S]B - [k]A, and public keys of small order (8A = identity). Wycheproof
+  marks small- and mixed-order keys "acceptable"; the test pins the
+  small-order refusals and reports the mixed-order results.
 
 ## Referenced, not yet implemented
 
@@ -220,8 +259,6 @@ when work on the slice starts; nothing below has been checked yet.
 
 | Slice | Algorithm / protocol | Authority |
 |---|---|---|
-| 4 | X25519 | RFC 7748 |
-| 4 | Ed25519 | RFC 8032 |
 | 4 | P-256, P-384, ECDSA | FIPS 186-5, SP 800-186 |
 | 4 | RSA-PSS verification | RFC 8017 |
 | 5 | ML-DSA | FIPS 204 |

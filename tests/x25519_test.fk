@@ -1,0 +1,162 @@
+-- X25519 (RFC 7748), Slice 4 exit gate (implementation plan §5):
+--   * RFC 7748 §5.2 test vectors, and the iterated test (1 and 1,000).
+--   * RFC 7748 §6.1 Diffie-Hellman: both public keys and the shared secret.
+--   * Wycheproof x25519 (vectors/x25519-wycheproof.txt, pinned in
+--     docs/standards.md): every valid case equal; every acceptable case
+--     either equal or refused, and refused exactly when the result is 0.
+--   * Refusals: wrong lengths, aliasing, an output that would grow.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::core::{kk_hex, kk_unhex}
+use self::x25519::{kk_x25519, kk_x25519_public, kk_x25519_keypair}
+
+task unhex(h: word) -> ByteBuffer {
+    pilot b = ByteBuffer::new()
+    test_assert("hex " + h, kk_unhex(h, b))
+    give back b
+}
+
+task x(k: word, u: word) -> word {
+    pilot kb = unhex(k)
+    pilot ub = unhex(u)
+    pilot out = ByteBuffer::new()
+    test_assert("x25519 " + k, kk_x25519(kb, ub, out))
+    pilot h = kk_hex(out)
+    kb.release()
+    ub.release()
+    out.release()
+    give back h
+}
+
+task rfc7748_checks() -> void {
+    -- §5.2, the two single-step vectors.
+    test_assert_word("rfc7748 5.2 #1", "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552",
+        x("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4", "e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c"))
+    test_assert_word("rfc7748 5.2 #2", "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957",
+        x("4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d", "e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493"))
+    -- §5.2 iterated: k = u = 9; k, u = X25519(k, u), k.
+    pilot mut k = "0900000000000000000000000000000000000000000000000000000000000000"
+    pilot mut u = k
+    pilot mut i = 0
+    repeat while i < 1000 {
+        pilot r = x(k, u)
+        u = k
+        k = r
+        i += 1
+        if i == 1 { test_assert_word("rfc7748 5.2 iterated 1", "422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079", k) }
+    }
+    test_assert_word("rfc7748 5.2 iterated 1000", "684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51", k)
+}
+
+task rfc7748_dh() -> void {
+    -- §6.1.
+    pilot a = unhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+    pilot b = unhex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+    pilot pa = ByteBuffer::new()
+    pilot pb = ByteBuffer::new()
+    test_assert("public a", kk_x25519_public(a, pa))
+    test_assert("public b", kk_x25519_public(b, pb))
+    test_assert_word("rfc7748 6.1 alice public", "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a", kk_hex(pa))
+    test_assert_word("rfc7748 6.1 bob public", "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f", kk_hex(pb))
+    pilot ka = ByteBuffer::new()
+    pilot kb = ByteBuffer::new()
+    test_assert("shared a", kk_x25519(a, pb, ka))
+    test_assert("shared b", kk_x25519(b, pa, kb))
+    test_assert_word("rfc7748 6.1 shared (alice)", "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742", kk_hex(ka))
+    test_assert_word("rfc7748 6.1 shared (bob)", "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742", kk_hex(kb))
+    test_assert_int("inputs keep position", 0, a.position() + pb.position())
+}
+
+-- Every case: <private> <public> <shared> <valid|acceptable> <flags>.
+-- Kekkai computes RFC 7748 exactly (twist points, non-canonical u, the
+-- top bit ignored) and refuses only an all-zero result, so the rule is:
+-- refused exactly when the expected shared secret is all zero, else equal.
+task wycheproof_checks(path: word) -> int {
+    pilot text = fs::read(path)
+    test_assert("vector file read: " + path, text.byte_length() > 0)
+    pilot zero = "0000000000000000000000000000000000000000000000000000000000000000"
+    pilot mut count = 0
+    for each line in text.split("\n") {
+        if line == "" { continue }
+        pilot f = line.split(" ")
+        test_assert_int("vector fields", 5, f.length())
+        test_assert("known result " + f[3], f[3] == "valid" or f[3] == "acceptable")
+        pilot k = unhex(f[0])
+        pilot u = unhex(f[1])
+        pilot out = ByteBuffer::new()
+        pilot fine = kk_x25519(k, u, out)
+        if f[2] == zero {
+            test_assert("wycheproof zero result refused: " + f[4], not fine)
+            test_assert_int("refusal appends nothing", 0, out.length())
+        } else {
+            test_assert("wycheproof case computes: " + f[4], fine)
+            test_assert_word("wycheproof " + f[4], f[2], kk_hex(out))
+        }
+        k.release()
+        u.release()
+        out.release()
+        count += 1
+    }
+    give back count
+}
+
+task refusals() -> void {
+    pilot k = unhex("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4")
+    pilot u = unhex("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c")
+    pilot short = unhex("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449a")
+    pilot out = ByteBuffer::new()
+    test_assert("31-byte scalar refused", not kk_x25519(short, u, out))
+    test_assert("31-byte u refused", not kk_x25519(k, short, out))
+    test_assert("short scalar public refused", not kk_x25519_public(short, out))
+    test_assert("output aliasing the scalar refused", not kk_x25519(k, u, k))
+    test_assert("output aliasing u refused", not kk_x25519(k, u, u))
+    test_assert_int("nothing appended", 0, out.length())
+    -- An output that already holds bytes and has no room must not grow.
+    pilot mut full = ByteBuffer::with_capacity(1)
+    full.write_byte(7)
+    test_assert("output that would grow refused", not kk_x25519(k, u, full))
+    test_assert_int("full output untouched", 1, full.length())
+    -- An empty secret output is reserved to 32 bytes up front. Left to
+    -- grow byte by byte, 20 bytes of room would double to 40 and leave
+    -- the first 20 secret bytes in freed storage.
+    pilot roomy = ByteBuffer::with_capacity(20)
+    test_assert("empty 20-byte output takes the secret", kk_x25519(k, u, roomy))
+    test_assert_int("secret output reserved, not grown", 32, roomy.capacity())
+    pilot ks = ByteBuffer::with_capacity(20)
+    pilot kp = ByteBuffer::new()
+    test_assert("keypair into a 20-byte secret output", kk_x25519_keypair(ks, kp))
+    test_assert_int("keypair secret reserved, not grown", 32, ks.capacity())
+    pilot mut bad = ByteBuffer::new()
+    bad.seek(5)
+    test_assert("output with a status refused", not kk_x25519(k, u, bad))
+    -- Key pairs: fresh, and agreeing.
+    pilot s1 = ByteBuffer::new()
+    pilot p1 = ByteBuffer::new()
+    pilot s2 = ByteBuffer::new()
+    pilot p2 = ByteBuffer::new()
+    test_assert("keypair 1", kk_x25519_keypair(s1, p1))
+    test_assert("keypair 2", kk_x25519_keypair(s2, p2))
+    test_assert_int("secret 32 bytes", 32, s1.length())
+    test_assert_int("public 32 bytes", 32, p1.length())
+    test_assert("keypairs differ", kk_hex(p1) != kk_hex(p2))
+    pilot a = ByteBuffer::new()
+    pilot b = ByteBuffer::new()
+    test_assert("dh 1", kk_x25519(s1, p2, a))
+    test_assert("dh 2", kk_x25519(s2, p1, b))
+    test_assert_word("keypairs agree", kk_hex(a), kk_hex(b))
+    test_assert("keypair outputs may not alias", not kk_x25519_keypair(s1, s1))
+}
+
+task main() {
+    -- qual/ref/differential.py points this at its own randomized file.
+    pilot diff_file = process::env("KEKKAI_X25519_FILE")
+    if diff_file != "" {
+        pilot cases = wycheproof_checks(diff_file)
+        say "kekkai x25519 differential: " + cases.to_word() + " cases agree"
+        give back
+    }
+    rfc7748_checks()
+    rfc7748_dh()
+    refusals()
+    test_assert_int("wycheproof x25519 cases", 518, wycheproof_checks("vectors/x25519-wycheproof.txt"))
+    say "x25519: PASS"
+}
