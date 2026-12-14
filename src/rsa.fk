@@ -166,27 +166,55 @@ task kk_rsa_mont_mul(r: List<int>, a: List<int>, b: List<int>, n: List<int>, n0:
     }
 }
 
--- 2^(2 * 28 nl) mod n, by doubling 1 that many times mod n.
-task kk_rsa_r2(n: List<int>) -> List<int> {
+-- x = 2x mod n (x < n).
+task kk_rsa_double_in(x: List<int>, n: List<int>) -> void {
     pilot nl = n.length()
+    pilot mut carry = 0
+    pilot mut i = 0
+    repeat while i < nl {
+        pilot v = (x[i] << 1) | carry
+        x[i] = v & KK_RSA_MASK
+        carry = v >> KK_RSA_W
+        i += 1
+    }
+    if carry != 0 or kk_rsa_cmp(x, n) >= 0 {
+        -- With carry set, x + 2^(28 nl) - n fits again in nl limbs.
+        kk_rsa_sub_in(x, n)
+    }
+}
+
+-- R^2 mod n for R = 2^(28 nl), the Montgomery form of R. R mod n (the
+-- form of 1) comes from 2^(bits(n) - 1) < n by at most 28 doublings; one
+-- more gives the form of 2. Then square-and-double over the bits of
+-- E = 28 nl: squaring the form of 2^a (Montgomery multiplication) gives
+-- the form of 2^(2a), doubling it mod n the form of 2^(a + 1). About
+-- log2(E) multiplications instead of 2E doublings.
+task kk_rsa_r2(n: List<int>, n0: int) -> List<int> {
+    pilot nl = n.length()
+    pilot mut top = nl - 1
+    repeat while top > 0 and n[top] == 0 { top -= 1 }
+    pilot mut nbits = KK_RSA_W * top
+    pilot mut v = n[top]
+    repeat while v > 0 {
+        nbits += 1
+        v = v >> 1
+    }
+    pilot e = KK_RSA_W * nl
     pilot x = kk_zeros(nl)
-    x[0] = 1
-    pilot mut step = 0
-    repeat while step < 2 * KK_RSA_W * nl {
-        -- x = 2x, then x -= n while x >= n (x < n before, so once).
-        pilot mut carry = 0
-        pilot mut i = 0
-        repeat while i < nl {
-            pilot v = (x[i] << 1) | carry
-            x[i] = v & KK_RSA_MASK
-            carry = v >> KK_RSA_W
-            i += 1
-        }
-        if carry != 0 or kk_rsa_cmp(x, n) >= 0 {
-            -- With carry set, x + 2^(28 nl) - n fits again in nl limbs.
-            kk_rsa_sub_in(x, n)
-        }
+    x[(nbits - 1) / KK_RSA_W] = 1 << ((nbits - 1) % KK_RSA_W)
+    pilot mut step = nbits - 1
+    repeat while step < e + 1 {
+        kk_rsa_double_in(x, n)
         step += 1
+    }
+    -- x = 2R mod n. Walk E's bits below the top one.
+    pilot mut bit = 0
+    repeat while (e >> (bit + 1)) > 0 { bit += 1 }
+    bit -= 1
+    repeat while bit >= 0 {
+        kk_rsa_mont_mul(x, x, x, n, n0)
+        if ((e >> bit) & 1) == 1 { kk_rsa_double_in(x, n) }
+        bit -= 1
     }
     give back x
 }
@@ -195,7 +223,7 @@ task kk_rsa_r2(n: List<int>) -> List<int> {
 task kk_rsa_pow(s: List<int>, e: ByteBuffer, n: List<int>) -> List<int> {
     pilot nl = n.length()
     pilot n0 = kk_rsa_n0inv(n[0])
-    pilot r2 = kk_rsa_r2(n)
+    pilot r2 = kk_rsa_r2(n, n0)
     pilot base = kk_zeros(nl)
     kk_rsa_mont_mul(base, s, r2, n, n0)
     pilot acc = kk_zeros(nl)
