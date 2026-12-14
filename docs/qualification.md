@@ -54,7 +54,8 @@ needs a new run.
 ## Differential runs
 
 `qual/ref/differential.py` draws random cases (seed printed; `--seed`
-replays a run), gets the expected answers from two independent
+replays a run, except `rsa`, whose keys and PSS salts come from the OS
+generator), gets the expected answers from two independent
 implementations that must agree with each other first, and has Kekkai check
 every case:
 
@@ -96,6 +97,13 @@ every case:
 - `rsa`: RSASSA-PSS signatures from pyca/cryptography for 2048-bit keys
   (e = 65537 and e = 3), 3072, 4096 and a 2056-bit modulus,
   checked by PyCryptodome; Kekkai verifies them and refuses changed ones.
+  Each case picks one of the five keys, so a run covers many cases over
+  a five-key pool. The keys and salts can't be rebuilt from the seed.
+
+When Kekkai disagrees in any of the modes that run a test program
+(x25519, ed25519, ecdh, ecdsa, rsa), the runner keeps the exact rows in
+`qual/out/differential-failures/` and prints the environment variable that
+replays them through the test.
 
 - `argon2`: random Argon2id parameters against pyca/cryptography; the
   cases without secret or associated data also against argon2-cffi (the
