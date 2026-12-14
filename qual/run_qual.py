@@ -81,11 +81,11 @@ BRANCH_FREE = {
     # isn't listed.
     "p256": ("ecdsa", tuple(f"kk_p256_{h}" for h in (
         "f_mul", "f_sq", "f_add", "f_sub", "f_frombytes", "f_tolist", "f_inv",
-        "n_mul", "n_add", "n_frombytes", "n_tolist", "n_inv", "add", "double",
+        "n_mul", "n_add", "n_frombytes", "n_tolist", "n_inv", "add",
         "select", "tojac", "jdouble", "fromjac"))),
     "p384": ("ecdsa", tuple(f"kk_p384_{h}" for h in (
         "f_mul", "f_sq", "f_add", "f_sub", "f_frombytes", "f_tolist", "f_inv",
-        "n_mul", "n_add", "n_frombytes", "n_tolist", "n_inv", "add", "double",
+        "n_mul", "n_add", "n_frombytes", "n_tolist", "n_inv", "add",
         "select", "tojac", "jdouble", "fromjac"))),
 }
 # An x86 conditional jump: mnemonic and target address.

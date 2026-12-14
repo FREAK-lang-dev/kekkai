@@ -12,13 +12,15 @@ subtraction carry and then add or subtract the modulus under a mask.
 Everything is straight-line: no branch, table index or loop depends on a
 limb value.
 
-The curve formulas are the complete ones of Renes, Costello and Batina,
+Point addition is the complete formula of Renes, Costello and Batina,
 "Complete addition formulas for prime order elliptic curves" (EUROCRYPT
-2016, eprint 2015/1060), Algorithms 4 (addition) and 6 (doubling) for
-a = -3, on homogeneous projective points (X : Y : Z). Complete: they
-give the right answer for every pair of points, the point at infinity
-(0 : 1 : 0) and P + P and P + (-P) included, so a scalar multiplication
-built from them has no exceptional case to branch on.
+2016, eprint 2015/1060), Algorithm 4 for a = -3, on homogeneous
+projective points (X : Y : Z). Complete: it gives the right answer for
+every pair of points, the point at infinity (0 : 1 : 0) and P + P and
+P + (-P) included. Doubling runs in Jacobian coordinates (dbl-2001-b),
+which on these curves (no point of order 2) has no exception either, so
+a scalar multiplication built from them has no exceptional case to
+branch on.
 
 Each circuit is written once against a backend and runs three ways: on
 Python integers that model V3.5 (an int64 + - * overflow raises),
@@ -552,48 +554,6 @@ def pt_add(O, p, q):
     return [X3, Y3, Z3]
 
 
-def pt_double(O, p):
-    """Renes-Costello-Batina 2016 Algorithm 6: doubling for a = -3."""
-    b = O.b
-    X, Y, Z = p
-    mul, sq, add, sub = O.mul, O.sq, O.add, O.sub
-    t0 = sq("t0_", X)
-    t1 = sq("t1_", Y)
-    t2 = sq("t2_", Z)
-    t3 = mul("t3_", X, Y)
-    t3 = add("t3_", t3, t3)
-    Z3 = mul("z3_", X, Z)
-    Z3 = add("z3_", Z3, Z3)
-    Y3 = mul("y3_", b, t2)
-    Y3 = sub("y3_", Y3, Z3)
-    X3 = add("x3_", Y3, Y3)
-    Y3 = add("y3_", X3, Y3)
-    X3 = sub("x3_", t1, Y3)
-    Y3 = add("y3_", t1, Y3)
-    Y3 = mul("y3_", X3, Y3)
-    X3 = mul("x3_", X3, t3)
-    t3 = add("t3_", t2, t2)
-    t2 = add("t2_", t2, t3)
-    Z3 = mul("z3_", b, Z3)
-    Z3 = sub("z3_", Z3, t2)
-    Z3 = sub("z3_", Z3, t0)
-    t3 = add("t3_", Z3, Z3)
-    Z3 = add("z3_", Z3, t3)
-    t3 = add("t3_", t0, t0)
-    t0 = add("t0_", t3, t0)
-    t0 = sub("t0_", t0, t2)
-    t0 = mul("t0_", t0, Z3)
-    Y3 = add("y3_", Y3, t0)
-    t0 = mul("t0_", Y, Z)
-    t0 = add("t0_", t0, t0)
-    Z3 = mul("z3_", t0, Z3)
-    X3 = sub("x3_", X3, Z3)
-    Z3 = mul("z3_", t0, t1)
-    Z3 = add("z3_", Z3, Z3)
-    Z3 = add("z3_", Z3, Z3)
-    return [X3, Y3, Z3]
-
-
 def jac_from_proj(O, p):
     """Homogeneous (X : Y : Z), x = X/Z, y = Y/Z, as Jacobian
     (XZ, YZ^2, Z), x = X/Z^2, y = Y/Z^3. The point at infinity (0 : Y : 0)
@@ -811,8 +771,6 @@ def curve_test(rng, E, C):
         r = pt_add(LimbOps(E, C), ep, eq)
         assert all(canonical(C.F, h) for h in r)
         assert proj_affine(C, r) == aff_add(C, P, Q), ("add", case)
-        d = pt_double(LimbOps(E, C), ep)
-        assert proj_affine(C, d) == aff_add(C, P, P), ("double", case)
         j = jac_from_proj(LimbOps(E, C), ep)
         want = P
         for _ in range(1 + case % 4):
@@ -821,7 +779,7 @@ def curve_test(rng, E, C):
         h = jac_to_proj(LimbOps(E, C), j)
         assert all(canonical(C.F, x) for x in h)
         assert proj_affine(C, h) == want, ("jacobian doubling", case)
-        n += 3
+        n += 2
     return n
 
 
@@ -829,8 +787,8 @@ def bound_test(C):
     """Bound passes over every circuit the generator prints, for all inputs
     with limbs in [0, 2^28) (a superset of the canonical elements the
     tasks take) and bytes in [0, 256): field and scalar mul / sq / add /
-    sub, frombytes, tolist, and the point formulas (add, double, and the
-    Jacobian conversions and doubling) whole, as inlined: every operation
+    sub, frombytes, tolist, and the point formulas (the complete addition,
+    the Jacobian conversions and doubling) whole, as inlined: every operation
     returns limbs in [0, 2^28) by construction, so the next one starts
     from the same ranges. Returns (circuits, largest bound)."""
     peak, n = 0, 0
@@ -848,11 +806,10 @@ def bound_test(C):
     B = Bound()
     P = [[(0, MASK)] * C.F.L for _ in range(3)]
     pt_add(LimbOps(B, C), P, P)
-    pt_double(LimbOps(B, C), P)
     jac_from_proj(LimbOps(B, C), P)
     jac_double(LimbOps(B, C), P)
     jac_to_proj(LimbOps(B, C), P)
-    return n + 5, max(peak, B.peak)
+    return n + 4, max(peak, B.peak)
 
 
 def self_test():
@@ -988,9 +945,6 @@ def gen_points(pre, C):
                     "-- form): Renes-Costello-Batina Algorithm 4, complete for every pair of\n"
                     "-- points (infinity, p = q and p = -q included); r may alias p or q.",
                     pt_add, (("p", "po", "p"), ("q", "qo", "q"))))
-    out.append(emit(f"{pre}_double(r: List<int>, ro: int, p: List<int>, po: int) -> void",
-                    "-- r = 2p: Renes-Costello-Batina Algorithm 6 (complete); r may alias p.",
-                    pt_double, (("p", "po", "p"),)))
     out.append(emit(f"{pre}_tojac(r: List<int>, ro: int, p: List<int>, po: int) -> void",
                     "-- r = p (projective) in Jacobian coordinates, for runs of kk_..._jdouble;\n"
                     "-- the identity becomes (0, 0, 0). r may alias p.",

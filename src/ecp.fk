@@ -16,8 +16,8 @@
 -- ===================================================================
 
 use self::core::{kk_wipe_list, kk_zeros}
-use self::p256::{kk_p256_f_mul, kk_p256_f_sq, kk_p256_f_add, kk_p256_f_sub, kk_p256_f_frombytes, kk_p256_f_tolist, kk_p256_f_inv, kk_p256_f_sqrt, kk_p256_f_copy, kk_p256_n_mul, kk_p256_n_add, kk_p256_n_frombytes, kk_p256_n_tolist, kk_p256_n_inv, kk_p256_add, kk_p256_double, kk_p256_f_one, kk_p256_f_b, kk_p256_gx, kk_p256_gy, kk_p256_select, kk_p256_tojac, kk_p256_jdouble, kk_p256_fromjac}
-use self::p384::{kk_p384_f_mul, kk_p384_f_sq, kk_p384_f_add, kk_p384_f_sub, kk_p384_f_frombytes, kk_p384_f_tolist, kk_p384_f_inv, kk_p384_f_sqrt, kk_p384_f_copy, kk_p384_n_mul, kk_p384_n_add, kk_p384_n_frombytes, kk_p384_n_tolist, kk_p384_n_inv, kk_p384_add, kk_p384_double, kk_p384_f_one, kk_p384_f_b, kk_p384_gx, kk_p384_gy, kk_p384_select, kk_p384_tojac, kk_p384_jdouble, kk_p384_fromjac}
+use self::p256::{kk_p256_f_mul, kk_p256_f_sq, kk_p256_f_add, kk_p256_f_sub, kk_p256_f_frombytes, kk_p256_f_tolist, kk_p256_f_inv, kk_p256_f_sqrt, kk_p256_f_copy, kk_p256_n_mul, kk_p256_n_add, kk_p256_n_frombytes, kk_p256_n_tolist, kk_p256_n_inv, kk_p256_add, kk_p256_f_one, kk_p256_f_b, kk_p256_gx, kk_p256_gy, kk_p256_select, kk_p256_tojac, kk_p256_jdouble, kk_p256_fromjac}
+use self::p384::{kk_p384_f_mul, kk_p384_f_sq, kk_p384_f_add, kk_p384_f_sub, kk_p384_f_frombytes, kk_p384_f_tolist, kk_p384_f_inv, kk_p384_f_sqrt, kk_p384_f_copy, kk_p384_n_mul, kk_p384_n_add, kk_p384_n_frombytes, kk_p384_n_tolist, kk_p384_n_inv, kk_p384_add, kk_p384_f_one, kk_p384_f_b, kk_p384_gx, kk_p384_gy, kk_p384_select, kk_p384_tojac, kk_p384_jdouble, kk_p384_fromjac}
 
 -- ------------------------------------------------------------- sizes
 
@@ -107,10 +107,6 @@ task kk_ec_add(c: int, r: List<int>, ro: int, p: List<int>, po: int, q: List<int
     if c == 256 { kk_p256_add(r, ro, p, po, q, qo) } else { kk_p384_add(r, ro, p, po, q, qo) }
 }
 
-task kk_ec_double(c: int, r: List<int>, ro: int, p: List<int>, po: int) -> void {
-    if c == 256 { kk_p256_double(r, ro, p, po) } else { kk_p384_double(r, ro, p, po) }
-}
-
 task kk_ec_fone(c: int, r: List<int>, ro: int) -> void {
     if c == 256 { kk_p256_f_one(r, ro) } else { kk_p384_f_one(r, ro) }
 }
@@ -183,11 +179,7 @@ task kk_ec_table(c: int, tab: List<int>, p: List<int>, po: int) -> void {
     }
     pilot mut j = 2
     repeat while j < 16 {
-        if (j & 1) == 0 {
-            kk_ec_double(c, tab, j * s, tab, (j / 2) * s)
-        } else {
-            kk_ec_add(c, tab, j * s, tab, (j - 1) * s, tab, s)
-        }
+        kk_ec_add(c, tab, j * s, tab, (j - 1) * s, tab, s)
         j += 1
     }
 }
