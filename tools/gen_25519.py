@@ -783,6 +783,9 @@ def generate():
         "-- which every operation accepts as input. No branch, table index or",
         "-- loop depends on a limb value; the int64 products stay below 2^63 (the",
         "-- generator's model checks the bounds, tools/gen_25519.py --self-test).",
+        "-- The X25519 ladder and the Ed25519 point formulas are generated here",
+        "-- too, whole, so their state stays in locals; the model checks them",
+        "-- against RFC 7748 and affine edwards25519 on big integers.",
         "-- ===================================================================",
         "",
         "-- Limbs per element.",
@@ -794,8 +797,6 @@ def generate():
     out.append(gen_binary("kk_fe_add", fe_add, "-- r = a + b."))
     out.append(gen_binary("kk_fe_sub", fe_sub, "-- r = a - b."))
     out.append(gen_unary("kk_fe_neg", fe_neg, "-- r = -a."))
-    out.append(gen_unary("kk_fe_mul_small", lambda B, f: fe_mul_small(B, f, "k"),
-                         "-- r = a * k for a public constant 0 <= k < 2^17.", ", k: int"))
 
     # frombytes
     B = Emit()
@@ -822,19 +823,6 @@ def generate():
                     "-- r[ro .. ro + 32) = the bytes of a (0 <= a < p), little-endian.",
                     B.lines))
 
-    # constant-time swap / move
-    B = Emit()
-    for i in range(10):
-        B.lines.append(f"    pilot x{i} = (a[ao + {i}] ^ b[bo + {i}]) & mask")
-        B.lines.append(f"    a[ao + {i}] = a[ao + {i}] ^ x{i}")
-        B.lines.append(f"    b[bo + {i}] = b[bo + {i}] ^ x{i}")
-    out.append(task("kk_fe_cswap(a: List<int>, ao: int, b: List<int>, bo: int, mask: int) -> void",
-                    "-- Swap a and b when mask is all ones; leave both when it is 0.", B.lines))
-    B = Emit()
-    for i in range(10):
-        B.lines.append(f"    r[ro + {i}] = r[ro + {i}] ^ ((r[ro + {i}] ^ a[ao + {i}]) & mask)")
-    out.append(task("kk_fe_cmov(r: List<int>, ro: int, a: List<int>, ao: int, mask: int) -> void",
-                    "-- r = a when mask is all ones; r unchanged when it is 0.", B.lines))
     B = Emit()
     for i in range(10):
         B.lines.append(f"    r[ro + {i}] = a[ao + {i}]")
@@ -855,7 +843,6 @@ def generate():
 
     consts = [
         ("kk_fe_d", D, "d = -121665/121666 (RFC 8032 §5.1)"),
-        ("kk_fe_d2", 2 * D % P, "2d"),
         ("kk_fe_sqrtm1", SQRTM1, "sqrt(-1) = 2^((p-1)/4) (RFC 8032 §5.1.3)"),
         ("kk_fe_base_x", BX, "x of the Ed25519 base point B (RFC 8032 §5.1)"),
         ("kk_fe_base_y", BY, "y = 4/5 of B"),
