@@ -13052,6 +13052,57 @@ task kk_p256_double(r: List<int>, ro: int, p: List<int>, po: int) -> void {
     r[ro + 20 + 9] = z3_9
 }
 
+-- r = entry idx (0 .. 15) of a table of 16 points of 30 limbs at tab[0 ..),
+-- in constant time: all 16 are read and masked.
+task kk_p256_select(r: List<int>, ro: int, tab: List<int>, idx: int) -> void {
+    pilot m0 = (idx ^ 0).wrapping_sub(1) >> 63
+    pilot m1 = (idx ^ 1).wrapping_sub(1) >> 63
+    pilot m2 = (idx ^ 2).wrapping_sub(1) >> 63
+    pilot m3 = (idx ^ 3).wrapping_sub(1) >> 63
+    pilot m4 = (idx ^ 4).wrapping_sub(1) >> 63
+    pilot m5 = (idx ^ 5).wrapping_sub(1) >> 63
+    pilot m6 = (idx ^ 6).wrapping_sub(1) >> 63
+    pilot m7 = (idx ^ 7).wrapping_sub(1) >> 63
+    pilot m8 = (idx ^ 8).wrapping_sub(1) >> 63
+    pilot m9 = (idx ^ 9).wrapping_sub(1) >> 63
+    pilot m10 = (idx ^ 10).wrapping_sub(1) >> 63
+    pilot m11 = (idx ^ 11).wrapping_sub(1) >> 63
+    pilot m12 = (idx ^ 12).wrapping_sub(1) >> 63
+    pilot m13 = (idx ^ 13).wrapping_sub(1) >> 63
+    pilot m14 = (idx ^ 14).wrapping_sub(1) >> 63
+    pilot m15 = (idx ^ 15).wrapping_sub(1) >> 63
+    r[ro + 0] = (tab[0] & m0) | (tab[30] & m1) | (tab[60] & m2) | (tab[90] & m3) | (tab[120] & m4) | (tab[150] & m5) | (tab[180] & m6) | (tab[210] & m7) | (tab[240] & m8) | (tab[270] & m9) | (tab[300] & m10) | (tab[330] & m11) | (tab[360] & m12) | (tab[390] & m13) | (tab[420] & m14) | (tab[450] & m15)
+    r[ro + 1] = (tab[1] & m0) | (tab[31] & m1) | (tab[61] & m2) | (tab[91] & m3) | (tab[121] & m4) | (tab[151] & m5) | (tab[181] & m6) | (tab[211] & m7) | (tab[241] & m8) | (tab[271] & m9) | (tab[301] & m10) | (tab[331] & m11) | (tab[361] & m12) | (tab[391] & m13) | (tab[421] & m14) | (tab[451] & m15)
+    r[ro + 2] = (tab[2] & m0) | (tab[32] & m1) | (tab[62] & m2) | (tab[92] & m3) | (tab[122] & m4) | (tab[152] & m5) | (tab[182] & m6) | (tab[212] & m7) | (tab[242] & m8) | (tab[272] & m9) | (tab[302] & m10) | (tab[332] & m11) | (tab[362] & m12) | (tab[392] & m13) | (tab[422] & m14) | (tab[452] & m15)
+    r[ro + 3] = (tab[3] & m0) | (tab[33] & m1) | (tab[63] & m2) | (tab[93] & m3) | (tab[123] & m4) | (tab[153] & m5) | (tab[183] & m6) | (tab[213] & m7) | (tab[243] & m8) | (tab[273] & m9) | (tab[303] & m10) | (tab[333] & m11) | (tab[363] & m12) | (tab[393] & m13) | (tab[423] & m14) | (tab[453] & m15)
+    r[ro + 4] = (tab[4] & m0) | (tab[34] & m1) | (tab[64] & m2) | (tab[94] & m3) | (tab[124] & m4) | (tab[154] & m5) | (tab[184] & m6) | (tab[214] & m7) | (tab[244] & m8) | (tab[274] & m9) | (tab[304] & m10) | (tab[334] & m11) | (tab[364] & m12) | (tab[394] & m13) | (tab[424] & m14) | (tab[454] & m15)
+    r[ro + 5] = (tab[5] & m0) | (tab[35] & m1) | (tab[65] & m2) | (tab[95] & m3) | (tab[125] & m4) | (tab[155] & m5) | (tab[185] & m6) | (tab[215] & m7) | (tab[245] & m8) | (tab[275] & m9) | (tab[305] & m10) | (tab[335] & m11) | (tab[365] & m12) | (tab[395] & m13) | (tab[425] & m14) | (tab[455] & m15)
+    r[ro + 6] = (tab[6] & m0) | (tab[36] & m1) | (tab[66] & m2) | (tab[96] & m3) | (tab[126] & m4) | (tab[156] & m5) | (tab[186] & m6) | (tab[216] & m7) | (tab[246] & m8) | (tab[276] & m9) | (tab[306] & m10) | (tab[336] & m11) | (tab[366] & m12) | (tab[396] & m13) | (tab[426] & m14) | (tab[456] & m15)
+    r[ro + 7] = (tab[7] & m0) | (tab[37] & m1) | (tab[67] & m2) | (tab[97] & m3) | (tab[127] & m4) | (tab[157] & m5) | (tab[187] & m6) | (tab[217] & m7) | (tab[247] & m8) | (tab[277] & m9) | (tab[307] & m10) | (tab[337] & m11) | (tab[367] & m12) | (tab[397] & m13) | (tab[427] & m14) | (tab[457] & m15)
+    r[ro + 8] = (tab[8] & m0) | (tab[38] & m1) | (tab[68] & m2) | (tab[98] & m3) | (tab[128] & m4) | (tab[158] & m5) | (tab[188] & m6) | (tab[218] & m7) | (tab[248] & m8) | (tab[278] & m9) | (tab[308] & m10) | (tab[338] & m11) | (tab[368] & m12) | (tab[398] & m13) | (tab[428] & m14) | (tab[458] & m15)
+    r[ro + 9] = (tab[9] & m0) | (tab[39] & m1) | (tab[69] & m2) | (tab[99] & m3) | (tab[129] & m4) | (tab[159] & m5) | (tab[189] & m6) | (tab[219] & m7) | (tab[249] & m8) | (tab[279] & m9) | (tab[309] & m10) | (tab[339] & m11) | (tab[369] & m12) | (tab[399] & m13) | (tab[429] & m14) | (tab[459] & m15)
+    r[ro + 10] = (tab[10] & m0) | (tab[40] & m1) | (tab[70] & m2) | (tab[100] & m3) | (tab[130] & m4) | (tab[160] & m5) | (tab[190] & m6) | (tab[220] & m7) | (tab[250] & m8) | (tab[280] & m9) | (tab[310] & m10) | (tab[340] & m11) | (tab[370] & m12) | (tab[400] & m13) | (tab[430] & m14) | (tab[460] & m15)
+    r[ro + 11] = (tab[11] & m0) | (tab[41] & m1) | (tab[71] & m2) | (tab[101] & m3) | (tab[131] & m4) | (tab[161] & m5) | (tab[191] & m6) | (tab[221] & m7) | (tab[251] & m8) | (tab[281] & m9) | (tab[311] & m10) | (tab[341] & m11) | (tab[371] & m12) | (tab[401] & m13) | (tab[431] & m14) | (tab[461] & m15)
+    r[ro + 12] = (tab[12] & m0) | (tab[42] & m1) | (tab[72] & m2) | (tab[102] & m3) | (tab[132] & m4) | (tab[162] & m5) | (tab[192] & m6) | (tab[222] & m7) | (tab[252] & m8) | (tab[282] & m9) | (tab[312] & m10) | (tab[342] & m11) | (tab[372] & m12) | (tab[402] & m13) | (tab[432] & m14) | (tab[462] & m15)
+    r[ro + 13] = (tab[13] & m0) | (tab[43] & m1) | (tab[73] & m2) | (tab[103] & m3) | (tab[133] & m4) | (tab[163] & m5) | (tab[193] & m6) | (tab[223] & m7) | (tab[253] & m8) | (tab[283] & m9) | (tab[313] & m10) | (tab[343] & m11) | (tab[373] & m12) | (tab[403] & m13) | (tab[433] & m14) | (tab[463] & m15)
+    r[ro + 14] = (tab[14] & m0) | (tab[44] & m1) | (tab[74] & m2) | (tab[104] & m3) | (tab[134] & m4) | (tab[164] & m5) | (tab[194] & m6) | (tab[224] & m7) | (tab[254] & m8) | (tab[284] & m9) | (tab[314] & m10) | (tab[344] & m11) | (tab[374] & m12) | (tab[404] & m13) | (tab[434] & m14) | (tab[464] & m15)
+    r[ro + 15] = (tab[15] & m0) | (tab[45] & m1) | (tab[75] & m2) | (tab[105] & m3) | (tab[135] & m4) | (tab[165] & m5) | (tab[195] & m6) | (tab[225] & m7) | (tab[255] & m8) | (tab[285] & m9) | (tab[315] & m10) | (tab[345] & m11) | (tab[375] & m12) | (tab[405] & m13) | (tab[435] & m14) | (tab[465] & m15)
+    r[ro + 16] = (tab[16] & m0) | (tab[46] & m1) | (tab[76] & m2) | (tab[106] & m3) | (tab[136] & m4) | (tab[166] & m5) | (tab[196] & m6) | (tab[226] & m7) | (tab[256] & m8) | (tab[286] & m9) | (tab[316] & m10) | (tab[346] & m11) | (tab[376] & m12) | (tab[406] & m13) | (tab[436] & m14) | (tab[466] & m15)
+    r[ro + 17] = (tab[17] & m0) | (tab[47] & m1) | (tab[77] & m2) | (tab[107] & m3) | (tab[137] & m4) | (tab[167] & m5) | (tab[197] & m6) | (tab[227] & m7) | (tab[257] & m8) | (tab[287] & m9) | (tab[317] & m10) | (tab[347] & m11) | (tab[377] & m12) | (tab[407] & m13) | (tab[437] & m14) | (tab[467] & m15)
+    r[ro + 18] = (tab[18] & m0) | (tab[48] & m1) | (tab[78] & m2) | (tab[108] & m3) | (tab[138] & m4) | (tab[168] & m5) | (tab[198] & m6) | (tab[228] & m7) | (tab[258] & m8) | (tab[288] & m9) | (tab[318] & m10) | (tab[348] & m11) | (tab[378] & m12) | (tab[408] & m13) | (tab[438] & m14) | (tab[468] & m15)
+    r[ro + 19] = (tab[19] & m0) | (tab[49] & m1) | (tab[79] & m2) | (tab[109] & m3) | (tab[139] & m4) | (tab[169] & m5) | (tab[199] & m6) | (tab[229] & m7) | (tab[259] & m8) | (tab[289] & m9) | (tab[319] & m10) | (tab[349] & m11) | (tab[379] & m12) | (tab[409] & m13) | (tab[439] & m14) | (tab[469] & m15)
+    r[ro + 20] = (tab[20] & m0) | (tab[50] & m1) | (tab[80] & m2) | (tab[110] & m3) | (tab[140] & m4) | (tab[170] & m5) | (tab[200] & m6) | (tab[230] & m7) | (tab[260] & m8) | (tab[290] & m9) | (tab[320] & m10) | (tab[350] & m11) | (tab[380] & m12) | (tab[410] & m13) | (tab[440] & m14) | (tab[470] & m15)
+    r[ro + 21] = (tab[21] & m0) | (tab[51] & m1) | (tab[81] & m2) | (tab[111] & m3) | (tab[141] & m4) | (tab[171] & m5) | (tab[201] & m6) | (tab[231] & m7) | (tab[261] & m8) | (tab[291] & m9) | (tab[321] & m10) | (tab[351] & m11) | (tab[381] & m12) | (tab[411] & m13) | (tab[441] & m14) | (tab[471] & m15)
+    r[ro + 22] = (tab[22] & m0) | (tab[52] & m1) | (tab[82] & m2) | (tab[112] & m3) | (tab[142] & m4) | (tab[172] & m5) | (tab[202] & m6) | (tab[232] & m7) | (tab[262] & m8) | (tab[292] & m9) | (tab[322] & m10) | (tab[352] & m11) | (tab[382] & m12) | (tab[412] & m13) | (tab[442] & m14) | (tab[472] & m15)
+    r[ro + 23] = (tab[23] & m0) | (tab[53] & m1) | (tab[83] & m2) | (tab[113] & m3) | (tab[143] & m4) | (tab[173] & m5) | (tab[203] & m6) | (tab[233] & m7) | (tab[263] & m8) | (tab[293] & m9) | (tab[323] & m10) | (tab[353] & m11) | (tab[383] & m12) | (tab[413] & m13) | (tab[443] & m14) | (tab[473] & m15)
+    r[ro + 24] = (tab[24] & m0) | (tab[54] & m1) | (tab[84] & m2) | (tab[114] & m3) | (tab[144] & m4) | (tab[174] & m5) | (tab[204] & m6) | (tab[234] & m7) | (tab[264] & m8) | (tab[294] & m9) | (tab[324] & m10) | (tab[354] & m11) | (tab[384] & m12) | (tab[414] & m13) | (tab[444] & m14) | (tab[474] & m15)
+    r[ro + 25] = (tab[25] & m0) | (tab[55] & m1) | (tab[85] & m2) | (tab[115] & m3) | (tab[145] & m4) | (tab[175] & m5) | (tab[205] & m6) | (tab[235] & m7) | (tab[265] & m8) | (tab[295] & m9) | (tab[325] & m10) | (tab[355] & m11) | (tab[385] & m12) | (tab[415] & m13) | (tab[445] & m14) | (tab[475] & m15)
+    r[ro + 26] = (tab[26] & m0) | (tab[56] & m1) | (tab[86] & m2) | (tab[116] & m3) | (tab[146] & m4) | (tab[176] & m5) | (tab[206] & m6) | (tab[236] & m7) | (tab[266] & m8) | (tab[296] & m9) | (tab[326] & m10) | (tab[356] & m11) | (tab[386] & m12) | (tab[416] & m13) | (tab[446] & m14) | (tab[476] & m15)
+    r[ro + 27] = (tab[27] & m0) | (tab[57] & m1) | (tab[87] & m2) | (tab[117] & m3) | (tab[147] & m4) | (tab[177] & m5) | (tab[207] & m6) | (tab[237] & m7) | (tab[267] & m8) | (tab[297] & m9) | (tab[327] & m10) | (tab[357] & m11) | (tab[387] & m12) | (tab[417] & m13) | (tab[447] & m14) | (tab[477] & m15)
+    r[ro + 28] = (tab[28] & m0) | (tab[58] & m1) | (tab[88] & m2) | (tab[118] & m3) | (tab[148] & m4) | (tab[178] & m5) | (tab[208] & m6) | (tab[238] & m7) | (tab[268] & m8) | (tab[298] & m9) | (tab[328] & m10) | (tab[358] & m11) | (tab[388] & m12) | (tab[418] & m13) | (tab[448] & m14) | (tab[478] & m15)
+    r[ro + 29] = (tab[29] & m0) | (tab[59] & m1) | (tab[89] & m2) | (tab[119] & m3) | (tab[149] & m4) | (tab[179] & m5) | (tab[209] & m6) | (tab[239] & m7) | (tab[269] & m8) | (tab[299] & m9) | (tab[329] & m10) | (tab[359] & m11) | (tab[389] & m12) | (tab[419] & m13) | (tab[449] & m14) | (tab[479] & m15)
+}
+
 -- r = 1 (Montgomery form) in GF(p).
 task kk_p256_f_one(r: List<int>, ro: int) -> void {
     r[ro + 0] = 16777216

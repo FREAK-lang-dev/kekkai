@@ -16,8 +16,8 @@
 -- ===================================================================
 
 use self::core::{kk_wipe_list, kk_zeros}
-use self::p256::{kk_p256_f_mul, kk_p256_f_sq, kk_p256_f_add, kk_p256_f_sub, kk_p256_f_frombytes, kk_p256_f_tolist, kk_p256_f_inv, kk_p256_f_sqrt, kk_p256_f_copy, kk_p256_n_mul, kk_p256_n_add, kk_p256_n_frombytes, kk_p256_n_tolist, kk_p256_n_inv, kk_p256_add, kk_p256_double, kk_p256_f_one, kk_p256_f_b, kk_p256_gx, kk_p256_gy}
-use self::p384::{kk_p384_f_mul, kk_p384_f_sq, kk_p384_f_add, kk_p384_f_sub, kk_p384_f_frombytes, kk_p384_f_tolist, kk_p384_f_inv, kk_p384_f_sqrt, kk_p384_f_copy, kk_p384_n_mul, kk_p384_n_add, kk_p384_n_frombytes, kk_p384_n_tolist, kk_p384_n_inv, kk_p384_add, kk_p384_double, kk_p384_f_one, kk_p384_f_b, kk_p384_gx, kk_p384_gy}
+use self::p256::{kk_p256_f_mul, kk_p256_f_sq, kk_p256_f_add, kk_p256_f_sub, kk_p256_f_frombytes, kk_p256_f_tolist, kk_p256_f_inv, kk_p256_f_sqrt, kk_p256_f_copy, kk_p256_n_mul, kk_p256_n_add, kk_p256_n_frombytes, kk_p256_n_tolist, kk_p256_n_inv, kk_p256_add, kk_p256_double, kk_p256_f_one, kk_p256_f_b, kk_p256_gx, kk_p256_gy, kk_p256_select}
+use self::p384::{kk_p384_f_mul, kk_p384_f_sq, kk_p384_f_add, kk_p384_f_sub, kk_p384_f_frombytes, kk_p384_f_tolist, kk_p384_f_inv, kk_p384_f_sqrt, kk_p384_f_copy, kk_p384_n_mul, kk_p384_n_add, kk_p384_n_frombytes, kk_p384_n_tolist, kk_p384_n_inv, kk_p384_add, kk_p384_double, kk_p384_f_one, kk_p384_f_b, kk_p384_gx, kk_p384_gy, kk_p384_select}
 
 -- ------------------------------------------------------------- sizes
 
@@ -146,36 +146,15 @@ task kk_ec_base(c: int, p: List<int>, po: int) -> void {
 }
 
 -- r = tab entry idx (0..15) of 16 points, picked with masks: every entry
--- is read, and idx only ever goes into mask arithmetic.
+-- is read, and idx only ever goes into mask arithmetic (generated
+-- straight-line: kk_p256_select, kk_p384_select).
 task kk_ec_select(c: int, r: List<int>, ro: int, tab: List<int>, idx: int) -> void {
-    pilot s = kk_ec_point(c)
-    pilot mut k = 0
-    repeat while k < s {
-        r[ro + k] = 0
-        k += 1
-    }
-    pilot mut j = 0
-    repeat while j < 16 {
-        pilot m = ((idx ^ j) - 1) >> 63
-        pilot base = j * s
-        k = 0
-        repeat while k < s {
-            r[ro + k] = r[ro + k] | (tab[base + k] & m)
-            k += 1
-        }
-        j += 1
-    }
+    if c == 256 { kk_p256_select(r, ro, tab, idx) } else { kk_p384_select(r, ro, tab, idx) }
 }
 
--- r = [k]p for the big-endian scalar bytes k (kk_ec_bytes(c) of them,
--- any value). Constant time in k: a table of 0p .. 15p, then for every
--- 4-bit window from the top 4 doublings and one addition of the entry
--- the window picks (kk_ec_select). The formulas are complete, so the
--- point at infinity in the accumulator or the table needs no branch.
--- r may alias p.
-task kk_ec_scalarmult(c: int, r: List<int>, ro: int, p: List<int>, po: int, k: List<int>) -> void {
+-- tab[j s ..] = [j]p for j = 0 .. 15 (s = kk_ec_point(c)).
+task kk_ec_table(c: int, tab: List<int>, p: List<int>, po: int) -> void {
     pilot s = kk_ec_point(c)
-    pilot tab = kk_zeros(16 * s)
     kk_ec_identity(c, tab, 0)
     pilot mut i = 0
     repeat while i < s {
@@ -191,6 +170,24 @@ task kk_ec_scalarmult(c: int, r: List<int>, ro: int, p: List<int>, po: int, k: L
         }
         j += 1
     }
+}
+
+-- The 4-bit window w (0 = the top one) of big-endian scalar bytes k.
+task kk_ec_window(k: List<int>, w: int) -> int {
+    pilot byte = k[w >> 1]
+    give back (byte >> (4 - 4 * (w & 1))) & 15
+}
+
+-- r = [k]p for the big-endian scalar bytes k (kk_ec_bytes(c) of them,
+-- any value). Constant time in k: a table of 0p .. 15p, then for every
+-- 4-bit window from the top 4 doublings and one addition of the entry
+-- the window picks (kk_ec_select). The formulas are complete, so the
+-- point at infinity in the accumulator or the table needs no branch.
+-- r may alias p.
+task kk_ec_scalarmult(c: int, r: List<int>, ro: int, p: List<int>, po: int, k: List<int>) -> void {
+    pilot s = kk_ec_point(c)
+    pilot tab = kk_zeros(16 * s)
+    kk_ec_table(c, tab, p, po)
     pilot acc = kk_zeros(2 * s)
     kk_ec_identity(c, acc, 0)
     pilot nb = kk_ec_bytes(c)
@@ -200,13 +197,11 @@ task kk_ec_scalarmult(c: int, r: List<int>, ro: int, p: List<int>, po: int, k: L
         kk_ec_double(c, acc, 0, acc, 0)
         kk_ec_double(c, acc, 0, acc, 0)
         kk_ec_double(c, acc, 0, acc, 0)
-        pilot byte = k[w >> 1]
-        pilot nib = (byte >> (4 - 4 * (w & 1))) & 15
-        kk_ec_select(c, acc, s, tab, nib)
+        kk_ec_select(c, acc, s, tab, kk_ec_window(k, w))
         kk_ec_add(c, acc, 0, acc, 0, acc, s)
         w += 1
     }
-    i = 0
+    pilot mut i = 0
     repeat while i < s {
         r[ro + i] = acc[i]
         i += 1

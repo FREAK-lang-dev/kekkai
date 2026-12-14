@@ -916,6 +916,20 @@ def gen_points(pre, C):
     return out
 
 
+def gen_select(pre, C):
+    """r = tab[idx] for a table of 16 points: every entry read, each limb
+    an OR of the entries masked by (idx == j), so which entry is taken
+    shows in no branch and no index. One store per limb."""
+    s = 3 * C.F.L
+    body = [f"    pilot m{j} = (idx ^ {j}).wrapping_sub(1) >> 63" for j in range(16)]
+    for k in range(s):
+        terms = " | ".join(f"(tab[{j * s + k}] & m{j})" for j in range(16))
+        body.append(f"    r[ro + {k}] = {terms}")
+    return [task(f"{pre}_select(r: List<int>, ro: int, tab: List<int>, idx: int) -> void",
+                 f"-- r = entry idx (0 .. 15) of a table of 16 points of {s} limbs at tab[0 ..),\n"
+                 "-- in constant time: all 16 are read and masked.", body)]
+
+
 def lit_task(name, F, v, doc):
     body = [f"    r[ro + {i}] = {x}" for i, x in enumerate(to_limbs(v, F.L))]
     return task(f"{name}(r: List<int>, ro: int) -> void", f"-- r = {doc}.", body)
@@ -950,6 +964,7 @@ def generate(bits):
     out += gen_field(f"{pre}_f", F, "p")
     out += gen_field(f"{pre}_n", N, "n")
     out += gen_points(pre, C)
+    out += gen_select(pre, C)
     out.append(lit_task(f"{pre}_f_one", F, F.mont(1), "1 (Montgomery form) in GF(p)"))
     out.append(lit_task(f"{pre}_f_b", F, F.mont(C.b), "the curve's b (Montgomery form)"))
     out.append(lit_task(f"{pre}_gx", F, F.mont(C.gx), "x of the base point G (Montgomery form)"))
