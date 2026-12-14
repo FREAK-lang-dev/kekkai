@@ -67,6 +67,12 @@ BRANCH_FREE = {
     # BLAKE2b compression and Argon2's G, generated whole (the list reads
     # and writes are at public offsets).
     "blake2block": ("argon2", ("kk_blake2b_compress", "kk_argon2_g", "kk_argon2_gx")),
+    # GF(2^255 - 19) and the Ed25519 point formulas, generated straight-line.
+    # The ladder and the scalar multiplications loop on public counters
+    # around the same circuits, so they aren't listed.
+    "fe25519": ("ed25519", (
+        "kk_fe_mul", "kk_fe_sq", "kk_fe_add", "kk_fe_sub", "kk_fe_neg",
+        "kk_fe_frombytes", "kk_fe_tolist", "kk_ge_add", "kk_ge_double")),
 }
 # An x86 conditional jump: mnemonic and target address.
 X86_JCC = re.compile(r"^\s*[0-9a-f]+:\s+(j(?!mp\b)[a-z]+)\s+([0-9a-f]+)\b")
@@ -82,7 +88,8 @@ X86_JMP = re.compile(r"^\s*[0-9a-f]+:\s+jmp\s+([0-9a-f]+)\b")
 # Environment variables that put a test into differential mode.
 DIFFERENTIAL_ENV = ("KEKKAI_FIPS202_FILE", "KEKKAI_FIPS203_DIR", "KEKKAI_FIPS180_FILE",
                     "KEKKAI_FIPS198_FILE", "KEKKAI_HKDF_FILE", "KEKKAI_PBKDF2_FILE",
-                    "KEKKAI_AEAD_FILE", "KEKKAI_GCM_FILE", "KEKKAI_ARGON2_FILE")
+                    "KEKKAI_AEAD_FILE", "KEKKAI_GCM_FILE", "KEKKAI_ARGON2_FILE",
+                    "KEKKAI_X25519_FILE", "KEKKAI_ED25519_FILE")
 # Per-run limits: a hung program fails instead of stalling the run.
 BUILD_TIMEOUT_S = 600
 RUN_TIMEOUT_S = 1800
@@ -320,19 +327,28 @@ def reaches_trap(body, by_address, target):
 # null before the release call. Only that exact shape is exempt:
 #   test %R,%R ; je SKIP ; mov %R,%rdi ; <epilogue> ; call/jmp release
 # (or jne to the release side), where <epilogue> is only stack-pointer
-# adds and pops, and the skip side doesn't release within the window.
+# adds and pops; the `mov` is absent when %R is %rdi itself, and a load of
+# another register may sit between the test and the jump. The skip side
+# must not release %R: it may only be the epilogue, `ret`, or the next
+# handle's exit in a chain of them (a load into %rdi, test, je/jne and the
+# release of a different handle), within the window.
 RELEASE_CALL = re.compile(r"^\s*[0-9a-f]+:\s+(call|jmp)\s+[0-9a-f]+\s+<freak_v3_array_release>\s*$")
 HANDLE_TEST = re.compile(r"^\s*[0-9a-f]+:\s+test\s+(%\w+),\1\s*$")
 EPILOGUE = re.compile(r"^\s*[0-9a-f]+:\s+(pop\s+%\w+|add\s+\$0x[0-9a-f]+,%rsp)\s*$")
 RELEASE_WINDOW = 10
+HANDLE_LOAD = re.compile(r"^\s*[0-9a-f]+:\s+mov\s+[^,]+,(%\w+)\s*$")
 
 
 def releases_handle(body, start, reg):
     """body[start] is `mov reg,%rdi`, then only epilogue instructions, then
     the array-release call or tail jump, within RELEASE_WINDOW lines."""
-    if start >= len(body) or not re.match(rf"^\s*[0-9a-f]+:\s+mov\s+{re.escape(reg)},%rdi\s*$", body[start]):
+    if start >= len(body):
         return False
-    for line in body[start + 1:start + RELEASE_WINDOW]:
+    if reg != "%rdi":
+        if not re.match(rf"^\s*[0-9a-f]+:\s+mov\s+{re.escape(reg)},%rdi\s*$", body[start]):
+            return False
+        start += 1
+    for line in body[start:start + RELEASE_WINDOW]:
         if RELEASE_CALL.match(line):
             return True
         if not EPILOGUE.match(line):
@@ -345,6 +361,13 @@ def is_handle_release_edge(body, by_address, index, target):
     to the array release (releases_handle) and whose other side doesn't
     release within the window."""
     m = HANDLE_TEST.match(body[index - 1]) if index > 0 else None
+    if m is None and index > 1:
+        # The scheduler may put the next handle's load between the test and
+        # the jump: a plain `mov` (no flags) into another register.
+        load = HANDLE_LOAD.match(body[index - 1])
+        m = HANDLE_TEST.match(body[index - 2])
+        if load is None or (m is not None and load.group(1) == m.group(1)):
+            m = None
     if m is None or target not in by_address:
         return False
     jcc = X86_JCC.match(body[index]).group(1)
@@ -352,7 +375,41 @@ def is_handle_release_edge(body, by_address, index, target):
     release_side, skip_side = (fall, taken) if jcc == "je" else (taken, fall)
     if not releases_handle(body, release_side, m.group(1)):
         return False
-    return not any(RELEASE_CALL.match(line) for line in body[skip_side:skip_side + RELEASE_WINDOW])
+    return skip_side_keeps_handle(body, skip_side, m.group(1))
+
+
+SKIP_LOAD_RDI = re.compile(r"^\s*[0-9a-f]+:\s+mov\s+(\S+),%rdi\s*$")
+SKIP_TEST = re.compile(r"^\s*[0-9a-f]+:\s+test\s+%\w+,%\w+\s*$")
+SKIP_JCC = re.compile(r"^\s*[0-9a-f]+:\s+j(e|ne)\s+[0-9a-f]+\b")
+RET = re.compile(r"^\s*[0-9a-f]+:\s+ret\b")
+# A chain of exits for a few list parameters is longer than one exit.
+SKIP_WINDOW = 4 * RELEASE_WINDOW
+
+
+def skip_side_keeps_handle(body, start, reg):
+    """The skip side of a handle-release edge never releases the tested
+    handle `reg`: only the epilogue, `ret`, or another handle's release exit
+    (load into %rdi, test, je/jne, release of a different value) may follow,
+    and it must end in `ret` or a release tail jump within SKIP_WINDOW."""
+    rdi_holds = reg == "%rdi"
+    for line in body[start:start + SKIP_WINDOW]:
+        if RET.match(line):
+            return True
+        call = RELEASE_CALL.match(line)
+        if call:
+            if rdi_holds:
+                return False
+            if call.group(1) == "jmp":
+                return True
+            continue
+        load = SKIP_LOAD_RDI.match(line)
+        if load:
+            rdi_holds = load.group(1) == reg
+            continue
+        if EPILOGUE.match(line) or SKIP_TEST.match(line) or SKIP_JCC.match(line):
+            continue
+        return False
+    return False
 
 
 def self_check_branch_classifier():
@@ -377,6 +434,31 @@ def self_check_branch_classifier():
     both = body("test   %rbx,%rbx", "je     110", "mov    %rbx,%rdi", release,
                 "mov    %rbx,%rdi", release)
     assert classify_branches(both)[1] == ["je"], "the skip side must not release"
+    # The C backend's exit for three list parameters at -O3: two handles
+    # loaded straight into %rdi, the last one released by a tail jump.
+    chain = body("mov    0x28(%rsp),%rdi", "test   %rdi,%rdi", "je     110",
+                 "call   9000 <freak_v3_array_release>", "mov    0x30(%rsp),%rdi",
+                 "test   %rdi,%rdi", "je     120", "call   9000 <freak_v3_array_release>",
+                 "test   %r14,%r14", "je     138", "mov    %r14,%rdi", "add    $0x98,%rsp",
+                 "pop    %rbx", release, "add    $0x98,%rsp", "pop    %rbx", "ret")
+    assert classify_branches(chain) == ([], []), "a chain of handle-release exits must be exempt"
+    # The next handle's load scheduled between the test and the jump.
+    sched = body("mov    0x338(%rsp),%rdi", "test   %rdi,%rdi", "mov    0x330(%rsp),%rbx",
+                 "je     114", "call   9000 <freak_v3_array_release>", "test   %rbx,%rbx",
+                 "je     12c", "mov    %rbx,%rdi", "add    $0x98,%rsp", "pop    %rbx", release,
+                 "add    $0x98,%rsp", "pop    %rbx", "ret")
+    assert classify_branches(sched) == ([], []), "a load between test and jump is allowed"
+    clobber = body("test   %rdi,%rdi", "mov    0x330(%rsp),%rdi", "je     110",
+                   "call   9000 <freak_v3_array_release>", "ret")
+    assert classify_branches(clobber)[1] == ["je"], "the load must not replace the tested handle"
+    # The skip side reaches a release of the tested handle (%rdi kept).
+    keep = body("mov    0x28(%rsp),%rdi", "test   %rdi,%rdi", "je     110",
+                "call   9000 <freak_v3_array_release>", "call   9000 <freak_v3_array_release>", "ret")
+    assert classify_branches(keep)[1] == ["je"], "the skip side must not release the tested handle"
+    # Work on the skip side (not epilogue / another exit) counts.
+    busy = body("test   %rbx,%rbx", "je     110", "mov    %rbx,%rdi", release,
+                "xor    %rax,%r12", "ret")
+    assert classify_branches(busy)[1] == ["je"], "the skip side may only be an exit"
 
 
 def classify_branches(body):
