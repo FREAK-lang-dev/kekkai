@@ -41,12 +41,15 @@ needs a new run.
 | `test:argon2` | RFC 7693 Appendix A and hashlib BLAKE2b answers (empty, one block, multi-block, 1- to 64-byte digests), RFC 9106 §5.3, pyca Argon2id known answers (smallest parameters, a 100-byte tag over two lanes with secret and ad, 1 MiB), each input and parameter changes the tag, refusals for every bound, short salts, aliasing, failed buffers and no room | `tests/argon2_test.fk` |
 | `test:x25519` | RFC 7748 §5.2 vectors, 1 and 1000 iterations, §6.1 Diffie-Hellman, all 518 Wycheproof X25519 cases (the 31 all-zero results refused, every other shared secret equal), short inputs, aliasing, no-room and failed-buffer refusals, key pairs that agree | `tests/x25519_test.fk` |
 | `test:ed25519` | RFC 8032 §7.1 TEST 1-3 (keys, signatures, verify), all 210 Wycheproof Ed25519 cases (valid verify, invalid refused, small-order public keys refused, mixed-order keys counted), every one of 512 signature bit flips and 16 message bit flips refused, S + L refused, key pairs sign and verify | `tests/ed25519_test.fk` |
+| `test:ecdh` | P-256 1G, 2G, (n - 1)G and P-384 1G public keys, all 1145 Wycheproof ECDH cases on P-256/P-384 (invalid, off-curve and wrong-curve peer keys refused, compressed keys decoded, every other shared secret equal), private keys 0 and n refused, bad sizes, aliasing, no-room and failed-buffer refusals, key pairs that agree | `tests/ecdh_test.fk` |
+| `test:ecdsa` | RFC 6979 A.2.5 and A.2.6 (P-256 and P-384 with SHA-256/384/512, 12 signatures equal byte for byte), the RFC's public keys, all 3748 Wycheproof ECDSA cases over SHA-256/384/512 in DER and P1363 (valid verify, every BER, extra-zero, negative, out-of-range and trailing-byte encoding refused), signatures Kekkai makes for the differential keys equal byte for byte, refusals | `tests/ecdsa_test.fk` |
+| `test:rsa` | all 1119 Wycheproof RSASSA-PSS cases with SHA-256/384/512 (2048, 3072 and 4096 bits, salts of 0 to 64 bytes, MGF1 hashes; valid verify, invalid refused), a changed byte in every 64th valid signature refused, key-size and exponent refusals | `tests/rsa_test.fk` |
 | `test:readme` | the README's ML-KEM and HMAC/HKDF examples compile and give the printed answers | `tests/readme_example.fk` |
 | `test:entropy` | the OS randomness path fills and refuses bad sizes | `tests/entropy_test.fk` |
 | `trap:*` (11) | overflow on `+ - *` and negation, division and remainder by zero, `INT_MIN / -1`, list index out of bounds (get, set, negative) and use of a released buffer each stop the program before it goes on | `qual/traps/*.fk` |
 | `entropy:*` (2) | with the OS generator failing (getrandom EIO; no source at all), the program stops between BEFORE and AFTER: nothing random is handed out | `qual/entropy/*.c` (LD_PRELOAD) |
 | `ct-shape:canary` | the shape check still sees a secret-dependent loop (if it doesn't, every shape result is void) | `qual/ct/canary.fk` |
-| `ct-shape:kekkai::core`, `::mlkem`, `::aesblock`, `::blake2block`, `::fe25519` | the listed helpers secrets pass through (incl. the packed-polynomial slot helpers, the AES S-box circuit in `kk_aes_sub_word`, round-key bitslicing, the unrolled GHASH multiply, BLAKE2b and Argon2's G, the GF(2^255 - 19) operations and the Ed25519 point add / double) compile to code whose only conditional jumps are overflow-trap edges and the C backend's list-handle release exits (a null test of the parameter handle itself, a public value, followed only by its release, the epilogue or the next handle's exit); a listed helper with no out-of-line body (inlined everywhere) makes the group "not testable", not a pass | `BRANCH_FREE` in `qual/run_qual.py` |
+| `ct-shape:kekkai::core`, `::mlkem`, `::aesblock`, `::blake2block`, `::fe25519`, `::p256`, `::p384` | the listed helpers secrets pass through (incl. the packed-polynomial slot helpers, the AES S-box circuit in `kk_aes_sub_word`, round-key bitslicing, the unrolled GHASH multiply, BLAKE2b and Argon2's G, the GF(2^255 - 19) operations, the Ed25519 point add / double, and for P-256/P-384 the GF(p) and GF(n) operations, the inversion chains and the complete point add / double) compile to code whose only conditional jumps are overflow-trap edges and the C backend's list-handle releases (a null test of the handle itself, a public value: at exit followed only by its release, the epilogue, a bool result or the next handle's exit; mid-function a jump over exactly one release of a call argument); a listed helper with no out-of-line body (inlined everywhere) makes the group "not testable", not a pass | `BRANCH_FREE` in `qual/run_qual.py` |
 
 ## Differential runs
 
@@ -79,6 +82,20 @@ every case:
 
 - `gcm`: the same for AES-GCM with random 16-, 24- and 32-byte keys
   (pyca/cryptography and PyCryptodome).
+
+- `ecdh`: P-256 and P-384 key agreement by pyca/cryptography and
+  PyCryptodome (both must give the same secret); a fifth of the cases use
+  a broken peer key (a changed coordinate, so off the curve), which Kekkai
+  must refuse.
+
+- `ecdsa`: each case signs a random message with pyca/cryptography's
+  deterministic ECDSA (RFC 6979) and PyCryptodome's `deterministic-rfc6979`
+  mode, which must agree byte for byte; Kekkai verifies the DER and P1363
+  forms, refuses a changed signature, and makes the same signature itself.
+
+- `rsa`: RSASSA-PSS signatures from pyca/cryptography for 2048-bit keys
+  (e = 65537 and e = 3), 3072, 4096 and a 2056-bit modulus,
+  checked by PyCryptodome; Kekkai verifies them and refuses changed ones.
 
 - `argon2`: random Argon2id parameters against pyca/cryptography; the
   cases without secret or associated data also against argon2-cffi (the
@@ -176,7 +193,26 @@ Slice 3 exit item; not a measurement):
   stack can't be wiped (the same as ref10); lists that held them are
   zeroed.
 
-Not covered: the shape check doesn't inspect the SHA-2, ChaCha20, AES-CTR, X25519 ladder or scalar multiplication loop functions (their
+- **P-256 / P-384** (`p256`, `p384` generated, `ecp`, `ecdh`, `ecdsa`):
+  field elements are 28-bit limbs in Montgomery form, always canonical
+  (reduction and the final subtract are masked), and the generator's
+  model checks that no intermediate passes 2^63 (largest 2^60). Inversion
+  and square roots are fixed square-and-multiply chains for the public
+  exponents p - 2, n - 2 and (p + 1) / 4. The point formulas are
+  Renes-Costello-Batina's complete ones (a = -3), so no input (infinity,
+  P = Q, P = -Q) takes another path. Scalar multiplication runs every
+  4-bit window of the full scalar (4 doublings and one addition each) and
+  reads all 16 table entries with masks (`kk_ec_select`). Private keys
+  are range-checked with the generated constant-time reduction; only the
+  verdict (refused or not) is branched on. ECDSA nonces come from RFC
+  6979's HMAC-DRBG, its candidate check is the same reduction, and s is
+  computed with the generated GF(n) operations and inversion. The
+  rejection loop in the nonce reveals only how many candidates were
+  discarded, which says nothing about the one kept. ECDSA verification,
+  ECDH peer-key validation and RSA-PSS work on public data and may take
+  data-dependent time. Scratch lists that held secrets are zeroed.
+
+Not covered: the shape check doesn't inspect the SHA-2, ChaCha20, AES-CTR, X25519 ladder, `kk_ec_select` or scalar multiplication loop functions (their
 loop branch is public, but the check can't tell public branches from
 secret ones), and no statistical timing test has run (plan §6 layer D).
 
