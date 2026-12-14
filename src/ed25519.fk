@@ -9,7 +9,8 @@
 -- The private key is the 32-byte seed of RFC 8032 §5.1.5. Every call
 -- answers false (and appends nothing) for a bad argument: a key or
 -- signature of the wrong length, a buffer whose status isn't 0, an output
--- that aliases an input, or a seed output that would have to grow.
+-- that aliases an input, or a seed output that would have to grow (an
+-- empty one is reserved to 32 bytes before the first seed byte goes in).
 -- Hashed inputs (seed, message, public key, and the signature, whose R
 -- half is hashed) are hashed whatever their read position, and are left
 -- at read position 0, like every other Kekkai input that goes through a
@@ -323,6 +324,7 @@ task kk_ed25519_keypair(seed_out: ByteBuffer, public_out: ByteBuffer) -> bool {
     if fine { fine = kk_ed25519_public(seed, public_out) }
     if fine {
         pilot mut so = seed_out
+        so.reserve(so.length() + 32)
         pilot mut i = 0
         repeat while i < 32 {
             so.write_byte(seed.byte_at(i))
