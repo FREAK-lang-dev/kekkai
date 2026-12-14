@@ -1,0 +1,127 @@
+-- RSASSA-PSS verification (RFC 8017 §8.1.2), Slice 4 exit gate:
+--   * Wycheproof rsa_pss 2048/3072/4096-bit sets with SHA-256/384/512 and
+--     the misc parameter set (MGF1 hash and salt length varied; pinned in
+--     docs/standards.md, vectors/rsa-pss-wycheproof.txt): every valid
+--     signature verifies, every invalid one is refused.
+--   * Refusals: keys outside 2048..4096 bits, even moduli, e of 1 or
+--     even or not below n, signatures of the wrong length or not below n,
+--     unknown hashes; one-byte changes in message and signature.
+use std::test::{test_assert, test_assert_int}
+use self::core::{kk_unhex}
+use self::rsa::{kk_rsa_pss_verify, kk_rsa_pss_verify_params}
+
+task unhex(h: word) -> ByteBuffer {
+    pilot b = ByteBuffer::new()
+    if h != "-" { test_assert("hex " + h, kk_unhex(h, b)) }
+    give back b
+}
+
+-- A copy of buf with byte i xored with x.
+task flip(buf: ByteBuffer, i: int, x: int) -> ByteBuffer {
+    pilot mut b = ByteBuffer::new()
+    pilot mut k = 0
+    repeat while k < buf.length() {
+        pilot mut v = buf.byte_at(k)
+        if k == i { v = v ^ x }
+        b.write_byte(v)
+        k += 1
+    }
+    give back b
+}
+
+-- Every case: <hash> <mgf hash> <salt> <n> <e> <msg> <sig> <result> <flags>.
+task wycheproof_checks(path: word) -> int {
+    pilot body = fs::read(path)
+    test_assert("vector file read: " + path, body.byte_length() > 0)
+    pilot mut count = 0
+    pilot mut tampered = 0
+    for each line in body.split("\n") {
+        if line == "" { continue }
+        pilot f = line.split(" ")
+        test_assert_int("vector fields", 9, f.length())
+        test_assert("known result " + f[7], f[7] == "valid" or f[7] == "invalid")
+        pilot h = f[0].to_int()
+        pilot mgf = f[1].to_int()
+        pilot slen = f[2].to_int()
+        pilot n = unhex(f[3])
+        pilot e = unhex(f[4])
+        pilot m = unhex(f[5])
+        pilot sig = unhex(f[6])
+        pilot good = kk_rsa_pss_verify_params(h, mgf, slen, n, e, m, sig)
+        if f[7] == "valid" {
+            test_assert("wycheproof valid verifies: " + f[8], good)
+            if h == mgf and slen == h / 8 {
+                test_assert("TLS parameters verify", kk_rsa_pss_verify(h, n, e, m, sig))
+            }
+            -- Every 64th valid case: one changed byte anywhere is refused.
+            if (count & 63) == 0 {
+                test_assert("changed signature refused", not kk_rsa_pss_verify_params(h, mgf, slen, n, e, m, flip(sig, sig.length() - 1 - (count % sig.length()), 1)))
+                test_assert("other salt length refused", not kk_rsa_pss_verify_params(h, mgf, slen + 1, n, e, m, sig))
+                if m.length() > 0 {
+                    test_assert("changed message refused", not kk_rsa_pss_verify_params(h, mgf, slen, n, e, flip(m, 0, 0x80), sig))
+                }
+                tampered += 1
+            }
+        } else {
+            test_assert("wycheproof invalid refused: " + f[8], not good)
+        }
+        n.release()
+        e.release()
+        m.release()
+        sig.release()
+        count += 1
+    }
+    test_assert("tampered cases ran", tampered > 5)
+    give back count
+}
+
+task refusals() -> void {
+    -- A valid 2048-bit case (the first vector) to vary.
+    pilot body = fs::read("vectors/rsa-pss-wycheproof.txt")
+    pilot f = body.split("\n")[0].split(" ")
+    pilot h = f[0].to_int()
+    pilot n = unhex(f[3])
+    pilot e = unhex(f[4])
+    pilot m = unhex(f[5])
+    pilot sig = unhex(f[6])
+    test_assert("base case verifies", kk_rsa_pss_verify_params(h, f[1].to_int(), f[2].to_int(), n, e, m, sig))
+    pilot mgf = f[1].to_int()
+    pilot slen = f[2].to_int()
+    test_assert("SHA-224 refused", not kk_rsa_pss_verify_params(224, mgf, slen, n, e, m, sig))
+    test_assert("negative salt refused", not kk_rsa_pss_verify_params(h, mgf, 0 - 1, n, e, m, sig))
+    test_assert("even modulus refused", not kk_rsa_pss_verify_params(h, mgf, slen, flip(n, n.length() - 1, 1), e, m, sig))
+    test_assert("e = 1 refused", not kk_rsa_pss_verify_params(h, mgf, slen, n, unhex("01"), m, sig))
+    test_assert("even e refused", not kk_rsa_pss_verify_params(h, mgf, slen, n, unhex("010000"), m, sig))
+    test_assert("e = n refused", not kk_rsa_pss_verify_params(h, mgf, slen, n, n, m, sig))
+    test_assert("signature = n refused", not kk_rsa_pss_verify_params(h, mgf, slen, n, e, m, n))
+    pilot mut long = ByteBuffer::new()
+    long.write_byte(0)
+    pilot mut k = 0
+    repeat while k < sig.length() {
+        long.write_byte(sig.byte_at(k))
+        k += 1
+    }
+    test_assert("signature with a leading zero refused", not kk_rsa_pss_verify_params(h, mgf, slen, n, e, m, long))
+    -- A 1024-bit modulus (the top half of n) is below the minimum.
+    pilot mut small = ByteBuffer::new()
+    k = 0
+    repeat while k < 129 {
+        small.write_byte(n.byte_at(k))
+        k += 1
+    }
+    small.write_byte(1)
+    test_assert("1024-bit key refused", not kk_rsa_pss_verify_params(h, mgf, slen, small, e, m, sig))
+    test_assert_int("inputs keep position", 0, n.position() + e.position() + m.position() + sig.position())
+}
+
+task main() {
+    pilot diff_file = process::env("KEKKAI_RSA_FILE")
+    if diff_file != "" {
+        pilot cases = wycheproof_checks(diff_file)
+        say "kekkai rsa differential: " + cases.to_word() + " cases agree"
+        give back
+    }
+    refusals()
+    test_assert_int("wycheproof rsa-pss cases", 1119, wycheproof_checks("vectors/rsa-pss-wycheproof.txt"))
+    say "rsa: PASS"
+}
