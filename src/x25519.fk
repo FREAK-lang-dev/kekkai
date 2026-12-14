@@ -14,9 +14,11 @@
 -- Every call answers false (and appends nothing) for a bad argument: an
 -- input that isn't exactly 32 bytes, a buffer whose status isn't 0, an
 -- output that aliases an input, or an output for a secret (the shared
--- secret, the private key) that would have to grow: a move would leave
--- the old storage unwiped, so give secrets an empty buffer with room
--- (kk_secret_buffer). Public keys may go into any buffer, growing it.
+-- secret, the private key) that already holds bytes and would have to
+-- grow: moving them would leave the old storage unwiped. An empty secret
+-- output may grow (there is nothing in it to leave behind);
+-- kk_secret_buffer(32) gives one that never has to. Public keys may go
+-- into any buffer, growing it.
 -- Inputs keep their read positions (they are read with byte_at).
 --
 -- The Montgomery ladder (generated into kekkai::fe25519, state in
