@@ -26,9 +26,9 @@
 -- handles only public data and uses the same routine.
 -- ===================================================================
 
-use self::fe25519::{kk_fe_mul, kk_fe_sq, kk_fe_add, kk_fe_sub, kk_fe_neg, kk_fe_frombytes, kk_fe_tolist, kk_fe_cmov, kk_fe_copy, kk_fe_set, kk_fe_d, kk_fe_d2, kk_fe_sqrtm1, kk_fe_base_x, kk_fe_base_y}
+use self::fe25519::{kk_fe_mul, kk_fe_sq, kk_fe_add, kk_fe_sub, kk_fe_neg, kk_fe_frombytes, kk_fe_tolist, kk_fe_copy, kk_fe_set, kk_fe_d, kk_fe_sqrtm1, kk_fe_base_x, kk_fe_base_y, kk_ge_add, kk_ge_double, kk_ge_scalarmult_table}
 use self::x25519::{kk_fe_invert, kk_fe_pow22523}
-use self::core::{kk_wipe_list, kk_wipe_bytes, kk_zeros, kk_same_buffer, kk_room_for, kk_ct_eq_mask}
+use self::core::{kk_wipe_list, kk_wipe_bytes, kk_zeros, kk_same_buffer, kk_room_for}
 use self::sha2::{kk_sha2_init, kk_sha2_absorb, kk_sha2_absorb_range, kk_sha2_final}
 use self::random::{kk_random_fill}
 
@@ -120,24 +120,6 @@ pilot KK_GE_Y = 10
 pilot KK_GE_Z = 20
 pilot KK_GE_T = 30
 
--- Workspace for the point formulas: eight temporaries, then constants.
-pilot KK_EW_A = 0
-pilot KK_EW_B = 10
-pilot KK_EW_C = 20
-pilot KK_EW_D = 30
-pilot KK_EW_E = 40
-pilot KK_EW_F = 50
-pilot KK_EW_G = 60
-pilot KK_EW_H = 70
-pilot KK_EW_D2 = 80
-pilot KK_EW_SIZE = 90
-
-task kk_ed_workspace() -> List<int> {
-    pilot w = kk_zeros(KK_EW_SIZE)
-    kk_fe_d2(w, KK_EW_D2)
-    give back w
-}
-
 -- p = the neutral element (0 : 1 : 1 : 0).
 task kk_ge_identity(p: List<int>, po: int) -> void {
     kk_fe_set(p, po + KK_GE_X, 0)
@@ -154,54 +136,6 @@ task kk_ge_base(p: List<int>, po: int) -> void {
     kk_fe_mul(p, po + KK_GE_T, p, po + KK_GE_X, p, po + KK_GE_Y)
 }
 
--- r = p + q (RFC 8032 §5.1.4, complete: any two points, r may alias).
-task kk_ge_add(r: List<int>, ro: int, p: List<int>, po: int, q: List<int>, qo: int, w: List<int>) -> void {
-    kk_fe_sub(w, KK_EW_A, p, po + KK_GE_Y, p, po + KK_GE_X)
-    kk_fe_sub(w, KK_EW_H, q, qo + KK_GE_Y, q, qo + KK_GE_X)
-    kk_fe_mul(w, KK_EW_A, w, KK_EW_A, w, KK_EW_H)
-    kk_fe_add(w, KK_EW_B, p, po + KK_GE_Y, p, po + KK_GE_X)
-    kk_fe_add(w, KK_EW_H, q, qo + KK_GE_Y, q, qo + KK_GE_X)
-    kk_fe_mul(w, KK_EW_B, w, KK_EW_B, w, KK_EW_H)
-    kk_fe_mul(w, KK_EW_C, p, po + KK_GE_T, w, KK_EW_D2)
-    kk_fe_mul(w, KK_EW_C, w, KK_EW_C, q, qo + KK_GE_T)
-    kk_fe_mul(w, KK_EW_D, p, po + KK_GE_Z, q, qo + KK_GE_Z)
-    kk_fe_add(w, KK_EW_D, w, KK_EW_D, w, KK_EW_D)
-    kk_fe_sub(w, KK_EW_E, w, KK_EW_B, w, KK_EW_A)
-    kk_fe_sub(w, KK_EW_F, w, KK_EW_D, w, KK_EW_C)
-    kk_fe_add(w, KK_EW_G, w, KK_EW_D, w, KK_EW_C)
-    kk_fe_add(w, KK_EW_H, w, KK_EW_B, w, KK_EW_A)
-    kk_fe_mul(r, ro + KK_GE_X, w, KK_EW_E, w, KK_EW_F)
-    kk_fe_mul(r, ro + KK_GE_Y, w, KK_EW_G, w, KK_EW_H)
-    kk_fe_mul(r, ro + KK_GE_T, w, KK_EW_E, w, KK_EW_H)
-    kk_fe_mul(r, ro + KK_GE_Z, w, KK_EW_F, w, KK_EW_G)
-}
-
--- r = 2p (RFC 8032 §5.1.4 doubling; r may alias p).
-task kk_ge_double(r: List<int>, ro: int, p: List<int>, po: int, w: List<int>) -> void {
-    kk_fe_sq(w, KK_EW_A, p, po + KK_GE_X)
-    kk_fe_sq(w, KK_EW_B, p, po + KK_GE_Y)
-    kk_fe_sq(w, KK_EW_C, p, po + KK_GE_Z)
-    kk_fe_add(w, KK_EW_C, w, KK_EW_C, w, KK_EW_C)
-    kk_fe_add(w, KK_EW_H, w, KK_EW_A, w, KK_EW_B)
-    kk_fe_add(w, KK_EW_E, p, po + KK_GE_X, p, po + KK_GE_Y)
-    kk_fe_sq(w, KK_EW_E, w, KK_EW_E)
-    kk_fe_sub(w, KK_EW_E, w, KK_EW_H, w, KK_EW_E)
-    kk_fe_sub(w, KK_EW_G, w, KK_EW_A, w, KK_EW_B)
-    kk_fe_add(w, KK_EW_F, w, KK_EW_C, w, KK_EW_G)
-    kk_fe_mul(r, ro + KK_GE_X, w, KK_EW_E, w, KK_EW_F)
-    kk_fe_mul(r, ro + KK_GE_Y, w, KK_EW_G, w, KK_EW_H)
-    kk_fe_mul(r, ro + KK_GE_T, w, KK_EW_E, w, KK_EW_H)
-    kk_fe_mul(r, ro + KK_GE_Z, w, KK_EW_F, w, KK_EW_G)
-}
-
--- r = p when mask is all ones; unchanged when it is 0.
-task kk_ge_cmov(r: List<int>, ro: int, p: List<int>, po: int, mask: int) -> void {
-    kk_fe_cmov(r, ro + KK_GE_X, p, po + KK_GE_X, mask)
-    kk_fe_cmov(r, ro + KK_GE_Y, p, po + KK_GE_Y, mask)
-    kk_fe_cmov(r, ro + KK_GE_Z, p, po + KK_GE_Z, mask)
-    kk_fe_cmov(r, ro + KK_GE_T, p, po + KK_GE_T, mask)
-}
-
 -- r = -p (r may alias p).
 task kk_ge_neg(r: List<int>, ro: int, p: List<int>, po: int) -> void {
     kk_fe_neg(r, ro + KK_GE_X, p, po + KK_GE_X)
@@ -212,42 +146,18 @@ task kk_ge_neg(r: List<int>, ro: int, p: List<int>, po: int) -> void {
 
 -- r = [s]p for the 32 little-endian scalar bytes s (any 256-bit value).
 -- Constant time in s: a table of 0p .. 15p, then 64 fixed windows of 4
--- doublings and one addition of an entry picked with masks from all 16.
+-- doublings and one addition of an entry picked with masks from all 16
+-- (kk_ge_scalarmult_table, generated, in locals).
 task kk_ge_scalarmult(r: List<int>, ro: int, p: List<int>, po: int, s: List<int>) -> void {
-    pilot w = kk_ed_workspace()
     pilot table = kk_zeros(16 * KK_GE)
     kk_ge_identity(table, 0)
     pilot mut i = 1
     repeat while i < 16 {
-        kk_ge_add(table, i * KK_GE, table, (i - 1) * KK_GE, p, po, w)
+        kk_ge_add(table, i * KK_GE, table, (i - 1) * KK_GE, p, po)
         i += 1
     }
-    pilot acc = kk_zeros(2 * KK_GE)
-    kk_ge_identity(acc, 0)
-    pilot mut n = 63
-    repeat while n >= 0 {
-        kk_ge_double(acc, 0, acc, 0, w)
-        kk_ge_double(acc, 0, acc, 0, w)
-        kk_ge_double(acc, 0, acc, 0, w)
-        kk_ge_double(acc, 0, acc, 0, w)
-        pilot nib = (s[n >> 1] >> ((n & 1) * 4)) & 15
-        kk_ge_identity(acc, KK_GE)
-        pilot mut j = 1
-        repeat while j < 16 {
-            kk_ge_cmov(acc, KK_GE, table, j * KK_GE, kk_ct_eq_mask(nib, j))
-            j += 1
-        }
-        kk_ge_add(acc, 0, acc, 0, acc, KK_GE, w)
-        n -= 1
-    }
-    pilot mut k = 0
-    repeat while k < KK_GE {
-        r[ro + k] = acc[k]
-        k += 1
-    }
-    kk_wipe_list(w)
+    kk_ge_scalarmult_table(r, ro, table, s)
     kk_wipe_list(table)
-    kk_wipe_list(acc)
 }
 
 -- The 32-byte encoding of p (RFC 8032 §5.1.2): y, with the low bit of x
@@ -486,10 +396,9 @@ task kk_ed25519_verify(public: ByteBuffer, msg: ByteBuffer, sig: ByteBuffer) -> 
     pilot pts = kk_zeros(3 * KK_GE)
     if not kk_ge_decode(pts, 0, public, 0) { give back false }
     -- Small order: 8A = identity.
-    pilot w = kk_ed_workspace()
-    kk_ge_double(pts, KK_GE, pts, 0, w)
-    kk_ge_double(pts, KK_GE, pts, KK_GE, w)
-    kk_ge_double(pts, KK_GE, pts, KK_GE, w)
+    kk_ge_double(pts, KK_GE, pts, 0)
+    kk_ge_double(pts, KK_GE, pts, KK_GE)
+    kk_ge_double(pts, KK_GE, pts, KK_GE)
     if kk_ge_is_identity(pts, KK_GE) { give back false }
     -- k = SHA-512(R || A || M) mod L
     pilot st = kk_sha2_init(512)
@@ -511,7 +420,7 @@ task kk_ed25519_verify(public: ByteBuffer, msg: ByteBuffer, sig: ByteBuffer) -> 
     kk_ge_neg(pts, KK_GE, pts, KK_GE)
     kk_ge_base(pts, 2 * KK_GE)
     kk_ge_scalarmult(pts, 2 * KK_GE, pts, 2 * KK_GE, sb)
-    kk_ge_add(pts, 0, pts, 2 * KK_GE, pts, KK_GE, w)
+    kk_ge_add(pts, 0, pts, 2 * KK_GE, pts, KK_GE)
     pilot rr = ByteBuffer::with_capacity(32)
     kk_ge_encode(rr, pts, 0)
     i = 0
