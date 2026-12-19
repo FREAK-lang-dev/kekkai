@@ -28,7 +28,11 @@
 - Speed: every list store whose value calls a task now takes it from a
   local (V3.5 retains the list around such a store); RejNTTPoly reads
   three 64-bit lanes per eight candidates; matrix rows are summed in a
-  local per coefficient.
+  local per coefficient; the NTT runs in radix-8 passes on locals.
+  LLVM O3, µs, first working version -> now: ML-DSA-44 keygen 420 -> 265,
+  sign 2578 -> 1323, verify 373 -> 238; ML-DSA-65 616 -> 421,
+  1357 -> 725, 577 -> 366; ML-DSA-87 944 -> 653, 1745 -> 1079,
+  937 -> 597 (pyca/cryptography: 87/430/90, 139/693/137, 210/834/217).
 
 ## Unreleased (Slice 4, part 2)
 
