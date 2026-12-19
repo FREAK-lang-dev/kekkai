@@ -1,5 +1,36 @@
 # Changelog
 
+## Unreleased (Slice 5, part 1)
+
+- `mldsa`: ML-DSA-44/65/87 (FIPS 204). `kk_mldsa_keygen` (OS seed) and
+  `kk_mldsa_keygen_from_seed` (32-byte xi), `kk_mldsa_sign` (hedged,
+  the default of FIPS 204 §3.4) and `kk_mldsa_sign_deterministic`,
+  `kk_mldsa_verify`, contexts up to 255 bytes; HashML-DSA
+  (`kk_hashmldsa_*`) with the twelve pre-hashes of §5.4.1 by the last
+  byte of their OID (SHA-2, SHA-512/t, SHA-3, SHAKE); external mu
+  (`kk_mldsa_sign_mu` / `kk_mldsa_verify_mu`); `kk_mldsa_pk_bytes`,
+  `_sk_bytes`, `_sig_bytes`. The reference implementation's arithmetic
+  (Montgomery R = 2^32, reduce32, multiply-shift Decompose, branch-free
+  MakeHint), the NTT in two radix-8 passes and one radix-4 pass on
+  locals, mask-accumulated norm checks with one branch per signing
+  attempt (§3.6.3), private keys range-checked on decode, signing
+  stops after 2^16 / l attempts (FIPS 204's Table 3 minimum is 821).
+  Secret outputs follow the no-growth rule.
+- `sha2`: SHA-512/224 and SHA-512/256 (FIPS 180-4 §5.3.6), for
+  HashML-DSA and on their own (`kk_sha512_224`, `kk_sha512_256`,
+  `kk_sha512_t`).
+- Vectors: NIST ACVP ML-DSA keyGen (75), sigGen (360) and sigVer (180)
+  at the pinned ACVP-Server commit and Wycheproof ML-DSA (1138), pinned
+  in docs/standards.md with FIPS 204 and its potential-updates sheet.
+  `qual/ref/differential.py mldsa` checks keys, deterministic, hedged,
+  HashML-DSA and external-mu signatures across pyca/cryptography and
+  dilithium-py. The ct-shape gate covers the ML-DSA reductions,
+  Decompose, LowBits and MakeHint on both backends.
+- Speed: every list store whose value calls a task now takes it from a
+  local (V3.5 retains the list around such a store); RejNTTPoly reads
+  three 64-bit lanes per eight candidates; matrix rows are summed in a
+  local per coefficient.
+
 ## Unreleased (Slice 4, part 2)
 
 - `p256`, `p384`: GF(p) and GF(n) arithmetic for the NIST curves in
