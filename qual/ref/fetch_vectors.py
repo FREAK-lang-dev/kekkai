@@ -27,6 +27,12 @@ trusting for this):
   vectors/fips203-check.txt  <set> <ek|dk> <key_hex> <1 valid / 0 invalid>
   vectors/x25519-wycheproof.txt
                              <private> <public> <shared> <valid|acceptable|invalid> <flags,>
+  vectors/fips204-keygen.txt <44|65|87> <seed> <pk> <sk>
+  vectors/fips204-siggen.txt <level> <pure|hash|internal|mu> <ph> <rnd> <sk> <msg|M'|mu> <ctx> <sig>
+  vectors/fips204-sigver.txt <level> <pure|hash|internal|mu> <ph> <pk> <msg|M'|mu> <ctx> <sig> <1|0>
+                             (ph = HashML-DSA hash OID's last byte, 0 otherwise;
+                             deterministic sigGen cases carry rnd = 32 zero bytes)
+  vectors/mldsa-wycheproof.txt  see mldsa_wycheproof() below
   vectors/ed25519-wycheproof.txt
                              <public> <msg> <sig> <valid|acceptable|invalid> <flags,>
   vectors/ecdh-wycheproof.txt
@@ -78,6 +84,9 @@ PINS = {
     "PBKDF-1.0": "09d0742e01e1ddfa484eeb1cbae3d2061620ebd6dc85fdabdbb2679713a6269f",
     "ML-KEM-keyGen-FIPS203": "1708c2d54d17a53577cd56694c002ef7a6687baaf05d567a077fee770a56d713",
     "ML-KEM-encapDecap-FIPS203": "42d4cf0816c9998fd43259ffd28773944be096a94dff2140346fa3f6de75f055",
+    "ML-DSA-keyGen-FIPS204": "d4f2771fcb883f8cb77503b6e10416b0e2d4f7c20f5cd4998fa387a3b8ac9c8c",
+    "ML-DSA-sigGen-FIPS204": "ba88872cab864233a00a440bd8702fc6592ab28c46f556d608c82e36a6b0d3b6",
+    "ML-DSA-sigVer-FIPS204": "4854f7925098fab1a5d934ad9d18c7173588257fded326749977630d5fe9173a",
 }
 # Wycheproof (C2SP/wycheproof) for HKDF, whose NIST KDA sets need the SP
 # 800-56C fixed-info builder, and for HMAC verification (invalid tags).
@@ -124,6 +133,24 @@ WYCHEPROOF_CURVE_PINS = {
     "rsa_pss_4096_sha512_mgf1_64_test": "c93ceaa56a190c9fd4707441c5c6a75839f108202d88aec891697f9623042547",
     "rsa_pss_misc_test": "1fac515f67fea8ccbf44ea08fde2de00cd76169f774a54ce2994c9963c31e84f",
 }
+# Slice 5: ML-DSA. Sign tests without a seed carry the expanded private
+# key; the seed sets expand it with keyGen first.
+WYCHEPROOF_MLDSA_PINS = {
+    "mldsa_44_sign_seed_test": "cc12df1c6c7dd5591195151ed2ae98708bf5de2df24bb06dc00b031f7c60b8cd",
+    "mldsa_44_sign_noseed_test": "82191a3caf22c00a2c0686ca7e29dbf45b91b6d1c361bdd5687fb228d423d442",
+    "mldsa_44_verify_test": "f70759c95146ff3057ae9708438f6e8d25ba822e3af11d2e87bb20d9a9c39d0e",
+    "mldsa_65_sign_seed_test": "e26b2bb9ab8d45ed570ba6828c7e40b6fa3e1545bb8bc2c449c77531760133e0",
+    "mldsa_65_sign_noseed_test": "a83aa58a50bad259d34e0ad626e7eacd095ee7ae80d9717c4cbe1c765edd7223",
+    "mldsa_65_verify_test": "1ca235f61928421a173a171780beb00264ae9155dc33c52a11e1766cc7979034",
+    "mldsa_87_sign_seed_test": "6e801c2916fee64e71cd845928513726cdbfe688ef41be4544e472e4d8742c8e",
+    "mldsa_87_sign_noseed_test": "911e90bfc5a40e1ebed21580c079bb5e7233e6bd87a35fa285af5870ecfb79ad",
+    "mldsa_87_verify_test": "54adffe10f6dad7941ffd97f77ad4e5c85cb3a54d44cf5ce1c95cb1757b9ba14",
+}
+# HashML-DSA pre-hash functions by the last byte of their OID
+# 2.16.840.1.101.3.4.2.x (FIPS 204 §5.4.1), as ACVP names them.
+MLDSA_PH = {"SHA2-256": 1, "SHA2-384": 2, "SHA2-512": 3, "SHA2-224": 4, "SHA2-512/224": 5,
+            "SHA2-512/256": 6, "SHA3-224": 7, "SHA3-256": 8, "SHA3-384": 9, "SHA3-512": 10,
+            "SHAKE-128": 11, "SHAKE-256": 12}
 NIST_CURVES = {"secp256r1": 256, "secp384r1": 384}
 SHA_BITS = {"SHA-256": 256, "SHA-384": 384, "SHA-512": 512}
 HASH_NAMES = {"SHA3-224": "sha3-224", "SHA3-256": "sha3-256", "SHA3-384": "sha3-384",
@@ -400,6 +427,70 @@ def fips203(local, report):
                   f"{len(decap)} decapsulation, {len(check)} key checks")
 
 
+def fips204(local, report):
+    def f(h):
+        return h.lower() or "-"
+    keygen = [f"{g['parameterSet'][7:]} {f(t['seed'])} {f(t['pk'])} {f(t['sk'])}"
+              for g in load("ML-DSA-keyGen-FIPS204", local)["testGroups"] for t in g["tests"]]
+
+    def iface(g):
+        if g["signatureInterface"] == "internal":
+            return "mu" if g["externalMu"] else "internal"
+        return "hash" if g["preHash"] == "preHash" else "pure"
+
+    def ph(g, t):
+        return MLDSA_PH[t["hashAlg"]] if iface(g) == "hash" else 0
+
+    def body(g, t):
+        return f(t["mu"]) if iface(g) == "mu" else f(t["message"])
+
+    sign, verify = [], []
+    for g in load("ML-DSA-sigGen-FIPS204", local)["testGroups"]:
+        for t in g["tests"]:
+            rnd = "0" * 64 if g["deterministic"] else f(t["rnd"])
+            sign.append(f"{g['parameterSet'][7:]} {iface(g)} {ph(g, t)} {rnd} {f(t['sk'])} "
+                        f"{body(g, t)} {f(t.get('context', ''))} {f(t['signature'])}")
+    for g in load("ML-DSA-sigVer-FIPS204", local)["testGroups"]:
+        for t in g["tests"]:
+            verify.append(f"{g['parameterSet'][7:]} {iface(g)} {ph(g, t)} {f(t['pk'])} "
+                          f"{body(g, t)} {f(t.get('context', ''))} {f(t['signature'])} "
+                          f"{1 if t['testPassed'] else 0}")
+    for file, rows in (("fips204-keygen.txt", keygen), ("fips204-siggen.txt", sign),
+                       ("fips204-sigver.txt", verify)):
+        (ROOT / "vectors" / file).write_text("\n".join(rows) + "\n", encoding="ascii")
+    report.append(f"ML-DSA: {len(keygen)} keyGen, {len(sign)} sigGen, {len(verify)} sigVer")
+
+
+def mldsa_wycheproof(local, report):
+    """vectors/mldsa-wycheproof.txt, one line per test:
+    <level> sign <seed|-> <sk|-> <msg|-> <mu|-> <ctx|-> <rnd|-> <sig|-> <valid|invalid> <flags,>
+    <level> verify <pk> <msg|-> <ctx|-> <sig|-> <valid|invalid> <flags,>
+    A sign line carries msg (sign it with ctx) or, for the "Internal" cases
+    with no msg, mu (sign mu). A missing rnd means deterministic signing."""
+    def f(h):
+        return h.lower() or "-"
+    rows, counts = [], {}
+    for name in WYCHEPROOF_MLDSA_PINS:
+        doc = load_wycheproof(name, local, WYCHEPROOF_MLDSA_PINS)
+        level = name.split("_")[1]
+        for g in doc["testGroups"]:
+            for t in g["tests"]:
+                flags = ",".join(t["flags"]) or "-"
+                if "verify" in name:
+                    rows.append(f"{level} verify {f(g['publicKey'])} {f(t.get('msg', ''))} "
+                                f"{f(t.get('ctx', ''))} {f(t['sig'])} {t['result']} {flags}")
+                else:
+                    seed = f(g.get("privateSeed", ""))
+                    sk = f(g.get("privateKey", ""))
+                    msg = t.get("msg")
+                    mu = "-" if msg is not None else f(t.get("mu", ""))
+                    rows.append(f"{level} sign {seed} {sk} {f(msg or '')} {mu} {f(t.get('ctx', ''))} "
+                                f"{f(t.get('rnd', ''))} {f(t['sig'])} {t['result']} {flags}")
+                counts[t["result"]] = counts.get(t["result"], 0) + 1
+    (ROOT / "vectors" / "mldsa-wycheproof.txt").write_text("\n".join(rows) + "\n", encoding="ascii")
+    report.append(f"ML-DSA Wycheproof: {len(rows)} cases {counts}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--from", dest="local", help="local gen-val/json-files directory")
@@ -414,6 +505,8 @@ def main():
     aes(args.local, report)
     fips203(args.local, report)
     curves(args.wycheproof, report)
+    fips204(args.local, report)
+    mldsa_wycheproof(args.wycheproof, report)
     print("\n".join(report))
 
 
