@@ -17,8 +17,7 @@
   stops after 2^16 / l attempts (FIPS 204's Table 3 minimum is 821).
   Secret outputs follow the no-growth rule.
 - `sha2`: SHA-512/224 and SHA-512/256 (FIPS 180-4 §5.3.6), for
-  HashML-DSA and on their own (`kk_sha512_224`, `kk_sha512_256`,
-  `kk_sha512_t`).
+  HashML-DSA and on their own (`kk_sha512_224`, `kk_sha512_256`).
 - Vectors: NIST ACVP ML-DSA keyGen (75), sigGen (360) and sigVer (180)
   at the pinned ACVP-Server commit and Wycheproof ML-DSA (1138), pinned
   in docs/standards.md with FIPS 204 and its potential-updates sheet.
