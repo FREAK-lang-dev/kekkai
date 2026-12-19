@@ -12,7 +12,7 @@
 -- qual/ref/differential.py.
 use std::test::{test_assert, test_assert_int, test_assert_word}
 use self::core::{kk_hex, kk_unhex}
-use self::sha2::{kk_sha2, kk_sha2_init, kk_sha2_absorb, kk_sha2_absorb_range, kk_sha2_final, kk_sha2_wipe, kk_sha256, kk_sha512}
+use self::sha2::{kk_sha2, kk_sha2_init, kk_sha2_absorb, kk_sha2_absorb_range, kk_sha2_final, kk_sha2_wipe, kk_sha256, kk_sha512, kk_sha512_t, kk_sha512_224, kk_sha512_256}
 
 -- The test message pattern: byte i is (7i + 3) mod 256.
 task pattern(n: int) -> ByteBuffer {
@@ -252,6 +252,47 @@ task refusal_checks() -> void {
     broken.release()
 }
 
+-- SHA-512/224 and SHA-512/256 against Python's hashlib (OpenSSL), with
+-- the same padding-boundary lengths as SHA-512 above.
+task sha512_t_hex(t: int, data: ByteBuffer) -> word {
+    pilot out = ByteBuffer::new()
+    test_assert("sha512/t one-shot", kk_sha512_t(t, data, out))
+    pilot h = kk_hex(out)
+    out.release()
+    give back h
+}
+
+task sha512_t_checks() -> void {
+    pilot empty = ByteBuffer::new()
+    pilot abc = ByteBuffer::with_capacity(3)
+    abc.write_byte(97)
+    abc.write_byte(98)
+    abc.write_byte(99)
+    test_assert_word("sha512/224 ''", "6ed0dd02806fa89e25de060c19d3ac86cabb87d6a0ddd05c333b84f4", sha512_t_hex(224, empty))
+    test_assert_word("sha512/224 'abc'", "4634270f707b6a54daae7530460842e20e37ed265ceee9a43e8924aa", sha512_t_hex(224, abc))
+    test_assert_word("sha512/224 111", "3d129253d4ab49fc6068dd89a1d20ac62c1b9813e8c751599e55b2e9", sha512_t_hex(224, pattern(111)))
+    test_assert_word("sha512/224 112", "04bb9fe23acddc19212885e31154a8b013ffd1772e27a7254cb843e0", sha512_t_hex(224, pattern(112)))
+    test_assert_word("sha512/224 127", "f461be3cb34e035bc26c9c1063a44d96f793ec041c1c3f9b3ef16d32", sha512_t_hex(224, pattern(127)))
+    test_assert_word("sha512/224 128", "f635f046846689502b92ab1c55f8511150b9bf221be32b3454d68dc4", sha512_t_hex(224, pattern(128)))
+    test_assert_word("sha512/224 129", "67fc3616f1b3a87cd908d35603bb73c29406fff6f049b2465d7c9c6a", sha512_t_hex(224, pattern(129)))
+    test_assert_word("sha512/224 239", "b39283623262002bc414de64a597e11bc032dbb23894fdffbd79a244", sha512_t_hex(224, pattern(239)))
+    test_assert_word("sha512/256 ''", "c672b8d1ef56ed28ab87c3622c5114069bdd3ad7b8f9737498d0c01ecef0967a", sha512_t_hex(256, empty))
+    test_assert_word("sha512/256 'abc'", "53048e2681941ef99b2e29b76b4c7dabe4c2d0c634fc6d46e0e2f13107e7af23", sha512_t_hex(256, abc))
+    test_assert_word("sha512/256 111", "32889a63b00e93a91df09b4292875c8e9ea2d30e482b2f5ab713396275e9378b", sha512_t_hex(256, pattern(111)))
+    test_assert_word("sha512/256 112", "468a00c6f938065156bfddf56b22592f569052587264673bc893e92cd1953953", sha512_t_hex(256, pattern(112)))
+    test_assert_word("sha512/256 127", "b7c1bcb3d1d523364187e023ee03210674ee05a8fd54d40aad07ecf6bdfe4c8c", sha512_t_hex(256, pattern(127)))
+    test_assert_word("sha512/256 128", "5e14bd0208397b56f5f1b3afb8e48bfcce3c7312684a46bbe9b210503680e547", sha512_t_hex(256, pattern(128)))
+    test_assert_word("sha512/256 129", "6c92b5cdba34ee8137d902ba15d4f6246bb2a07c0fef5a0fa536bc8d8db0390f", sha512_t_hex(256, pattern(129)))
+    test_assert_word("sha512/256 239", "a532f50742de4eeb13a3cf3f57e1bb0419b808f98dab375663370328f155a7db", sha512_t_hex(256, pattern(239)))
+    pilot o224 = ByteBuffer::new()
+    pilot o256 = ByteBuffer::new()
+    test_assert("sha512/224 wrapper", kk_sha512_224(abc, o224))
+    test_assert("sha512/256 wrapper", kk_sha512_256(abc, o256))
+    test_assert_word("sha512/224 wrapper value", "4634270f707b6a54daae7530460842e20e37ed265ceee9a43e8924aa", kk_hex(o224))
+    test_assert_word("sha512/256 wrapper value", "53048e2681941ef99b2e29b76b4c7dabe4c2d0c634fc6d46e0e2f13107e7af23", kk_hex(o256))
+    test_assert("other t refused", not kk_sha512_t(384, abc, ByteBuffer::new()))
+}
+
 task main() {
     -- qual/ref/differential.py points this at its own randomized file.
     pilot diff_file = process::env("KEKKAI_FIPS180_FILE")
@@ -261,6 +302,7 @@ task main() {
         give back
     }
     literal_checks()
+    sha512_t_checks()
     incremental_checks()
     refusal_checks()
     pilot n = acvp_checks("vectors/fips180-acvp.txt")
