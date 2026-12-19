@@ -43,6 +43,7 @@ use self::core::{kk_lsr, kk_wipe_list, kk_wipe_bytes, kk_zeros, kk_same_buffer, 
 use self::keccak::{kk_keccak_f1600}
 use self::hash::{kk_shake_init, kk_sponge_absorb_list, kk_sponge_absorb_range, kk_shake_squeeze_list, kk_sponge_wipe}
 use self::sha2block::{kk_sha256_iv, kk_sha512_iv, kk_sha256_blocks, kk_sha512_blocks}
+use self::slhchain::{kk_slh_f256_16, kk_slh_f256_24, kk_slh_f256_32, kk_slh_fshake_16, kk_slh_fshake_24, kk_slh_fshake_32, kk_slh_h256_16, kk_slh_h512_24, kk_slh_h512_32, kk_slh_hshake_16, kk_slh_hshake_24, kk_slh_hshake_32}
 use self::sha2::{kk_sha2_init, kk_sha2_absorb, kk_sha2_absorb_range, kk_sha2_final, kk_sha2_wipe}
 use self::hmac::{kk_hmac_init, kk_hmac_absorb, kk_hmac_absorb_range, kk_hmac_final, kk_hmac_wipe}
 use self::random::{kk_random_fill}
@@ -205,7 +206,11 @@ task kk_slh_adrs_byte(a: List<int>, i: int) -> int {
 -- bb a scratch ByteBuffer. in and out may be the same range.
 task kk_slh_thash(c: List<int>, ks: List<int>, bb: ByteBuffer, adrs: List<int>, inp: List<int>, io: int, il: int, wide: bool, out: List<int>, oo: int) -> void {
     pilot n = c[KK_S_N]
-    if c[KK_S_FAM] == 0 {
+    if il == n {
+        kk_slh_f(c, adrs, inp, io, out, oo, 0, 1, false)
+    } else if il == 2 * n {
+        kk_slh_h(c, adrs, inp, io, out, oo)
+    } else if c[KK_S_FAM] == 0 {
         kk_slh_thash_shake(c, ks, adrs, inp, io, il, out, oo)
     } else {
         kk_slh_thash_sha2(c, bb, adrs, inp, io, il, wide and n > 16, out, oo)
@@ -355,6 +360,34 @@ task kk_slh_thash_sha2(c: List<int>, bb: ByteBuffer, adrs: List<int>, inp: List<
         }
     }
 }
+-- F, whole in locals (kekkai::slhchain, generated): s chain steps from
+-- hash address i (chain = true), or one F under ADRS as given.
+task kk_slh_f(c: List<int>, adrs: List<int>, inp: List<int>, io: int, out: List<int>, oo: int, i: int, s: int, chain: bool) -> void {
+    pilot n = c[KK_S_N]
+    if c[KK_S_FAM] == 1 {
+        if n == 16 { kk_slh_f256_16(c, KK_S_S256, adrs, inp, io, out, oo, i, s, chain) }
+        else if n == 24 { kk_slh_f256_24(c, KK_S_S256, adrs, inp, io, out, oo, i, s, chain) }
+        else { kk_slh_f256_32(c, KK_S_S256, adrs, inp, io, out, oo, i, s, chain) }
+    } else {
+        if n == 16 { kk_slh_fshake_16(c, KK_S_PKS, adrs, inp, io, out, oo, i, s, chain) }
+        else if n == 24 { kk_slh_fshake_24(c, KK_S_PKS, adrs, inp, io, out, oo, i, s, chain) }
+        else { kk_slh_fshake_32(c, KK_S_PKS, adrs, inp, io, out, oo, i, s, chain) }
+    }
+}
+-- H (two n-byte inputs), whole in locals: SHA-256 for n = 16, SHA-512
+-- for n = 24, 32 (§11.2.2), or SHAKE256 (§11.1).
+task kk_slh_h(c: List<int>, adrs: List<int>, inp: List<int>, io: int, out: List<int>, oo: int) -> void {
+    pilot n = c[KK_S_N]
+    if c[KK_S_FAM] == 1 {
+        if n == 16 { kk_slh_h256_16(c, KK_S_S256, adrs, inp, io, out, oo) }
+        else if n == 24 { kk_slh_h512_24(c, KK_S_S512, adrs, inp, io, out, oo) }
+        else { kk_slh_h512_32(c, KK_S_S512, adrs, inp, io, out, oo) }
+    } else {
+        if n == 16 { kk_slh_hshake_16(c, KK_S_PKS, adrs, inp, io, out, oo) }
+        else if n == 24 { kk_slh_hshake_24(c, KK_S_PKS, adrs, inp, io, out, oo) }
+        else { kk_slh_hshake_32(c, KK_S_PKS, adrs, inp, io, out, oo) }
+    }
+}
 task kk_slh_put32(b: ByteBuffer, w: int) -> void {
     pilot mut o = b
     o.write_byte((w >> 24) & 255)
@@ -372,13 +405,7 @@ task kk_slh_prf(c: List<int>, ks: List<int>, bb: ByteBuffer, adrs: List<int>, ou
 
 -- chain (Algorithm 5) in place on v[vo .. vo + n): s steps from index i.
 task kk_slh_chain(c: List<int>, ks: List<int>, bb: ByteBuffer, adrs: List<int>, v: List<int>, vo: int, i: int, s: int) -> void {
-    pilot n = c[KK_S_N]
-    pilot mut j = i
-    repeat while j < i + s {
-        adrs[7] = j
-        kk_slh_thash(c, ks, bb, adrs, v, vo, n, false, v, vo)
-        j += 1
-    }
+    kk_slh_f(c, adrs, v, vo, v, vo, i, s, true)
 }
 
 -- base_2b (Algorithm 4): out_len digits of b bits from x[xo ..].
