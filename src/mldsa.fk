@@ -455,12 +455,20 @@ task kk_dl_pointwise(dst: List<int>, d: int, a: List<int>, ao: int, b: List<int>
     }
 }
 
--- dst[d ..] += Montgomery products a[ao ..] * b[bo ..].
-task kk_dl_pointwise_acc(dst: List<int>, d: int, a: List<int>, ao: int, b: List<int>, bo: int) -> void {
-    pilot mut i = 0
-    repeat while i < KK_DN {
-        dst[d + i] = dst[d + i] + kk_dl_mont(a[ao + i] * b[bo + i])
-        i += 1
+-- dst[d ..] += sum over j < l of the Montgomery products
+-- a[ao + 256 j ..] * vh[256 j ..]: one row of A-hat times a vector,
+-- summed in a local per coefficient (one read and one write of dst each).
+task kk_dl_row_acc(dst: List<int>, d: int, a: List<int>, ao: int, vh: List<int>, l: int) -> void {
+    pilot mut c = 0
+    repeat while c < KK_DN {
+        pilot mut acc = 0
+        pilot mut j = 0
+        repeat while j < l {
+            acc += kk_dl_mont(a[ao + j * KK_DN + c] * vh[j * KK_DN + c])
+            j += 1
+        }
+        dst[d + c] = dst[d + c] + acc
+        c += 1
     }
 }
 
@@ -800,11 +808,7 @@ task kk_dl_copy(xs: List<int>) -> List<int> {
 task kk_dl_mat_vec(a: List<int>, vh: List<int>, k: int, l: int, z: List<int>, dst: List<int>) -> void {
     pilot mut i = 0
     repeat while i < k {
-        pilot mut j = 0
-        repeat while j < l {
-            kk_dl_pointwise_acc(dst, i * KK_DN, a, (i * l + j) * KK_DN, vh, j * KK_DN)
-            j += 1
-        }
+        kk_dl_row_acc(dst, i * KK_DN, a, i * l * KK_DN, vh, l)
         kk_dl_intt(dst, i * KK_DN, z)
         i += 1
     }
@@ -1160,11 +1164,7 @@ task kk_dl_verify_core(level: int, pk: List<int>, mu: List<int>, sig: List<int>)
     pilot ct1 = kk_zeros(KK_DN)
     r = 0
     repeat while r < k {
-        pilot mut j = 0
-        repeat while j < l {
-            kk_dl_pointwise_acc(w, r * KK_DN, a, (r * l + j) * KK_DN, zz, j * KK_DN)
-            j += 1
-        }
+        kk_dl_row_acc(w, r * KK_DN, a, r * l * KK_DN, zz, l)
         pilot mut i = 0
         repeat while i < KK_DN {
             ct1[i] = t1[r * KK_DN + i] << KK_DD
