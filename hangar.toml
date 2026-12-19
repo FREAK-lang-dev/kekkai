@@ -1,8 +1,8 @@
 [project]
 name = "kekkai"
-version = "0.0.1"
+version = "0.4.0"
 kind = "lib"
-description = "結界 kekkai: FREAK-native cryptography. Experimental. Constant-time core helpers, SHA-3/SHAKE (FIPS 202) and ML-KEM (FIPS 203), with a compiler qualification suite and NIST vector conformance. LLVM and C."
+description = "結界 kekkai: FREAK-native cryptography. Experimental. SHA-3/SHAKE, SHA-2, HMAC, HKDF, PBKDF2, ChaCha20-Poly1305, AES-GCM, Argon2id, ML-KEM, X25519, Ed25519, P-256/P-384 ECDH and ECDSA, RSA-PSS verify. NIST and Wycheproof vector conformance and a compiler qualification suite. LLVM and C."
 readme = "README.md"
 license_file = "LICENSE"
 
