@@ -67,7 +67,11 @@ rsa      RSA-PSS: a few 2048/3072/4096-bit keys from pyca/cryptography,
          refuses a one-bit change of signature or message that both
          references refuse (tests/rsa_test.fk, KEKKAI_RSA_FILE).
 
-The seed is printed and recorded so any run can be replayed:
+The seed is printed and recorded so a run can be replayed. rsa draws its
+keys and PSS salts from the OS, so the seed can't rebuild them: a failing
+rsa run (Kekkai or a reference disagreement) keeps its exact rows in
+qual/out/differential-failures/ instead, and so does every failing
+Kekkai run of the other modes:
 
     python3 -I qual/ref/differential.py fips202 --freak /path/to/freak --cases 2000
     python3 -I qual/ref/differential.py fips202 --freak ... --seed 1234 --backend c --opt 3
@@ -782,17 +786,26 @@ def rsa(args):
             refused = False
         except (ValueError, TypeError):
             refused = True
-        if not fine or not refused:
-            bad.append({"bits": key.key_size, "hash": h, "mgf": mgf, "salt": slen, "msg": msg.hex()})
-            continue
         nh = pn.n.to_bytes(k, "big").hex()
         eh = pn.e.to_bytes((pn.e.bit_length() + 7) // 8, "big").hex()
         f = lambda b: b.hex() or "-"
+        if not fine or not refused:
+            # Keep everything needed to redo the case: the key and the salt
+            # came from the OS, so the seed alone can't rebuild it.
+            bad.append({"bits": key.key_size, "hash": h, "mgf": mgf, "salt": slen,
+                        "n": nh, "e": eh, "msg": f(msg), "sig": sig.hex(),
+                        "bad_msg": f(bytes(bad_msg)), "bad_sig": bytes(bad_sig).hex(),
+                        "pyca_signature_refused_by_pycryptodome": not fine,
+                        "one_bit_change_accepted_by_pycryptodome": not refused})
+            continue
         rows.append(f"{h} {mgf} {slen} {nh} {eh} {f(msg)} {sig.hex()} valid differential")
         rows.append(f"{h} {mgf} {slen} {nh} {eh} {f(bytes(bad_msg))} {bytes(bad_sig).hex()} invalid differential")
     report = {"seed": seed, "cases": len(rows), "reference_disagreements": bad,
               "key_sizes": sorted({k.key_size for k in keys}), "backend": args.backend, "opt": args.opt}
     if bad:
+        path = keep_failure("rsa-reference-disagreements", json.dumps(bad, indent=2) + "\n", ".json")
+        report["reference_disagreements"] = f"{len(bad)} cases, kept in {path}"
+        report["disagreements_kept"] = str(path)
         print(json.dumps(report, indent=2))
         sys.exit("the references disagree: investigate against RFC 8017 before anything else")
     return run_kekkai(args, "tests/rsa_test.fk", "KEKKAI_RSA_FILE", rows, "rsa", report)

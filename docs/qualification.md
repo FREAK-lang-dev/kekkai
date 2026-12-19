@@ -103,7 +103,11 @@ every case:
 When Kekkai disagrees in any of the modes that run a test program
 (x25519, ed25519, ecdh, ecdsa, rsa), the runner keeps the exact rows in
 `qual/out/differential-failures/` and prints the environment variable that
-replays them through the test.
+replays them through the test. When the two RSA references disagree with
+each other, the run stops before Kekkai and keeps those cases (key, salt
+length, message and both signatures) there as JSON. Each kept file gets a
+unique name, created exclusively, so runs that fail in the same second
+don't overwrite each other.
 
 - `argon2`: random Argon2id parameters against pyca/cryptography; the
   cases without secret or associated data also against argon2-cffi (the
