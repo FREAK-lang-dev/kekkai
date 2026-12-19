@@ -87,7 +87,14 @@ PINS = {
     "ML-DSA-keyGen-FIPS204": "d4f2771fcb883f8cb77503b6e10416b0e2d4f7c20f5cd4998fa387a3b8ac9c8c",
     "ML-DSA-sigGen-FIPS204": "ba88872cab864233a00a440bd8702fc6592ab28c46f556d608c82e36a6b0d3b6",
     "ML-DSA-sigVer-FIPS204": "4854f7925098fab1a5d934ad9d18c7173588257fded326749977630d5fe9173a",
+    "SLH-DSA-keyGen-FIPS205": "37e3005b8c9592ea602157e46eb7d9cd17d95455b9c5fc0c1a1a4726609c8592",
+    "SLH-DSA-sigGen-FIPS205": "88ebee9d9aa95a38cd4ecf6c0bb63668782c3af9a931acbcd6364f86e6693347",
+    "SLH-DSA-sigVer-FIPS205": "fc63f0985992bad1e68d24a74b3eec2b82199b4a94b06ba7195b61c44ec092d0",
 }
+# SLH-DSA parameter sets by Kekkai's number (src/slhdsa.fk).
+SLH_SETS = {f"SLH-DSA-{fam}-{lvl}{sz}": 1 + 4 * i + 2 * j + (fam == "SHAKE")
+            for i, lvl in enumerate(("128", "192", "256"))
+            for j, sz in enumerate(("s", "f")) for fam in ("SHA2", "SHAKE")}
 # Wycheproof (C2SP/wycheproof) for HKDF, whose NIST KDA sets need the SP
 # 800-56C fixed-info builder, and for HMAC verification (invalid tags).
 WYCHEPROOF_COMMIT = "c0cfeee0654850a5f407628a00381e6e685227cd"
@@ -491,10 +498,69 @@ def mldsa_wycheproof(local, report):
     report.append(f"ML-DSA Wycheproof: {len(rows)} cases {counts}")
 
 
+def fips205(local, report, full_dir=None):
+    """vectors/fips205-*.txt. keyGen whole; sigGen and sigVer cut to keep the
+    repository small (their signatures are 8-50 KB each): sigGen keeps the
+    first case of every (parameter set, interface, pre-hash, deterministic)
+    group (72 cases), sigVer the first case of every rejection reason and
+    the first valid case for every parameter set (84 cases). --slh-full DIR
+    writes the uncut sets there for tests/slhdsa_test.fk's
+    KEKKAI_SLHDSA_SIGGEN / KEKKAI_SLHDSA_SIGVER.
+    keygen: <ps> <sk_seed> <sk_prf> <pk_seed> <sk> <pk>
+    siggen: <ps> <pure|hash|internal> <ph> <rnd|-> <sk> <msg|-> <ctx|-> <sig>
+    sigver: <ps> <pure|hash|internal> <ph> <pk> <msg|-> <ctx|-> <sig|-> <1|0>
+    (rnd "-" = deterministic: opt_rand is PK.seed.)"""
+    def f(h):
+        return h.lower() or "-"
+
+    def iface(g):
+        if g["signatureInterface"] == "internal":
+            return "internal"
+        return "hash" if g["preHash"] == "preHash" else "pure"
+
+    def ph(g, t):
+        return MLDSA_PH[t["hashAlg"]] if iface(g) == "hash" else 0
+
+    keygen = [f"{SLH_SETS[g['parameterSet']]} {f(t['skSeed'])} {f(t['skPrf'])} {f(t['pkSeed'])} "
+              f"{f(t['sk'])} {f(t['pk'])}"
+              for g in load("SLH-DSA-keyGen-FIPS205", local)["testGroups"] for t in g["tests"]]
+    sign_all, sign = [], []
+    for g in load("SLH-DSA-sigGen-FIPS205", local)["testGroups"]:
+        for n, t in enumerate(g["tests"]):
+            rnd = "-" if g["deterministic"] else f(t["additionalRandomness"])
+            line = (f"{SLH_SETS[g['parameterSet']]} {iface(g)} {ph(g, t)} {rnd} {f(t['sk'])} "
+                    f"{f(t['message'])} {f(t.get('context', ''))} {f(t['signature'])}")
+            sign_all.append(line)
+            if n == 0:
+                sign.append(line)
+    verify_all, verify, seen = [], [], set()
+    for g in load("SLH-DSA-sigVer-FIPS205", local)["testGroups"]:
+        for t in g["tests"]:
+            line = (f"{SLH_SETS[g['parameterSet']]} {iface(g)} {ph(g, t)} {f(t['pk'])} "
+                    f"{f(t['message'])} {f(t.get('context', ''))} {f(t['signature'])} "
+                    f"{1 if t['testPassed'] else 0}")
+            verify_all.append(line)
+            key = (g["parameterSet"], t["reason"])
+            if key not in seen:
+                seen.add(key)
+                verify.append(line)
+    for file, rows in (("fips205-keygen.txt", keygen), ("fips205-siggen.txt", sign),
+                       ("fips205-sigver.txt", verify)):
+        (ROOT / "vectors" / file).write_text("\n".join(rows) + "\n", encoding="ascii")
+    if full_dir:
+        out = Path(full_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "fips205-siggen-full.txt").write_text("\n".join(sign_all) + "\n", encoding="ascii")
+        (out / "fips205-sigver-full.txt").write_text("\n".join(verify_all) + "\n", encoding="ascii")
+    report.append(f"SLH-DSA: {len(keygen)} keyGen, {len(sign)} of {len(sign_all)} sigGen, "
+                  f"{len(verify)} of {len(verify_all)} sigVer kept")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--from", dest="local", help="local gen-val/json-files directory")
     ap.add_argument("--wycheproof", help="local wycheproof testvectors_v1 directory")
+    ap.add_argument("--slh-full", help="also write the uncut SLH-DSA sigGen/sigVer sets here")
     args = ap.parse_args()
     (ROOT / "vectors").mkdir(exist_ok=True)
     report = []
@@ -507,6 +573,7 @@ def main():
     curves(args.wycheproof, report)
     fips204(args.local, report)
     mldsa_wycheproof(args.wycheproof, report)
+    fips205(args.local, report, args.slh_full)
     print("\n".join(report))
 
 
