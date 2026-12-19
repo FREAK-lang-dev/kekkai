@@ -34,6 +34,7 @@ ecdh = "src/ecdh.fk"
 ecdsa = "src/ecdsa.fk"
 rsa = "src/rsa.fk"
 mldsa = "src/mldsa.fk"
+slhchain = "src/slhchain.fk"
 slhdsa = "src/slhdsa.fk"
 
 [exports]
