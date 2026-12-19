@@ -67,6 +67,11 @@
 -- of ExpandA (public rho), ExpandS (the number of SHAKE blocks drawn from
 -- rho'), SampleInBall (positions of c, which become public with an
 -- accepted signature), and the number of signing attempts.
+--
+-- Speed note: a list store whose value calls a task (kk_dl_mont, ...)
+-- takes a reference to the list around the store on V3.5, because only
+-- plain values (no user code) get the indexing fast path. Such values go
+-- into a local (kv_<n>) first.
 -- ===================================================================
 
 use self::core::{kk_ct_eq_mask, kk_ct_nonzero_mask, kk_ct_list_eq_mask, kk_wipe_list, kk_wipe_bytes, kk_zeros, kk_same_buffer, kk_room_for, kk_secret_buffer}
@@ -377,10 +382,14 @@ task kk_dl_intt(f: List<int>, off: int, z: List<int>) -> void {
         pilot y1 = kk_dl_mont(za0 * (x0 - x1))
         pilot y2 = x2 + x3
         pilot y3 = kk_dl_mont(za1 * (x2 - x3))
-        f[j] = kk_dl_mont(KK_DF * (y0 + y2))
-        f[j + 128] = kk_dl_mont(KK_DF * kk_dl_mont(zb * (y0 - y2)))
-        f[j + 64] = kk_dl_mont(KK_DF * (y1 + y3))
-        f[j + 192] = kk_dl_mont(KK_DF * kk_dl_mont(zb * (y1 - y3)))
+        pilot kv_1 = kk_dl_mont(KK_DF * (y0 + y2))
+        f[j] = kv_1
+        pilot kv_2 = kk_dl_mont(KK_DF * kk_dl_mont(zb * (y0 - y2)))
+        f[j + 128] = kv_2
+        pilot kv_3 = kk_dl_mont(KK_DF * (y1 + y3))
+        f[j + 64] = kv_3
+        pilot kv_4 = kk_dl_mont(KK_DF * kk_dl_mont(zb * (y1 - y3)))
+        f[j + 192] = kv_4
         j += 1
     }
 }
@@ -432,13 +441,17 @@ task kk_dl_intt8(f: List<int>, off: int, q: int, z: List<int>) -> void {
             pilot v7 = kk_dl_mont(zb1 * (y5 - y7))
             -- layer 4q
             f[j] = v0 + v4
-            f[j + 4 * q] = kk_dl_mont(zc * (v0 - v4))
+            pilot kv_5 = kk_dl_mont(zc * (v0 - v4))
+            f[j + 4 * q] = kv_5
             f[j + q] = v1 + v5
-            f[j + 5 * q] = kk_dl_mont(zc * (v1 - v5))
+            pilot kv_6 = kk_dl_mont(zc * (v1 - v5))
+            f[j + 5 * q] = kv_6
             f[j + 2 * q] = v2 + v6
-            f[j + 6 * q] = kk_dl_mont(zc * (v2 - v6))
+            pilot kv_7 = kk_dl_mont(zc * (v2 - v6))
+            f[j + 6 * q] = kv_7
             f[j + 3 * q] = v3 + v7
-            f[j + 7 * q] = kk_dl_mont(zc * (v3 - v7))
+            pilot kv_8 = kk_dl_mont(zc * (v3 - v7))
+            f[j + 7 * q] = kv_8
             j += 1
         }
         bk += 1
@@ -450,7 +463,8 @@ task kk_dl_intt8(f: List<int>, off: int, q: int, z: List<int>) -> void {
 task kk_dl_pointwise(dst: List<int>, d: int, a: List<int>, ao: int, b: List<int>, bo: int) -> void {
     pilot mut i = 0
     repeat while i < KK_DN {
-        dst[d + i] = kk_dl_mont(a[ao + i] * b[bo + i])
+        pilot kv_9 = kk_dl_mont(a[ao + i] * b[bo + i])
+        dst[d + i] = kv_9
         i += 1
     }
 }
@@ -476,14 +490,16 @@ task kk_dl_row_acc(dst: List<int>, d: int, a: List<int>, ao: int, vh: List<int>,
 task kk_dl_freeze_all(f: List<int>, off: int, n: int) -> void {
     pilot mut i = off
     repeat while i < off + n {
-        f[i] = kk_dl_freeze(f[i])
+        pilot kv_10 = kk_dl_freeze(f[i])
+        f[i] = kv_10
         i += 1
     }
 }
 task kk_dl_center_all(f: List<int>, off: int, n: int) -> void {
     pilot mut i = off
     repeat while i < off + n {
-        f[i] = kk_dl_center(f[i])
+        pilot kv_11 = kk_dl_center(f[i])
+        f[i] = kv_11
         i += 1
     }
 }
@@ -1038,7 +1054,8 @@ task kk_dl_sign_core(level: int, sk: List<int>, mu: List<int>, rnd: List<int>, s
             pilot v = kk_dl_freeze(w[i])
             pilot hi = kk_dl_decompose(v, gamma2)
             w1[i] = hi
-            w0[i] = kk_dl_lowbits(v, hi, gamma2)
+            pilot kv_12 = kk_dl_lowbits(v, hi, gamma2)
+            w0[i] = kv_12
             i += 1
         }
         -- c-tilde = H(mu || w1Encode(w1), lambda / 4)  (line 15)
@@ -1057,7 +1074,8 @@ task kk_dl_sign_core(level: int, sk: List<int>, mu: List<int>, rnd: List<int>, s
         }
         i = 0
         repeat while i < l * KK_DN {
-            zz[i] = kk_dl_center(zz[i] + y[i])
+            pilot kv_13 = kk_dl_center(zz[i] + y[i])
+            zz[i] = kv_13
             i += 1
         }
         -- r0 = LowBits(w - <<c s2>>) = w0 - <<c s2>> while no high bit moves,
@@ -1072,8 +1090,10 @@ task kk_dl_sign_core(level: int, sk: List<int>, mu: List<int>, rnd: List<int>, s
         }
         i = 0
         repeat while i < k * KK_DN {
-            cs2[i] = kk_dl_center(w0[i] - cs2[i])
-            ct0[i] = kk_dl_center(ct0[i])
+            pilot kv_14 = kk_dl_center(w0[i] - cs2[i])
+            cs2[i] = kv_14
+            pilot kv_15 = kk_dl_center(ct0[i])
+            ct0[i] = kv_15
             i += 1
         }
         -- Lines 23-28, all at once: ||z|| >= gamma1 - beta, ||r0|| >= gamma2 - beta,
@@ -1209,7 +1229,8 @@ task kk_dl_verify_core(level: int, pk: List<int>, mu: List<int>, sig: List<int>)
         kk_dl_ntt(ct1, 0, z)
         i = 0
         repeat while i < KK_DN {
-            w[r * KK_DN + i] = w[r * KK_DN + i] - kk_dl_mont(c[i] * ct1[i])
+            pilot kv_16 = w[r * KK_DN + i] - kk_dl_mont(c[i] * ct1[i])
+            w[r * KK_DN + i] = kv_16
             i += 1
         }
         kk_dl_intt(w, r * KK_DN, z)
@@ -1218,7 +1239,8 @@ task kk_dl_verify_core(level: int, pk: List<int>, mu: List<int>, sig: List<int>)
     -- w1' = UseHint(h, w'_approx)  (line 10)
     pilot mut i = 0
     repeat while i < k * KK_DN {
-        w[i] = kk_dl_use_hint(kk_dl_freeze(w[i]), h[i], gamma2)
+        pilot kv_17 = kk_dl_use_hint(kk_dl_freeze(w[i]), h[i], gamma2)
+        w[i] = kv_17
         i += 1
     }
     -- c-tilde' = H(mu || w1Encode(w1'), lambda / 4); compare  (lines 12-13)
