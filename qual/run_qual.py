@@ -87,6 +87,14 @@ BRANCH_FREE = {
         "f_mul", "f_sq", "f_add", "f_sub", "f_frombytes", "f_tolist", "f_inv",
         "n_mul", "n_add", "n_frombytes", "n_tolist", "n_inv", "add",
         "select", "tojac", "jdouble", "fromjac"))),
+    # ML-DSA arithmetic mod q that secrets pass through: Montgomery and
+    # reduce32 reductions, freeze and centering, Decompose / LowBits and
+    # MakeHint (branch-free, in the reference's form). The NTT passes and
+    # the norm checks loop on public counters around the same arithmetic,
+    # so they aren't listed.
+    "mldsa": ("mldsa", tuple(f"kk_dl_{h}" for h in (
+        "mont", "reduce", "caddq", "freeze", "center", "decompose",
+        "lowbits", "make_hint"))),
 }
 # An x86 conditional jump: mnemonic and target address.
 X86_JCC = re.compile(r"^\s*[0-9a-f]+:\s+(j(?!mp\b)[a-z]+)\s+([0-9a-f]+)\b")
