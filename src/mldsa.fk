@@ -526,15 +526,14 @@ task kk_dl_norm_exceeds(f: List<int>, off: int, n: int, bound: int) -> int {
 -- in (-gamma2, gamma2]) into lo[i]. The reference's multiply-and-shift
 -- forms: no `/` or `%`, no branch.
 task kk_dl_decompose(a: int, gamma2: int) -> int {
-    pilot mut a1 = (a + 127) >> 7
-    if gamma2 == 261888 {
-        a1 = (a1 * 1025 + 2097152) >> 22
-        a1 = a1 & 15
-    } else {
-        a1 = (a1 * 11275 + 8388608) >> 24
-        a1 = a1 ^ (((43 - a1) >> 63) & a1)
-    }
-    give back a1
+    pilot a1 = (a + 127) >> 7
+    -- Both forms, then a mask on gamma2 (public, but a branch here would
+    -- put a conditional jump next to a secret in the machine code).
+    pilot h1 = ((a1 * 1025 + 2097152) >> 22) & 15
+    pilot t2 = (a1 * 11275 + 8388608) >> 24
+    pilot h2 = t2 ^ (((43 - t2) >> 63) & t2)
+    pilot m = kk_ct_eq_mask(gamma2, 261888)
+    give back h2 ^ ((h1 ^ h2) & m)
 }
 task kk_dl_lowbits(a: int, a1: int, gamma2: int) -> int {
     pilot mut a0 = a - a1 * 2 * gamma2
