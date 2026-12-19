@@ -61,7 +61,11 @@ full-width hex literals
 faster list indexing and pushes of
 [#491](https://github.com/FREAK-lang-dev/Freak-lang/pull/491) and
 [#503](https://github.com/FREAK-lang-dev/Freak-lang/pull/503).
-It is not on Hangar yet.
+Add it from Hangar:
+
+```sh
+hangar add kekkai ^0.4.0
+```
 
 ```fk
 use kekkai::{kk_mlkem_keygen, kk_mlkem_encaps, kk_mlkem_decaps, kk_secret_buffer, kk_wipe_bytes, kk_ct_bytes_equal}
