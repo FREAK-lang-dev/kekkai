@@ -71,7 +71,8 @@ The seed is printed and recorded so a run can be replayed. rsa draws its
 keys and PSS salts from the OS, so the seed can't rebuild them: a failing
 rsa run (Kekkai or a reference disagreement) keeps its exact rows in
 qual/out/differential-failures/ instead, and so does every failing
-Kekkai run of the other modes:
+Kekkai run of x25519, ed25519, ecdh and ecdsa (the modes that hand rows
+to a test program). The other modes rebuild from the seed:
 
     python3 -I qual/ref/differential.py fips202 --freak /path/to/freak --cases 2000
     python3 -I qual/ref/differential.py fips202 --freak ... --seed 1234 --backend c --opt 3
