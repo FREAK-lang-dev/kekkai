@@ -6,13 +6,14 @@ vector set is a deliberate change: update this file, re-run the vectors, and
 say so in the changelog.
 
 Frozen on 2026-12-09; Slice 3 rows added 2026-12-12; Slice 4 rows (X25519,
-Ed25519) added 2026-12-13.
+Ed25519) added 2026-12-13; Slice 5 rows (ML-DSA) added 2026-12-19.
 
 ## Implemented or in progress
 
 | Algorithm | Document | Revision | PDF SHA-256 |
 |---|---|---|---|
 | Keccak-f[1600], SHA3-224/256/384/512, SHAKE128/256 | [FIPS 202](https://doi.org/10.6028/NIST.FIPS.202) | August 2015 (final, published 2015-08-04) | `1592607831ff0908cc590632ce371c6c95e94025bb1a0c8ae90a4d0ec1ed025e` |
+| ML-DSA-44/65/87, HashML-DSA | [FIPS 204](https://doi.org/10.6028/NIST.FIPS.204) | August 13, 2024 (final) | `57239b9f84c03227eda3ca0991204dc7764c79af9ce2e6824eda774918d46b6b` |
 | ML-KEM-512/768/1024 | [FIPS 203](https://doi.org/10.6028/NIST.FIPS.203) | August 13, 2024 (final) | `fe1f12f32a7e44ec9fdebbf400cda843a40b506dee676725234dc6f7923b6cac` |
 | SHA-224/256/384/512 | [FIPS 180-4](https://doi.org/10.6028/NIST.FIPS.180-4) | August 2015 | `0455b406d89648d20cbde375561e19c245b9815e894164c2670772e3d54deb82` |
 | HMAC | [FIPS 198-1](https://doi.org/10.6028/NIST.FIPS.198-1) | July 2008 | `67661ba1407b391c799ff407471de18f36697af51d78a777e817c067ac30da23` |
@@ -29,7 +30,7 @@ on 2026-12-09 (202, 203) and 2026-12-12 (180-4, 198-1); SP 800-132 from
 `https://nvlpubs.nist.gov/nistpubs/Legacy/SP/nistspecialpublication800-132.pdf`
 on 2026-12-12. FIPS 186-5, SP 800-186 and SP 800-56A Rev. 3 from
 `https://nvlpubs.nist.gov/nistpubs/` and SEC 1 from secg.org on
-2026-12-14.
+2026-12-14. FIPS 204 from the same place on 2026-12-19.
 
 | Algorithm | Document | Text SHA-256 (rfc-editor.org .txt) |
 |---|---|---|
@@ -161,6 +162,9 @@ set (prompts plus expected answers):
 | HMAC-SHA2-512-1.0 | `7ec25d51a11b12531c92e8b8e21bc5317546e1ce931e2a670db2573bd5664fbf` |
 | ACVP-AES-ECB-1.0 | `a804bbe1b4efbb775ec5a365245739ffaedad50f43d91b07ede26733e0f3b256` |
 | ACVP-AES-GCM-1.0 | `0703118c1f751f32cdb8d32b8e54d5f80eb9bbe7bb99b83a6b0221cb40b34f0e` |
+| ML-DSA-keyGen-FIPS204 | `d4f2771fcb883f8cb77503b6e10416b0e2d4f7c20f5cd4998fa387a3b8ac9c8c` |
+| ML-DSA-sigGen-FIPS204 | `ba88872cab864233a00a440bd8702fc6592ab28c46f556d608c82e36a6b0d3b6` |
+| ML-DSA-sigVer-FIPS204 | `4854f7925098fab1a5d934ad9d18c7173588257fded326749977630d5fe9173a` |
 
 `qual/ref/fetch_vectors.py` downloads exactly these files, refuses any whose
 hash differs, and converts them to the line format in `vectors/`. Passing them
@@ -238,6 +242,57 @@ Argon2id has no NIST ACVP set, and the pinned Wycheproof commit has no
 Argon2 vectors. Its evidence is RFC 9106 §5.3, RFC 7693 Appendix A for
 BLAKE2b, known answers from pyca/cryptography, and the `argon2`
 differential (pyca and argon2-cffi, the reference C implementation).
+
+ML-DSA: every case of the three ACVP sets at the same ACVP-Server commit.
+75 keyGen cases (25 per parameter set, seed to keys), 360 sigGen cases
+(90 each through the pure, HashML-DSA, internal and external-mu
+interfaces; deterministic and hedged, contexts up to 255 bytes, all twelve
+pre-hash functions) and 180 sigVer cases (36 valid, 144 changed
+36 each: changed message, z, hint or commitment c-tilde). Wycheproof at the same commit as
+above adds 1138 cases:
+
+| File | SHA-256 |
+|---|---|
+| mldsa_44_sign_seed_test.json | `cc12df1c6c7dd5591195151ed2ae98708bf5de2df24bb06dc00b031f7c60b8cd` |
+| mldsa_44_sign_noseed_test.json | `82191a3caf22c00a2c0686ca7e29dbf45b91b6d1c361bdd5687fb228d423d442` |
+| mldsa_44_verify_test.json | `f70759c95146ff3057ae9708438f6e8d25ba822e3af11d2e87bb20d9a9c39d0e` |
+| mldsa_65_sign_seed_test.json | `e26b2bb9ab8d45ed570ba6828c7e40b6fa3e1545bb8bc2c449c77531760133e0` |
+| mldsa_65_sign_noseed_test.json | `a83aa58a50bad259d34e0ad626e7eacd095ee7ae80d9717c4cbe1c765edd7223` |
+| mldsa_65_verify_test.json | `1ca235f61928421a173a171780beb00264ae9155dc33c52a11e1766cc7979034` |
+| mldsa_87_sign_seed_test.json | `6e801c2916fee64e71cd845928513726cdbfe688ef41be4544e472e4d8742c8e` |
+| mldsa_87_sign_noseed_test.json | `911e90bfc5a40e1ebed21580c079bb5e7233e6bd87a35fa285af5870ecfb79ad` |
+| mldsa_87_verify_test.json | `54adffe10f6dad7941ffd97f77ad4e5c85cb3a54d44cf5ce1c95cb1757b9ba14` |
+
+507 signing cases (480 valid, deterministic signatures from a seed or an
+expanded key, contexts and external mu; 27 invalid: contexts over 255
+bytes, private keys of the wrong length or with out-of-range
+coefficients, which must be refused) and 631 verification cases (227
+valid, 404 invalid: wrong key and signature lengths, z over the norm
+bound, malformed hint encodings, changed signatures, contexts over 255
+bytes).
+
+SHA-512/224 and SHA-512/256 (FIPS 180-4 §5.3.6, §6.7) have no set at the
+pinned ACVP commit that the converter reads; tests/sha2_test.fk checks
+them against Python's hashlib (OpenSSL) for empty, short, block-boundary
+and multi-block messages.
+
+### FIPS 204 errata ("potential updates" sheet, checked 2026-12-19)
+
+Sheet `fips-204-potential-updates.xlsx` from the CSRC page (last updated
+2026-07-31), SHA-256
+`5bc93ce63bc647e6d1d456cb2d3a171426c15aca4a7a0e0edd40d08b7a34c793`. NIST
+says the entries add no technical requirements:
+
+| Location | Issue | Effect on Kekkai |
+|---|---|---|
+| §2.5, §7.5 | NTT zeta written as w(zeta^...) | None (text) |
+| §6.2, §6.3 | M where M' is meant | None. Kekkai hashes M' (the formatted message) into mu |
+| §3.3, footnotes, links | c-tilde order written w1 \|\| mu, Algorithm 7 has mu \|\| w1; bold and links | None. Kekkai follows Algorithm 7 |
+| §5 Algorithms 1, 2, 4 | NULL for an RNG failure | None. Kekkai's functions return false and write nothing |
+| §5.3 Algorithm 3 | Return false, not bottom | Kekkai's verify already returns false |
+| §6, §7.4 | Wording; UseHint's bound is (q-1)/2gamma2 - 1 | None. w1Encode packs with the real bound |
+| Appendix A | Montgomery reduction: input bound exclusive, t is the signed representative mod 2^32 | Kekkai's `kk_dl_mont` is the reference's (signed t, sign-extended) |
+| §4 Table 1, App. C Table 3 | Repetitions 4.36/5.14/3.91; minimum signing loop limit 821 | Kekkai stops after kappa passes 2^16, more than 9000 attempts for every parameter set |
 
 ### RFC 7748 and RFC 8032: errata (checked 2026-12-13, rfc-editor.org errata.json)
 
@@ -330,7 +385,6 @@ when work on the slice starts; nothing below has been checked yet.
 
 | Slice | Algorithm / protocol | Authority |
 |---|---|---|
-| 5 | ML-DSA | FIPS 204 |
 | 5 | SLH-DSA | FIPS 205 |
 | 6 | X.509 | RFC 5280, RFC 9525 |
 | 7 | TLS 1.3 | RFC 9846 |
