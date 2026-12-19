@@ -49,19 +49,23 @@ backends of FREAK V3.5.
 
 ## Using it
 
-Kekkai needs a FREAK compiler built from Freak-lang main on or after
-2026-12-13 (runtime API 11): `std::crypto::crypto_wipe`
+Kekkai 0.4.0 needs FREAK 0.16.1 or newer (runtime API 11), which brings
+`std::crypto::crypto_wipe`
 ([#468](https://github.com/FREAK-lang-dev/Freak-lang/pull/468)), the
 wrapping and logical integer operations
 ([#469](https://github.com/FREAK-lang-dev/Freak-lang/pull/469)),
 `ByteBuffer.byte_at`
-([#470](https://github.com/FREAK-lang-dev/Freak-lang/pull/470)) and
+([#470](https://github.com/FREAK-lang-dev/Freak-lang/pull/470)),
 full-width hex literals
-([#471](https://github.com/FREAK-lang-dev/Freak-lang/pull/471)). The
-faster list indexing of
-[#491](https://github.com/FREAK-lang-dev/Freak-lang/pull/491) is in the
-same range.
-It is not on Hangar yet.
+([#471](https://github.com/FREAK-lang-dev/Freak-lang/pull/471)) and the
+faster list indexing and pushes of
+[#491](https://github.com/FREAK-lang-dev/Freak-lang/pull/491) and
+[#503](https://github.com/FREAK-lang-dev/Freak-lang/pull/503).
+Add it from Hangar:
+
+```sh
+hangar add kekkai ^0.4.0
+```
 
 ```fk
 use kekkai::{kk_mlkem_keygen, kk_mlkem_encaps, kk_mlkem_decaps, kk_secret_buffer, kk_wipe_bytes, kk_ct_bytes_equal}
