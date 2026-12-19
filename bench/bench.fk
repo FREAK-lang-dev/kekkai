@@ -16,6 +16,7 @@ use self::x25519::{kk_x25519, kk_x25519_public}
 use self::ed25519::{kk_ed25519_public, kk_ed25519_sign, kk_ed25519_verify}
 use self::ecdh::{kk_ec_public, kk_ecdh}
 use self::ecdsa::{kk_ecdsa_sign, kk_ecdsa_verify}
+use self::mldsa::{kk_mldsa_keygen_from_seed, kk_mldsa_sign_deterministic, kk_mldsa_verify, kk_mldsa_sk_bytes}
 use self::rsa::{kk_rsa_pss_verify}
 
 task filled(n: int, seed: int) -> ByteBuffer {
@@ -188,6 +189,44 @@ task bench_mlkem(level: int, iterations: int) -> void {
     m.release()
 }
 
+-- ML-DSA (FIPS 204): key pair from a fixed seed, a deterministic
+-- signature over a 64-byte message with an empty context, verification.
+task bench_mldsa(level: int, iterations: int) -> void {
+    pilot name = "mldsa" + level.to_word()
+    pilot seed = filled(32, 21)
+    pilot msg = filled(64, 13)
+    pilot ctx = ByteBuffer::with_capacity(1)
+    pilot mut t = time::monotonic_ns()
+    repeat iterations times {
+        pilot pk = ByteBuffer::new()
+        pilot sk = kk_secret_buffer(kk_mldsa_sk_bytes(level))
+        kk_mldsa_keygen_from_seed(level, seed, pk, sk)
+        pk.release()
+        kk_wipe_bytes(sk)
+    }
+    report(name + "/keygen", iterations, t)
+    pilot pk = ByteBuffer::new()
+    pilot sk = kk_secret_buffer(kk_mldsa_sk_bytes(level))
+    kk_mldsa_keygen_from_seed(level, seed, pk, sk)
+    t = time::monotonic_ns()
+    repeat iterations times {
+        pilot sig = ByteBuffer::new()
+        kk_mldsa_sign_deterministic(level, sk, msg, ctx, sig)
+        sig.release()
+    }
+    report(name + "/sign", iterations, t)
+    pilot sig = ByteBuffer::new()
+    kk_mldsa_sign_deterministic(level, sk, msg, ctx, sig)
+    t = time::monotonic_ns()
+    repeat iterations times {
+        kk_mldsa_verify(level, pk, msg, ctx, sig)
+    }
+    report(name + "/verify", iterations, t)
+    kk_wipe_bytes(sk)
+    pk.release()
+    sig.release()
+}
+
 -- X25519 (one shared secret, one public key) and Ed25519 (public key,
 -- sign and verify a 64-byte message).
 task bench_curves(iterations: int) -> void {
@@ -328,6 +367,12 @@ task main() {
         bench_curves(200)
         give back
     }
+    if process::env("KK_BENCH_ONLY") == "mldsa" {
+        bench_mldsa(44, 50)
+        bench_mldsa(65, 50)
+        bench_mldsa(87, 50)
+        give back
+    }
     if process::env("KK_BENCH_ONLY") == "nist" {
         bench_nist(256, 50)
         bench_nist(384, 50)
@@ -343,4 +388,7 @@ task main() {
     bench_nist(256, 50)
     bench_nist(384, 50)
     bench_rsa(50)
+    bench_mldsa(44, 50)
+    bench_mldsa(65, 50)
+    bench_mldsa(87, 50)
 }
