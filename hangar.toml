@@ -183,6 +183,7 @@ ecdh = "tests/ecdh_test.fk"
 ecdsa = "tests/ecdsa_test.fk"
 rsa = "tests/rsa_test.fk"
 mldsa = "tests/mldsa_test.fk"
+slhdsa = "tests/slhdsa_test.fk"
 readme = "tests/readme_example.fk"
 bench = "bench/bench.fk"
 

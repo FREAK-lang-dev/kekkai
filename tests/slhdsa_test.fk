@@ -1,0 +1,342 @@
+-- SLH-DSA (FIPS 205), Slice 5 exit gate (implementation plan §11, Slice 5):
+--   * Sizes of all 12 parameter sets against FIPS 205 Table 2, worked out
+--     here from n, h, d, a and k.
+--   * NIST ACVP vectors (vectors/fips205-*.txt, pinned in
+--     docs/standards.md): keyGen for every set, sigGen (pure, HashSLH-DSA,
+--     internal; deterministic and hedged) and sigVer. The gate keeps the
+--     first case of each ACVP group; KEKKAI_SLHDSA_SIGGEN and
+--     KEKKAI_SLHDSA_SIGVER point at the full converted sets.
+--   * Randomized round trips and every refusal.
+-- Parameter set numbers: 1 SHA2-128s, 2 SHAKE-128s, 3 SHA2-128f,
+-- 4 SHAKE-128f, 5/6 192s, 7/8 192f, 9/10 256s, 11/12 256f.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::core::{kk_hex, kk_unhex, kk_bytes_to_list, kk_list_to_bytes, kk_secret_buffer}
+use self::slhdsa::{kk_slhdsa_n, kk_slhdsa_pk_bytes, kk_slhdsa_sk_bytes, kk_slhdsa_sig_bytes, kk_slhdsa_keygen, kk_slhdsa_keygen_from_seed, kk_slhdsa_sign, kk_slhdsa_sign_deterministic, kk_slhdsa_sign_derand, kk_slhdsa_verify, kk_hashslhdsa_sign, kk_hashslhdsa_sign_deterministic, kk_hashslhdsa_sign_derand, kk_hashslhdsa_verify, kk_slhdsa_sign_internal_derand, kk_slhdsa_verify_internal}
+
+task unhex_buf(h: word) -> ByteBuffer {
+    if h == "-" { give back ByteBuffer::with_capacity(1) }
+    pilot b = ByteBuffer::with_capacity(h.byte_length() / 2 + 1)
+    test_assert("vector hex", kk_unhex(h, b))
+    give back b
+}
+
+task vector_lines(path: word, fields: int) -> List<word> {
+    pilot text = fs::read(path)
+    test_assert("vector file read: " + path, text.byte_length() > 0)
+    pilot raw = text.split("\n")
+    pilot lines: List<word> = []
+    for each line in raw {
+        if line == "" { continue }
+        if fields > 0 { test_assert_int("vector fields " + path, fields, line.split(" ").length()) }
+        lines.push(line)
+    }
+    give back lines
+}
+
+task set_name(ps: int) -> word {
+    pilot names: List<word> = ["SHA2-128s", "SHAKE-128s", "SHA2-128f", "SHAKE-128f", "SHA2-192s", "SHAKE-192s", "SHA2-192f", "SHAKE-192f", "SHA2-256s", "SHAKE-256s", "SHA2-256f", "SHAKE-256f"]
+    give back "SLH-DSA-" + names[ps - 1]
+}
+
+-- FIPS 205 Table 2: pk bytes, sig bytes per parameter set.
+task size_checks() -> void {
+    pilot want_sig: List<int> = [7856, 7856, 17088, 17088, 16224, 16224, 35664, 35664, 29792, 29792, 49856, 49856]
+    pilot want_n: List<int> = [16, 16, 16, 16, 24, 24, 24, 24, 32, 32, 32, 32]
+    pilot mut ps = 1
+    repeat while ps <= 12 {
+        test_assert_int(set_name(ps) + " n", want_n[ps - 1], kk_slhdsa_n(ps))
+        test_assert_int(set_name(ps) + " pk", 2 * want_n[ps - 1], kk_slhdsa_pk_bytes(ps))
+        test_assert_int(set_name(ps) + " sk", 4 * want_n[ps - 1], kk_slhdsa_sk_bytes(ps))
+        test_assert_int(set_name(ps) + " sig", want_sig[ps - 1], kk_slhdsa_sig_bytes(ps))
+        ps += 1
+    }
+    test_assert_int("set 0", 0, kk_slhdsa_sig_bytes(0))
+    test_assert_int("set 13", 0, kk_slhdsa_sig_bytes(13))
+}
+
+-- keyGen: ps sk_seed sk_prf pk_seed sk pk
+task acvp_keygen(path: word) -> int {
+    pilot mut count = 0
+    for each line in vector_lines(path, 6) {
+        pilot f = line.split(" ")
+        pilot ps = f[0].to_int()
+        pilot a = unhex_buf(f[1])
+        pilot b = unhex_buf(f[2])
+        pilot p = unhex_buf(f[3])
+        pilot pk = ByteBuffer::new()
+        pilot sk = ByteBuffer::new()
+        test_assert("keygen " + f[0], kk_slhdsa_keygen_from_seed(ps, a, b, p, pk, sk))
+        pilot sk_hex = kk_hex(sk)
+        pilot pk_hex = kk_hex(pk)
+        if sk_hex != f[4] { test_assert_word("keygen sk " + set_name(ps) + " #" + count.to_word(), f[4], sk_hex) }
+        if pk_hex != f[5] { test_assert_word("keygen pk " + set_name(ps) + " #" + count.to_word(), f[5], pk_hex) }
+        a.release()
+        b.release()
+        p.release()
+        pk.release()
+        sk.release()
+        count += 1
+    }
+    give back count
+}
+
+-- PK.seed of an expanded private key (bytes 2n .. 3n), the opt_rand of
+-- the deterministic variant.
+task pk_seed_of(ps: int, sk: ByteBuffer) -> ByteBuffer {
+    pilot n = kk_slhdsa_n(ps)
+    pilot xs = kk_bytes_to_list(sk)
+    pilot out = ByteBuffer::with_capacity(n + 1)
+    kk_list_to_bytes(xs, 2 * n, n, out)
+    give back out
+}
+
+-- One signing case: kind pure|hash|internal. The signature's hex, "-"
+-- when refused.
+task sign_case(ps: int, kind: word, ph: int, rnd: ByteBuffer, sk: ByteBuffer, body: ByteBuffer, ctx: ByteBuffer) -> word {
+    pilot sig = ByteBuffer::new()
+    pilot mut fine = false
+    if kind == "pure" { fine = kk_slhdsa_sign_derand(ps, sk, body, ctx, rnd, sig) }
+    else if kind == "hash" { fine = kk_hashslhdsa_sign_derand(ps, sk, body, ctx, ph, rnd, sig) }
+    else if kind == "internal" { fine = kk_slhdsa_sign_internal_derand(ps, sk, body, rnd, sig) }
+    else { test_assert("known signing kind " + kind, false) }
+    pilot mut h = "-"
+    if fine { h = kk_hex(sig) }
+    sig.release()
+    give back h
+}
+
+task verify_case(ps: int, kind: word, ph: int, pk: ByteBuffer, body: ByteBuffer, ctx: ByteBuffer, sig: ByteBuffer) -> bool {
+    if kind == "pure" { give back kk_slhdsa_verify(ps, pk, body, ctx, sig) }
+    if kind == "hash" { give back kk_hashslhdsa_verify(ps, pk, body, ctx, ph, sig) }
+    if kind == "internal" { give back kk_slhdsa_verify_internal(ps, pk, body, sig) }
+    test_assert("known verify kind " + kind, false)
+    give back false
+}
+
+-- sigGen: ps kind ph rnd|- sk msg ctx sig ("-" rnd = deterministic).
+task acvp_siggen(path: word) -> int {
+    pilot mut count = 0
+    for each line in vector_lines(path, 8) {
+        pilot f = line.split(" ")
+        pilot ps = f[0].to_int()
+        pilot sk = unhex_buf(f[4])
+        pilot mut rnd = unhex_buf(f[3])
+        if f[3] == "-" { rnd = pk_seed_of(ps, sk) }
+        pilot body = unhex_buf(f[5])
+        pilot ctx = unhex_buf(f[6])
+        pilot got_sig = sign_case(ps, f[1], f[2].to_int(), rnd, sk, body, ctx)
+        if got_sig != f[7] { test_assert("sigGen " + set_name(ps) + " " + f[1] + " #" + count.to_word(), false) }
+        rnd.release()
+        sk.release()
+        body.release()
+        ctx.release()
+        count += 1
+    }
+    give back count
+}
+
+-- sigVer: ps kind ph pk msg ctx sig 1|0
+task acvp_sigver(path: word) -> int {
+    pilot mut count = 0
+    for each line in vector_lines(path, 8) {
+        pilot f = line.split(" ")
+        pilot ps = f[0].to_int()
+        pilot pk = unhex_buf(f[3])
+        pilot body = unhex_buf(f[4])
+        pilot ctx = unhex_buf(f[5])
+        pilot sig = unhex_buf(f[6])
+        pilot answer = verify_case(ps, f[1], f[2].to_int(), pk, body, ctx, sig)
+        if answer != (f[7] == "1") { test_assert("sigVer " + set_name(ps) + " " + f[1] + " #" + count.to_word() + " want " + f[7], false) }
+        pk.release()
+        body.release()
+        ctx.release()
+        sig.release()
+        count += 1
+    }
+    give back count
+}
+
+task flipped(buf: ByteBuffer, i: int, x: int) -> ByteBuffer {
+    pilot xs = kk_bytes_to_list(buf)
+    xs[i] = xs[i] ^ x
+    pilot out = ByteBuffer::with_capacity(xs.length() + 1)
+    kk_list_to_bytes(xs, 0, xs.length(), out)
+    give back out
+}
+
+task bytes_of(n: int, seed: int) -> ByteBuffer {
+    pilot b = ByteBuffer::with_capacity(n + 1)
+    pilot mut i = 0
+    repeat while i < n {
+        b.write_byte((i * 31 + seed * 7 + 5) & 255)
+        i += 1
+    }
+    give back b
+}
+
+-- A buffer whose status is not 0 (an out-of-range seek sets it).
+task broken() -> ByteBuffer {
+    pilot mut b = ByteBuffer::with_capacity(4)
+    b.write_byte(1)
+    b.seek(9)
+    give back b
+}
+
+task round_trip(ps: int) -> void {
+    pilot name = set_name(ps)
+    pilot pk = ByteBuffer::new()
+    pilot sk = kk_secret_buffer(kk_slhdsa_sk_bytes(ps))
+    test_assert(name + " keygen", kk_slhdsa_keygen(ps, pk, sk))
+    test_assert_int(name + " pk length", kk_slhdsa_pk_bytes(ps), pk.length())
+    test_assert_int(name + " sk length", kk_slhdsa_sk_bytes(ps), sk.length())
+    pilot msg = bytes_of(100, ps)
+    pilot ctx = bytes_of(17, 3)
+    pilot empty = ByteBuffer::with_capacity(1)
+    -- Hedged signatures differ and verify; deterministic ones repeat.
+    pilot s1 = ByteBuffer::new()
+    pilot s2 = ByteBuffer::new()
+    test_assert(name + " sign", kk_slhdsa_sign(ps, sk, msg, ctx, s1))
+    test_assert(name + " sign again", kk_slhdsa_sign(ps, sk, msg, ctx, s2))
+    test_assert_int(name + " sig length", kk_slhdsa_sig_bytes(ps), s1.length())
+    test_assert(name + " hedged differ", kk_hex(s1) != kk_hex(s2))
+    test_assert(name + " verify", kk_slhdsa_verify(ps, pk, msg, ctx, s1))
+    test_assert(name + " verify again", kk_slhdsa_verify(ps, pk, msg, ctx, s2))
+    pilot d1 = ByteBuffer::new()
+    pilot d2 = ByteBuffer::new()
+    test_assert(name + " det sign", kk_slhdsa_sign_deterministic(ps, sk, msg, empty, d1))
+    test_assert(name + " det sign again", kk_slhdsa_sign_deterministic(ps, sk, msg, empty, d2))
+    test_assert_word(name + " det repeat", kk_hex(d1), kk_hex(d2))
+    test_assert(name + " det verify", kk_slhdsa_verify(ps, pk, msg, empty, d1))
+    -- Wrong context, message, key or signature bytes.
+    test_assert(name + " ctx bound", not kk_slhdsa_verify(ps, pk, msg, empty, s1))
+    pilot m2 = flipped(msg, 0, 1)
+    test_assert(name + " msg bound", not kk_slhdsa_verify(ps, pk, m2, ctx, s1))
+    pilot pk2 = flipped(pk, pk.length() - 1, 128)
+    test_assert(name + " pk bound", not kk_slhdsa_verify(ps, pk2, msg, ctx, s1))
+    -- R, a FORS byte, a hypertree byte, the last byte.
+    pilot n = kk_slhdsa_n(ps)
+    pilot spots: List<int> = [0, n + 5, s1.length() / 2, s1.length() - 1]
+    for each at in spots {
+        pilot bad = flipped(s1, at, 4)
+        test_assert(name + " sig byte " + at.to_word(), not kk_slhdsa_verify(ps, pk, msg, ctx, bad))
+        bad.release()
+    }
+    -- Pre-hash variant: a pure signature never verifies as a pre-hash one.
+    pilot h1 = ByteBuffer::new()
+    test_assert(name + " hash sign", kk_hashslhdsa_sign(ps, sk, msg, ctx, 1, h1))
+    test_assert(name + " hash verify", kk_hashslhdsa_verify(ps, pk, msg, ctx, 1, h1))
+    test_assert(name + " hash ph bound", not kk_hashslhdsa_verify(ps, pk, msg, ctx, 2, h1))
+    test_assert(name + " domain pure/hash", not kk_slhdsa_verify(ps, pk, msg, ctx, h1))
+    test_assert(name + " domain hash/pure", not kk_hashslhdsa_verify(ps, pk, msg, ctx, 1, s1))
+    pilot h2 = ByteBuffer::new()
+    pilot h3 = ByteBuffer::new()
+    test_assert(name + " hash det", kk_hashslhdsa_sign_deterministic(ps, sk, msg, ctx, 1, h2))
+    test_assert(name + " hash det again", kk_hashslhdsa_sign_deterministic(ps, sk, msg, ctx, 1, h3))
+    test_assert_word(name + " hash det repeat", kk_hex(h2), kk_hex(h3))
+    -- Outputs append after what is already there.
+    pilot pre = ByteBuffer::new()
+    pre.write_byte(7)
+    test_assert(name + " append", kk_slhdsa_sign_deterministic(ps, sk, msg, empty, pre))
+    test_assert_int(name + " append length", kk_slhdsa_sig_bytes(ps) + 1, pre.length())
+    pk.release()
+    sk.release()
+    msg.release()
+    ctx.release()
+    s1.release()
+    s2.release()
+    d1.release()
+    d2.release()
+    m2.release()
+    pk2.release()
+    h1.release()
+    h2.release()
+    h3.release()
+    pre.release()
+}
+
+task refusal_checks() -> void {
+    pilot ps = 3
+    pilot pk = ByteBuffer::new()
+    pilot sk = kk_secret_buffer(64)
+    test_assert("keygen", kk_slhdsa_keygen(ps, pk, sk))
+    pilot msg = bytes_of(10, 1)
+    pilot empty = ByteBuffer::with_capacity(1)
+    pilot out = ByteBuffer::new()
+    test_assert("unknown set keygen", not kk_slhdsa_keygen(0, ByteBuffer::new(), ByteBuffer::new()))
+    test_assert("unknown set sign", not kk_slhdsa_sign(13, sk, msg, empty, out))
+    test_assert("unknown set verify", not kk_slhdsa_verify(13, pk, msg, empty, out))
+    test_assert_int("refusals write nothing", 0, out.length())
+    -- Context longer than 255 bytes.
+    pilot long_ctx = bytes_of(256, 2)
+    test_assert("ctx 256 sign", not kk_slhdsa_sign(ps, sk, msg, long_ctx, out))
+    test_assert("ctx 256 hash sign", not kk_hashslhdsa_sign(ps, sk, msg, long_ctx, 1, out))
+    pilot ctx255 = bytes_of(255, 2)
+    test_assert("ctx 255 sign", kk_slhdsa_sign_deterministic(ps, sk, msg, ctx255, out))
+    test_assert("ctx 255 verify", kk_slhdsa_verify(ps, pk, msg, ctx255, out))
+    test_assert("ctx 256 verify", not kk_slhdsa_verify(ps, pk, msg, long_ctx, out))
+    -- Short and long keys and signatures.
+    pilot short_sk = bytes_of(63, 1)
+    pilot out2 = ByteBuffer::new()
+    test_assert("short sk", not kk_slhdsa_sign(ps, short_sk, msg, empty, out2))
+    pilot short_pk = bytes_of(31, 1)
+    test_assert("short pk", not kk_slhdsa_verify(ps, short_pk, msg, ctx255, out))
+    pilot cut = ByteBuffer::new()
+    pilot xs = kk_bytes_to_list(out)
+    kk_list_to_bytes(xs, 0, xs.length() - 1, cut)
+    test_assert("short sig", not kk_slhdsa_verify(ps, pk, msg, ctx255, cut))
+    pilot longer = ByteBuffer::new()
+    kk_list_to_bytes(xs, 0, xs.length(), longer)
+    longer.write_byte(0)
+    test_assert("long sig", not kk_slhdsa_verify(ps, pk, msg, ctx255, longer))
+    test_assert("wrong set", not kk_slhdsa_verify(4, pk, msg, ctx255, out))
+    -- Unknown pre-hash code.
+    test_assert("unknown ph", not kk_hashslhdsa_sign(ps, sk, msg, empty, 99, out2))
+    test_assert("unknown ph verify", not kk_hashslhdsa_verify(ps, pk, msg, empty, 99, out))
+    -- Broken buffers and aliasing.
+    test_assert("broken msg", not kk_slhdsa_sign(ps, sk, broken(), empty, out2))
+    test_assert("broken sk", not kk_slhdsa_sign(ps, broken(), msg, empty, out2))
+    test_assert("broken out", not kk_slhdsa_sign(ps, sk, msg, empty, broken()))
+    test_assert("broken sig", not kk_slhdsa_verify(ps, pk, msg, empty, broken()))
+    test_assert("sig into sk", not kk_slhdsa_sign(ps, sk, msg, empty, sk))
+    test_assert("sig into msg", not kk_slhdsa_sign(ps, sk, msg, empty, msg))
+    test_assert_int("refused signs write nothing", 0, out2.length())
+    -- keygen_from_seed: short seeds, aliased outputs.
+    pilot s16 = bytes_of(16, 4)
+    pilot s15 = bytes_of(15, 4)
+    pilot pk3 = ByteBuffer::new()
+    pilot sk3 = ByteBuffer::new()
+    test_assert("short seed", not kk_slhdsa_keygen_from_seed(ps, s16, s15, s16, pk3, sk3))
+    test_assert("pk = sk", not kk_slhdsa_keygen_from_seed(ps, s16, s16, s16, pk3, pk3))
+    test_assert("seed = out", not kk_slhdsa_keygen_from_seed(ps, sk3, s16, s16, pk3, sk3))
+    test_assert_int("refused keygens write nothing", 0, pk3.length() + sk3.length())
+    -- Secret outputs never grow: room for the whole key up front.
+    pilot small = ByteBuffer::with_capacity(20)
+    test_assert("sk room", kk_slhdsa_keygen_from_seed(ps, s16, s16, s16, pk3, small))
+    test_assert_int("sk length", 64, small.length())
+}
+
+task main() {
+    pilot full_gen = process::env("KEKKAI_SLHDSA_SIGGEN")
+    pilot full_ver = process::env("KEKKAI_SLHDSA_SIGVER")
+    if full_gen != "" or full_ver != "" {
+        if full_ver != "" { say "kekkai slhdsa full sigVer: " + acvp_sigver(full_ver).to_word() + " cases" }
+        if full_gen != "" { say "kekkai slhdsa full sigGen: " + acvp_siggen(full_gen).to_word() + " cases" }
+        give back
+    }
+    size_checks()
+    refusal_checks()
+    pilot nk = acvp_keygen("vectors/fips205-keygen.txt")
+    test_assert_int("ACVP keyGen cases", 120, nk)
+    pilot nv = acvp_sigver("vectors/fips205-sigver.txt")
+    test_assert_int("ACVP sigVer cases", 84, nv)
+    pilot ns = acvp_siggen("vectors/fips205-siggen.txt")
+    test_assert_int("ACVP sigGen cases", 72, ns)
+    -- Round trips on the fast sets (the small sets are covered by sigGen).
+    round_trip(3)
+    round_trip(4)
+    round_trip(7)
+    round_trip(8)
+    round_trip(11)
+    round_trip(12)
+    say "kekkai slhdsa: ok (" + (nk + nv + ns).to_word() + " ACVP cases)"
+}
