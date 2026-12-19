@@ -629,17 +629,53 @@ task kk_dl_rej_ntt(rho: List<int>, s: int, r: int, a: List<int>, off: int) -> vo
         buf.clear()
         kk_shake_squeeze(xof, 168, buf)
         buf.seek(0)
-        pilot mut c = 0
-        repeat while c < 56 and filled < KK_DN {
-            pilot b0 = buf.read_byte()
-            pilot b1 = buf.read_byte()
-            pilot b2 = buf.read_byte()
-            pilot v = b0 | (b1 << 8) | ((b2 & 127) << 16)
-            if v < KK_DQ {
-                a[off + filled] = v
+        -- 24 bytes (three little-endian lanes) hold 8 candidates.
+        pilot mut g = 0
+        repeat while g < 7 and filled < KK_DN {
+            pilot w0 = buf.read_int()
+            pilot w1 = buf.read_int()
+            pilot w2 = buf.read_int()
+            pilot c0 = w0 & 0x7FFFFF
+            pilot c1 = (w0 >> 24) & 0x7FFFFF
+            pilot c2 = ((w0 >> 48) & 0xFFFF) | ((w1 & 0x7F) << 16)
+            pilot c3 = (w1 >> 8) & 0x7FFFFF
+            pilot c4 = (w1 >> 32) & 0x7FFFFF
+            pilot c5 = ((w1 >> 56) & 0xFF) | ((w2 & 0x7FFF) << 8)
+            pilot c6 = (w2 >> 16) & 0x7FFFFF
+            pilot c7 = (w2 >> 40) & 0x7FFFFF
+            if c0 < KK_DQ and filled < KK_DN {
+                a[off + filled] = c0
                 filled += 1
             }
-            c += 1
+            if c1 < KK_DQ and filled < KK_DN {
+                a[off + filled] = c1
+                filled += 1
+            }
+            if c2 < KK_DQ and filled < KK_DN {
+                a[off + filled] = c2
+                filled += 1
+            }
+            if c3 < KK_DQ and filled < KK_DN {
+                a[off + filled] = c3
+                filled += 1
+            }
+            if c4 < KK_DQ and filled < KK_DN {
+                a[off + filled] = c4
+                filled += 1
+            }
+            if c5 < KK_DQ and filled < KK_DN {
+                a[off + filled] = c5
+                filled += 1
+            }
+            if c6 < KK_DQ and filled < KK_DN {
+                a[off + filled] = c6
+                filled += 1
+            }
+            if c7 < KK_DQ and filled < KK_DN {
+                a[off + filled] = c7
+                filled += 1
+            }
+            g += 1
         }
     }
     buf.release()
