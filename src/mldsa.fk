@@ -248,59 +248,200 @@ task kk_mldsa_zetas() -> List<int> {
 
 -- In-place NTT of f[off .. off + 255] (Algorithm 41, the reference's
 -- butterflies). Coefficients may be any size up to about 2^31 in; they
--- grow by at most q per layer.
+-- grow by at most q per layer. The eight layers run as two radix-8
+-- passes (layers 128-64-32 and 16-8-4) and one radix-4 pass (2-1), each
+-- loading its coefficients into locals once: the same butterflies in the
+-- same order per coefficient as the layer-by-layer loop, with a third of
+-- the list traffic. At layer len, block b uses zeta 128 / len + b.
 task kk_dl_ntt(f: List<int>, off: int, z: List<int>) -> void {
-    pilot mut k = 0
-    pilot mut len = 128
-    repeat while len > 0 {
-        pilot mut start = off
-        repeat while start < off + KK_DN {
-            k += 1
-            pilot zeta = z[k]
-            pilot mut j = start
-            pilot stop = start + len
-            repeat while j < stop {
-                pilot a = f[j]
-                pilot t = kk_dl_mont(zeta * f[j + len])
-                f[j + len] = a - t
-                f[j] = a + t
-                j += 1
-            }
-            start += 2 * len
+    kk_dl_ntt8(f, off, 32, z)
+    kk_dl_ntt8(f, off, 4, z)
+    pilot mut bk = 0
+    repeat while bk < 64 {
+        pilot za = z[64 + bk]
+        pilot zb0 = z[128 + 2 * bk]
+        pilot zb1 = z[129 + 2 * bk]
+        pilot j = off + 4 * bk
+        pilot x0 = f[j]
+        pilot x1 = f[j + 1]
+        pilot x2 = f[j + 2]
+        pilot x3 = f[j + 3]
+        pilot t2 = kk_dl_mont(za * x2)
+        pilot t3 = kk_dl_mont(za * x3)
+        pilot y0 = x0 + t2
+        pilot y2 = x0 - t2
+        pilot y1 = x1 + t3
+        pilot y3 = x1 - t3
+        pilot u1 = kk_dl_mont(zb0 * y1)
+        pilot u3 = kk_dl_mont(zb1 * y3)
+        f[j] = y0 + u1
+        f[j + 1] = y0 - u1
+        f[j + 2] = y2 + u3
+        f[j + 3] = y2 - u3
+        bk += 1
+    }
+}
+
+-- One radix-8 pass of the NTT: layers 4q, 2q and q over blocks of 8q
+-- coefficients (q = 32 or 4).
+task kk_dl_ntt8(f: List<int>, off: int, q: int, z: List<int>) -> void {
+    pilot nb = KK_DN / (8 * q)
+    pilot ia = 32 / q
+    pilot ib = 64 / q
+    pilot ic = 128 / q
+    pilot mut bk = 0
+    repeat while bk < nb {
+        pilot za = z[ia + bk]
+        pilot zb0 = z[ib + 2 * bk]
+        pilot zb1 = z[ib + 2 * bk + 1]
+        pilot zc0 = z[ic + 4 * bk]
+        pilot zc1 = z[ic + 4 * bk + 1]
+        pilot zc2 = z[ic + 4 * bk + 2]
+        pilot zc3 = z[ic + 4 * bk + 3]
+        pilot s = off + bk * 8 * q
+        pilot mut j = s
+        repeat while j < s + q {
+            pilot x0 = f[j]
+            pilot x1 = f[j + q]
+            pilot x2 = f[j + 2 * q]
+            pilot x3 = f[j + 3 * q]
+            pilot x4 = f[j + 4 * q]
+            pilot x5 = f[j + 5 * q]
+            pilot x6 = f[j + 6 * q]
+            pilot x7 = f[j + 7 * q]
+            -- layer 4q
+            pilot t4 = kk_dl_mont(za * x4)
+            pilot t5 = kk_dl_mont(za * x5)
+            pilot t6 = kk_dl_mont(za * x6)
+            pilot t7 = kk_dl_mont(za * x7)
+            pilot y0 = x0 + t4
+            pilot y4 = x0 - t4
+            pilot y1 = x1 + t5
+            pilot y5 = x1 - t5
+            pilot y2 = x2 + t6
+            pilot y6 = x2 - t6
+            pilot y3 = x3 + t7
+            pilot y7 = x3 - t7
+            -- layer 2q
+            pilot s2 = kk_dl_mont(zb0 * y2)
+            pilot s3 = kk_dl_mont(zb0 * y3)
+            pilot s6 = kk_dl_mont(zb1 * y6)
+            pilot s7 = kk_dl_mont(zb1 * y7)
+            pilot v0 = y0 + s2
+            pilot v2 = y0 - s2
+            pilot v1 = y1 + s3
+            pilot v3 = y1 - s3
+            pilot v4 = y4 + s6
+            pilot v6 = y4 - s6
+            pilot v5 = y5 + s7
+            pilot v7 = y5 - s7
+            -- layer q
+            pilot r1 = kk_dl_mont(zc0 * v1)
+            pilot r3 = kk_dl_mont(zc1 * v3)
+            pilot r5 = kk_dl_mont(zc2 * v5)
+            pilot r7 = kk_dl_mont(zc3 * v7)
+            f[j] = v0 + r1
+            f[j + q] = v0 - r1
+            f[j + 2 * q] = v2 + r3
+            f[j + 3 * q] = v2 - r3
+            f[j + 4 * q] = v4 + r5
+            f[j + 5 * q] = v4 - r5
+            f[j + 6 * q] = v6 + r7
+            f[j + 7 * q] = v6 - r7
+            j += 1
         }
-        len = len >> 1
+        bk += 1
     }
 }
 
 -- In-place NTT^-1 (Algorithm 42) of f[off .. off + 255], ending with the
 -- factor 2^64 / 256 (KK_DF): an input that is a pointwise product of
 -- Montgomery reductions comes out in the normal domain. Outputs are below
--- q in size for inputs below 2^31.
+-- q in size for inputs below 2^31. Two radix-8 passes (layers 1-2-4 and
+-- 8-16-32) and a radix-4 pass (64-128) that also applies KK_DF, the same
+-- butterflies per coefficient as the layer-by-layer loop. At layer len,
+-- block b uses zeta -z[256 / len - 1 - b].
 task kk_dl_intt(f: List<int>, off: int, z: List<int>) -> void {
-    pilot mut k = KK_DN
-    pilot mut len = 1
-    repeat while len < KK_DN {
-        pilot mut start = off
-        repeat while start < off + KK_DN {
-            k -= 1
-            pilot zeta = 0 - z[k]
-            pilot mut j = start
-            pilot stop = start + len
-            repeat while j < stop {
-                pilot a = f[j]
-                pilot b = f[j + len]
-                f[j] = a + b
-                f[j + len] = kk_dl_mont(zeta * (a - b))
-                j += 1
-            }
-            start += 2 * len
-        }
-        len = len << 1
-    }
+    kk_dl_intt8(f, off, 1, z)
+    kk_dl_intt8(f, off, 8, z)
+    pilot za0 = 0 - z[3]
+    pilot za1 = 0 - z[2]
+    pilot zb = 0 - z[1]
     pilot mut j = off
-    repeat while j < off + KK_DN {
-        f[j] = kk_dl_mont(KK_DF * f[j])
+    repeat while j < off + 64 {
+        pilot x0 = f[j]
+        pilot x1 = f[j + 64]
+        pilot x2 = f[j + 128]
+        pilot x3 = f[j + 192]
+        pilot y0 = x0 + x1
+        pilot y1 = kk_dl_mont(za0 * (x0 - x1))
+        pilot y2 = x2 + x3
+        pilot y3 = kk_dl_mont(za1 * (x2 - x3))
+        f[j] = kk_dl_mont(KK_DF * (y0 + y2))
+        f[j + 128] = kk_dl_mont(KK_DF * kk_dl_mont(zb * (y0 - y2)))
+        f[j + 64] = kk_dl_mont(KK_DF * (y1 + y3))
+        f[j + 192] = kk_dl_mont(KK_DF * kk_dl_mont(zb * (y1 - y3)))
         j += 1
+    }
+}
+
+-- One radix-8 pass of NTT^-1: layers q, 2q and 4q over blocks of 8q
+-- coefficients (q = 1 or 8).
+task kk_dl_intt8(f: List<int>, off: int, q: int, z: List<int>) -> void {
+    pilot nb = KK_DN / (8 * q)
+    pilot ia = 256 / q - 1
+    pilot ib = 128 / q - 1
+    pilot ic = 64 / q - 1
+    pilot mut bk = 0
+    repeat while bk < nb {
+        pilot za0 = 0 - z[ia - 4 * bk]
+        pilot za1 = 0 - z[ia - 4 * bk - 1]
+        pilot za2 = 0 - z[ia - 4 * bk - 2]
+        pilot za3 = 0 - z[ia - 4 * bk - 3]
+        pilot zb0 = 0 - z[ib - 2 * bk]
+        pilot zb1 = 0 - z[ib - 2 * bk - 1]
+        pilot zc = 0 - z[ic - bk]
+        pilot s = off + bk * 8 * q
+        pilot mut j = s
+        repeat while j < s + q {
+            pilot x0 = f[j]
+            pilot x1 = f[j + q]
+            pilot x2 = f[j + 2 * q]
+            pilot x3 = f[j + 3 * q]
+            pilot x4 = f[j + 4 * q]
+            pilot x5 = f[j + 5 * q]
+            pilot x6 = f[j + 6 * q]
+            pilot x7 = f[j + 7 * q]
+            -- layer q
+            pilot y0 = x0 + x1
+            pilot y1 = kk_dl_mont(za0 * (x0 - x1))
+            pilot y2 = x2 + x3
+            pilot y3 = kk_dl_mont(za1 * (x2 - x3))
+            pilot y4 = x4 + x5
+            pilot y5 = kk_dl_mont(za2 * (x4 - x5))
+            pilot y6 = x6 + x7
+            pilot y7 = kk_dl_mont(za3 * (x6 - x7))
+            -- layer 2q
+            pilot v0 = y0 + y2
+            pilot v2 = kk_dl_mont(zb0 * (y0 - y2))
+            pilot v1 = y1 + y3
+            pilot v3 = kk_dl_mont(zb0 * (y1 - y3))
+            pilot v4 = y4 + y6
+            pilot v6 = kk_dl_mont(zb1 * (y4 - y6))
+            pilot v5 = y5 + y7
+            pilot v7 = kk_dl_mont(zb1 * (y5 - y7))
+            -- layer 4q
+            f[j] = v0 + v4
+            f[j + 4 * q] = kk_dl_mont(zc * (v0 - v4))
+            f[j + q] = v1 + v5
+            f[j + 5 * q] = kk_dl_mont(zc * (v1 - v5))
+            f[j + 2 * q] = v2 + v6
+            f[j + 6 * q] = kk_dl_mont(zc * (v2 - v6))
+            f[j + 3 * q] = v3 + v7
+            f[j + 7 * q] = kk_dl_mont(zc * (v3 - v7))
+            j += 1
+        }
+        bk += 1
     }
 }
 
