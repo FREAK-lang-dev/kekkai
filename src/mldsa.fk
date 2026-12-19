@@ -1,0 +1,1333 @@
+-- ===================================================================
+-- kekkai::mldsa: ML-DSA-44/65/87 (FIPS 204, August 2024)
+-- ===================================================================
+-- EXPERIMENTAL. Conformance-tested against NIST ACVP and Wycheproof
+-- vectors; not independently reviewed, not side-channel qualified beyond
+-- the shape checks in qual/, not validated (SECURITY.md). Algorithm
+-- numbers below are FIPS 204's. level = 44, 65 or 87.
+--
+-- Signatures (pure ML-DSA, §5.2 / §5.3):
+--   kk_mldsa_keygen(level, pk_out, sk_out) -> bool          Algorithm 1
+--   kk_mldsa_keygen_from_seed(level, seed, pk_out, sk_out)  Algorithm 6
+--   kk_mldsa_sign(level, sk, msg, ctx, sig_out) -> bool     Algorithm 2, hedged
+--   kk_mldsa_sign_deterministic(level, sk, msg, ctx, sig_out)   rnd = 0^32
+--   kk_mldsa_verify(level, pk, msg, ctx, sig) -> bool       Algorithm 3
+-- Pre-hash (HashML-DSA, §5.4), ph = the last byte of the hash's OID
+-- (2.16.840.1.101.3.4.2.ph): 1 SHA-256, 2 SHA-384, 3 SHA-512,
+-- 4 SHA-224, 5 SHA-512/224, 6 SHA-512/256, 7..10 SHA3-224/256/384/512,
+-- 11 SHAKE128 (32-byte output), 12 SHAKE256 (64-byte output):
+--   kk_hashmldsa_sign(level, sk, msg, ctx, ph, sig_out)     Algorithm 4, hedged
+--   kk_hashmldsa_sign_deterministic(level, sk, msg, ctx, ph, sig_out)
+--   kk_hashmldsa_verify(level, pk, msg, ctx, ph, sig)       Algorithm 5
+-- External mu (the 64-byte mu of Algorithm 7 line 6 computed elsewhere):
+--   kk_mldsa_sign_mu(level, sk, mu, sig_out) -> bool        hedged
+--   kk_mldsa_verify_mu(level, pk, mu, sig) -> bool
+--   kk_mldsa_pk_bytes / _sk_bytes / _sig_bytes(level)
+-- Test-only entry points take rnd as an argument (FIPS 204 §6, the
+-- "internal" functions): kk_mldsa_sign_internal_derand (M' given),
+-- kk_mldsa_sign_mu_derand, kk_mldsa_verify_internal.
+--
+-- Outputs are appended. sk_out is a secret: pass a buffer from
+-- kk_secret_buffer(kk_mldsa_sk_bytes(level)) and wipe it when done; a
+-- nonempty secret output must have room for the key (it is never grown).
+-- The 32-byte seed is the compact private key (keygen_from_seed expands
+-- it the same way every time); it is a secret too.
+--
+-- Every call answers false and appends nothing for: an unknown level or
+-- ph, a key or signature of the wrong length, a context longer than 255
+-- bytes, a buffer whose status isn't 0, a private key whose s1 or s2
+-- coefficients fall outside [-eta, eta] (Wycheproof "InvalidPrivateKey";
+-- FIPS 204 leaves sk checks to the implementation), sk_out lacking room,
+-- or pk_out and sk_out being the same buffer. Verification also refuses a
+-- malformed hint encoding (Algorithm 21) and z with
+-- ||z||inf >= gamma1 - beta. Messages and contexts are read whatever their
+-- read position and left at position 0. If the OS has no randomness,
+-- keygen and hedged signing stop the process (kk_random_fill fails
+-- closed). Signing gives up (false) after 2^16 / l rejected attempts,
+-- which FIPS 204 Appendix C puts far beyond any real run.
+--
+-- Representation: a polynomial is 256 entries of a List<int>, one
+-- coefficient each; a vector of k polynomials is k*256 entries, the k x l
+-- matrix A-hat k*l*256, row-major (A[i][j] at (i*l + j)*256). Byte strings
+-- are List<int> of 0..255. The arithmetic follows the CRYSTALS-Dilithium
+-- reference implementation (public domain / CC0, pq-crystals/dilithium):
+-- Montgomery reduction with R = 2^32, zetas in Montgomery form, NTT^-1
+-- ending in the factor 2^64 / 256 mod q, Decompose and the hint rules by
+-- multiply-and-shift. The reference's int32 bounds hold with lots of room
+-- in int64, so no + - * here comes near the overflow traps; the one
+-- product that must wrap (a * q^-1 mod 2^32 in Montgomery reduction) is
+-- spelled wrapping_mul.
+--
+-- Constant time: secret values (s1, s2, t0, K, y, mu-derived seeds, and
+-- every candidate signature before it is accepted) meet only + - * & | ^
+-- << >> and the reductions; norm checks and the hint count accumulate
+-- masks over a whole vector and the loop branches once on the result,
+-- as FIPS 204 §3.6.3 allows for rejected candidates. Not constant time,
+-- as in the reference and FIPS 204's own algorithms: the rejection loops
+-- of ExpandA (public rho), ExpandS (the number of SHAKE blocks drawn from
+-- rho'), SampleInBall (positions of c, which become public with an
+-- accepted signature), and the number of signing attempts.
+-- ===================================================================
+
+use self::core::{kk_ct_eq_mask, kk_ct_nonzero_mask, kk_ct_list_eq_mask, kk_wipe_list, kk_wipe_bytes, kk_zeros, kk_same_buffer, kk_room_for, kk_secret_buffer}
+use self::hash::{kk_shake_init, kk_sponge_absorb_list, kk_sponge_absorb_range, kk_shake_squeeze, kk_shake_squeeze_list, kk_sponge_wipe, kk_sha3, kk_shake}
+use self::sha2::{kk_sha2, kk_sha512_t}
+use self::random::{kk_random_fill}
+
+-- FIPS 204 §2.4 / Table 1: q = 2^23 - 2^13 + 1, n = 256, d = 13.
+pilot KK_DQ = 8380417
+pilot KK_DN = 256
+pilot KK_DD = 13
+-- q^-1 mod 2^32, for Montgomery reduction.
+pilot KK_DQINV = 58728449
+-- 2^64 / 256 mod q: NTT^-1's last scale (1/256, and back out of the
+-- Montgomery factor the pointwise products left).
+pilot KK_DF = 41978
+-- (q - 1) / 2: the top of the centered range (-(q-1)/2, (q-1)/2].
+pilot KK_DHALF = 4190208
+
+-- ---------------- Parameter sets (FIPS 204 Table 1) ----------------
+
+task kk_mldsa_k(level: int) -> int {
+    if level == 44 { give back 4 }
+    if level == 65 { give back 6 }
+    if level == 87 { give back 8 }
+    give back 0
+}
+task kk_mldsa_l(level: int) -> int {
+    if level == 44 { give back 4 }
+    if level == 65 { give back 5 }
+    if level == 87 { give back 7 }
+    give back 0
+}
+task kk_mldsa_eta(level: int) -> int {
+    if level == 65 { give back 4 }
+    give back 2
+}
+task kk_mldsa_tau(level: int) -> int {
+    if level == 44 { give back 39 }
+    if level == 65 { give back 49 }
+    give back 60
+}
+task kk_mldsa_beta(level: int) -> int {
+    give back kk_mldsa_tau(level) * kk_mldsa_eta(level)
+}
+task kk_mldsa_gamma1(level: int) -> int {
+    if level == 44 { give back 131072 }
+    give back 524288
+}
+-- gamma2 = (q - 1) / 88 for ML-DSA-44, (q - 1) / 32 otherwise.
+task kk_mldsa_gamma2(level: int) -> int {
+    if level == 44 { give back 95232 }
+    give back 261888
+}
+task kk_mldsa_omega(level: int) -> int {
+    if level == 44 { give back 80 }
+    if level == 65 { give back 55 }
+    give back 75
+}
+-- lambda / 4: the bytes of c-tilde.
+task kk_mldsa_ctilde_bytes(level: int) -> int {
+    if level == 44 { give back 32 }
+    if level == 65 { give back 48 }
+    give back 64
+}
+-- Bits per packed coefficient: s1/s2 (bitlen 2 eta), z (1 + bitlen(gamma1 - 1)),
+-- w1 (bitlen((q - 1) / (2 gamma2) - 1)).
+task kk_mldsa_eta_bits(level: int) -> int {
+    if level == 65 { give back 4 }
+    give back 3
+}
+task kk_mldsa_z_bits(level: int) -> int {
+    if level == 44 { give back 18 }
+    give back 20
+}
+task kk_mldsa_w1_bits(level: int) -> int {
+    if level == 44 { give back 6 }
+    give back 4
+}
+
+-- Sizes (FIPS 204 Table 2): pk 32 + 320k, sk 128 + 32((k + l) eta_bits + 13k),
+-- sig lambda/4 + 32 l z_bits + omega + k. 0 for an unknown level.
+task kk_mldsa_pk_bytes(level: int) -> int {
+    pilot k = kk_mldsa_k(level)
+    if k == 0 { give back 0 }
+    give back 32 + 320 * k
+}
+task kk_mldsa_sk_bytes(level: int) -> int {
+    pilot k = kk_mldsa_k(level)
+    if k == 0 { give back 0 }
+    give back 128 + 32 * ((k + kk_mldsa_l(level)) * kk_mldsa_eta_bits(level) + 13 * k)
+}
+task kk_mldsa_sig_bytes(level: int) -> int {
+    pilot k = kk_mldsa_k(level)
+    if k == 0 { give back 0 }
+    give back kk_mldsa_ctilde_bytes(level) + 32 * kk_mldsa_l(level) * kk_mldsa_z_bits(level) + kk_mldsa_omega(level) + k
+}
+
+-- ---------------- Arithmetic mod q ----------------
+
+-- Montgomery reduction: a value congruent to a * 2^-32 mod q, of size
+-- below |a| / 2^32 + q. t = a q^-1 mod 2^32 as a signed 32-bit value
+-- (the only product that must wrap), so a - t q is a multiple of 2^32.
+task kk_dl_mont(a: int) -> int {
+    pilot w = a.wrapping_mul(KK_DQINV)
+    pilot t = (w << 32) >> 32
+    give back (a - t * KK_DQ) >> 32
+}
+
+-- a - round(a / 2^23) q: congruent to a, within 6283009 of 0 (reduce32).
+task kk_dl_reduce(a: int) -> int {
+    pilot t = (a + 4194304) >> 23
+    give back a - t * KK_DQ
+}
+
+-- a + q when a < 0 (caddq).
+task kk_dl_caddq(a: int) -> int {
+    give back a + (KK_DQ & (a >> 63))
+}
+
+-- The representative in [0, q) of an a with |a| <= 2^40. Each reduction
+-- shrinks a by about 2^10 (q is 2^23 - 2^13 + 1); after the first, |a| is
+-- within the reference's reduce32 bound 2^31 - 2^22, whose output is
+-- within 6283009 of 0. Every caller passes |a| < 2^32.
+task kk_dl_freeze(a: int) -> int {
+    give back kk_dl_caddq(kk_dl_reduce(kk_dl_reduce(a)))
+}
+
+-- The centered representative (a mod+- q of FIPS 204 §2.3), in
+-- (-(q-1)/2, (q-1)/2], for |a| <= 2^40.
+task kk_dl_center(a: int) -> int {
+    pilot x = kk_dl_freeze(a)
+    give back x - (KK_DQ & ((KK_DHALF - x) >> 63))
+}
+
+-- The 256 zetas of the NTT in Montgomery form, zeta^BitRev8(i) * 2^32
+-- mod q with zeta = 1753 (FIPS 204 Appendix B), centered. Entry 0 is never
+-- read (the NTT's running index starts at 1). tests/mldsa_test.fk
+-- recomputes the table from Appendix B.
+task kk_mldsa_zetas() -> List<int> {
+    pilot z: List<int> = [
+        -4186625, 25847, -2608894, -518909, 237124, -777960, -876248, 466468,
+        1826347, 2353451, -359251, -2091905, 3119733, -2884855, 3111497, 2680103,
+        2725464, 1024112, -1079900, 3585928, -549488, -1119584, 2619752, -2108549,
+        -2118186, -3859737, -1399561, -3277672, 1757237, -19422, 4010497, 280005,
+        2706023, 95776, 3077325, 3530437, -1661693, -3592148, -2537516, 3915439,
+        -3861115, -3043716, 3574422, -2867647, 3539968, -300467, 2348700, -539299,
+        -1699267, -1643818, 3505694, -3821735, 3507263, -2140649, -1600420, 3699596,
+        811944, 531354, 954230, 3881043, 3900724, -2556880, 2071892, -2797779,
+        -3930395, -1528703, -3677745, -3041255, -1452451, 3475950, 2176455, -1585221,
+        -1257611, 1939314, -4083598, -1000202, -3190144, -3157330, -3632928, 126922,
+        3412210, -983419, 2147896, 2715295, -2967645, -3693493, -411027, -2477047,
+        -671102, -1228525, -22981, -1308169, -381987, 1349076, 1852771, -1430430,
+        -3343383, 264944, 508951, 3097992, 44288, -1100098, 904516, 3958618,
+        -3724342, -8578, 1653064, -3249728, 2389356, -210977, 759969, -1316856,
+        189548, -3553272, 3159746, -1851402, -2409325, -177440, 1315589, 1341330,
+        1285669, -1584928, -812732, -1439742, -3019102, -3881060, -3628969, 3839961,
+        2091667, 3407706, 2316500, 3817976, -3342478, 2244091, -2446433, -3562462,
+        266997, 2434439, -1235728, 3513181, -3520352, -3759364, -1197226, -3193378,
+        900702, 1859098, 909542, 819034, 495491, -1613174, -43260, -522500,
+        -655327, -3122442, 2031748, 3207046, -3556995, -525098, -768622, -3595838,
+        342297, 286988, -2437823, 4108315, 3437287, -3342277, 1735879, 203044,
+        2842341, 2691481, -2590150, 1265009, 4055324, 1247620, 2486353, 1595974,
+        -3767016, 1250494, 2635921, -3548272, -2994039, 1869119, 1903435, -1050970,
+        -1333058, 1237275, -3318210, -1430225, -451100, 1312455, 3306115, -1962642,
+        -1279661, 1917081, -2546312, -1374803, 1500165, 777191, 2235880, 3406031,
+        -542412, -2831860, -1671176, -1846953, -2584293, -3724270, 594136, -3776993,
+        -2013608, 2432395, 2454455, -164721, 1957272, 3369112, 185531, -1207385,
+        -3183426, 162844, 1616392, 3014001, 810149, 1652634, -3694233, -1799107,
+        -3038916, 3523897, 3866901, 269760, 2213111, -975884, 1717735, 472078,
+        -426683, 1723600, -1803090, 1910376, -1667432, -1104333, -260646, -3833893,
+        -2939036, -2235985, -420899, -2286327, 183443, -976891, 1612842, -3545687,
+        -554416, 3919660, -48306, -1362209, 3937738, 1400424, -846154, 1976782
+    ]
+    give back z
+}
+
+-- ---------------- NTT (Algorithms 41, 42) ----------------
+
+-- In-place NTT of f[off .. off + 255] (Algorithm 41, the reference's
+-- butterflies). Coefficients may be any size up to about 2^31 in; they
+-- grow by at most q per layer.
+task kk_dl_ntt(f: List<int>, off: int, z: List<int>) -> void {
+    pilot mut k = 0
+    pilot mut len = 128
+    repeat while len > 0 {
+        pilot mut start = off
+        repeat while start < off + KK_DN {
+            k += 1
+            pilot zeta = z[k]
+            pilot mut j = start
+            pilot stop = start + len
+            repeat while j < stop {
+                pilot a = f[j]
+                pilot t = kk_dl_mont(zeta * f[j + len])
+                f[j + len] = a - t
+                f[j] = a + t
+                j += 1
+            }
+            start += 2 * len
+        }
+        len = len >> 1
+    }
+}
+
+-- In-place NTT^-1 (Algorithm 42) of f[off .. off + 255], ending with the
+-- factor 2^64 / 256 (KK_DF): an input that is a pointwise product of
+-- Montgomery reductions comes out in the normal domain. Outputs are below
+-- q in size for inputs below 2^31.
+task kk_dl_intt(f: List<int>, off: int, z: List<int>) -> void {
+    pilot mut k = KK_DN
+    pilot mut len = 1
+    repeat while len < KK_DN {
+        pilot mut start = off
+        repeat while start < off + KK_DN {
+            k -= 1
+            pilot zeta = 0 - z[k]
+            pilot mut j = start
+            pilot stop = start + len
+            repeat while j < stop {
+                pilot a = f[j]
+                pilot b = f[j + len]
+                f[j] = a + b
+                f[j + len] = kk_dl_mont(zeta * (a - b))
+                j += 1
+            }
+            start += 2 * len
+        }
+        len = len << 1
+    }
+    pilot mut j = off
+    repeat while j < off + KK_DN {
+        f[j] = kk_dl_mont(KK_DF * f[j])
+        j += 1
+    }
+}
+
+-- dst[d ..] = Montgomery products a[ao ..] * b[bo ..] (NTT domain), over
+-- one polynomial.
+task kk_dl_pointwise(dst: List<int>, d: int, a: List<int>, ao: int, b: List<int>, bo: int) -> void {
+    pilot mut i = 0
+    repeat while i < KK_DN {
+        dst[d + i] = kk_dl_mont(a[ao + i] * b[bo + i])
+        i += 1
+    }
+}
+
+-- dst[d ..] += Montgomery products a[ao ..] * b[bo ..].
+task kk_dl_pointwise_acc(dst: List<int>, d: int, a: List<int>, ao: int, b: List<int>, bo: int) -> void {
+    pilot mut i = 0
+    repeat while i < KK_DN {
+        dst[d + i] = dst[d + i] + kk_dl_mont(a[ao + i] * b[bo + i])
+        i += 1
+    }
+}
+
+-- f[off .. off + n) reduced to [0, q) / to the centered range.
+task kk_dl_freeze_all(f: List<int>, off: int, n: int) -> void {
+    pilot mut i = off
+    repeat while i < off + n {
+        f[i] = kk_dl_freeze(f[i])
+        i += 1
+    }
+}
+task kk_dl_center_all(f: List<int>, off: int, n: int) -> void {
+    pilot mut i = off
+    repeat while i < off + n {
+        f[i] = kk_dl_center(f[i])
+        i += 1
+    }
+}
+
+-- -1 when some centered coefficient of f[off .. off + n) has |x| >= bound,
+-- else 0, with no branch on the values (FIPS 204 §2.3's infinity norm).
+-- The entries must already be centered.
+task kk_dl_norm_exceeds(f: List<int>, off: int, n: int, bound: int) -> int {
+    pilot mut bad = 0
+    pilot mut i = off
+    repeat while i < off + n {
+        pilot x = f[i]
+        pilot m = x >> 63
+        pilot ax = (x ^ m) - m
+        bad = bad | ((bound - 1 - ax) >> 63)
+        i += 1
+    }
+    give back bad
+}
+
+-- ---------------- Rounding (Algorithms 35-40) ----------------
+
+-- Decompose (Algorithm 36) of a in [0, q): r1 into hi[i], r0 (centered,
+-- in (-gamma2, gamma2]) into lo[i]. The reference's multiply-and-shift
+-- forms: no `/` or `%`, no branch.
+task kk_dl_decompose(a: int, gamma2: int) -> int {
+    pilot mut a1 = (a + 127) >> 7
+    if gamma2 == 261888 {
+        a1 = (a1 * 1025 + 2097152) >> 22
+        a1 = a1 & 15
+    } else {
+        a1 = (a1 * 11275 + 8388608) >> 24
+        a1 = a1 ^ (((43 - a1) >> 63) & a1)
+    }
+    give back a1
+}
+task kk_dl_lowbits(a: int, a1: int, gamma2: int) -> int {
+    pilot mut a0 = a - a1 * 2 * gamma2
+    a0 = a0 - (((KK_DHALF - a0) >> 63) & KK_DQ)
+    give back a0
+}
+
+-- MakeHint in the reference's form: 1 when the centered a0 = w0 - cs2 + ct0
+-- (with w1 = HighBits(w)) is outside [-gamma2, gamma2], or is -gamma2 with
+-- w1 != 0. Branch-free.
+task kk_dl_make_hint(a0: int, a1: int, gamma2: int) -> int {
+    pilot above = (gamma2 - a0) >> 63
+    pilot below = (a0 + gamma2) >> 63
+    pilot edge = kk_ct_eq_mask(a0, 0 - gamma2) & kk_ct_nonzero_mask(a1)
+    give back (above | below | edge) & 1
+}
+
+-- UseHint (Algorithm 40) of a in [0, q). Verification only: public data.
+task kk_dl_use_hint(a: int, hint: int, gamma2: int) -> int {
+    pilot a1 = kk_dl_decompose(a, gamma2)
+    if hint == 0 { give back a1 }
+    pilot a0 = kk_dl_lowbits(a, a1, gamma2)
+    if gamma2 == 261888 {
+        if a0 > 0 { give back (a1 + 1) & 15 }
+        give back (a1 - 1) & 15
+    }
+    if a0 > 0 {
+        if a1 == 43 { give back 0 }
+        give back a1 + 1
+    }
+    if a1 == 0 { give back 43 }
+    give back a1 - 1
+}
+
+-- ---------------- Bit packing (Algorithms 16-21) ----------------
+
+-- Append f[off .. off + n), each 0 <= v < 2^bits, as a little-endian bit
+-- string (SimpleBitPack's order) to out. n * bits must be a multiple of 8.
+task kk_dl_pack(f: List<int>, off: int, n: int, bits: int, out: List<int>) -> void {
+    pilot mut acc = 0
+    pilot mut have = 0
+    pilot mut i = off
+    repeat while i < off + n {
+        acc = acc | (f[i] << have)
+        have += bits
+        repeat while have >= 8 {
+            out.push(acc & 255)
+            acc = acc >> 8
+            have -= 8
+        }
+        i += 1
+    }
+}
+
+-- The inverse: n values of `bits` bits from b[bo ..] into f[off ..].
+task kk_dl_unpack(b: List<int>, bo: int, n: int, bits: int, f: List<int>, off: int) -> void {
+    pilot mask = (1 << bits) - 1
+    pilot mut acc = 0
+    pilot mut have = 0
+    pilot mut at = bo
+    pilot mut i = off
+    repeat while i < off + n {
+        repeat while have < bits {
+            acc = acc | (b[at] << have)
+            at += 1
+            have += 8
+        }
+        f[i] = acc & mask
+        acc = acc >> bits
+        have -= bits
+        i += 1
+    }
+}
+
+-- f[i] = c - f[i] over f[off .. off + n): BitPack's offset form (the
+-- packed value of a coefficient x in [-a, b] is b - x).
+task kk_dl_flip(f: List<int>, off: int, n: int, c: int) -> void {
+    pilot mut i = off
+    repeat while i < off + n {
+        f[i] = c - f[i]
+        i += 1
+    }
+}
+
+-- ---------------- Hashing and sampling (Algorithms 29-34) ----------------
+
+-- H(xs[0 .. count), n) = SHAKE256 (§3.7) as a new list.
+task kk_dl_h(xs: List<int>, count: int, n: int) -> List<int> {
+    pilot xof = kk_shake_init(256)
+    kk_sponge_absorb_list(xof, xs, 0, count)
+    pilot out: List<int> = []
+    kk_shake_squeeze_list(xof, n, out)
+    kk_sponge_wipe(xof)
+    give back out
+}
+
+-- RejNTTPoly (Algorithm 30) from SHAKE128(rho || s || r) into a[off ..]:
+-- 3-byte candidates, top bit of the third byte cleared, kept below q. rho
+-- is public: the loop branches on it.
+task kk_dl_rej_ntt(rho: List<int>, s: int, r: int, a: List<int>, off: int) -> void {
+    pilot xof = kk_shake_init(128)
+    kk_sponge_absorb_list(xof, rho, 0, 32)
+    pilot sr: List<int> = [s, r]
+    kk_sponge_absorb_list(xof, sr, 0, 2)
+    pilot mut buf = ByteBuffer::with_capacity(168)
+    pilot mut filled = 0
+    repeat while filled < KK_DN {
+        buf.clear()
+        kk_shake_squeeze(xof, 168, buf)
+        buf.seek(0)
+        pilot mut c = 0
+        repeat while c < 56 and filled < KK_DN {
+            pilot b0 = buf.read_byte()
+            pilot b1 = buf.read_byte()
+            pilot b2 = buf.read_byte()
+            pilot v = b0 | (b1 << 8) | ((b2 & 127) << 16)
+            if v < KK_DQ {
+                a[off + filled] = v
+                filled += 1
+            }
+            c += 1
+        }
+    }
+    buf.release()
+    kk_sponge_wipe(xof)
+}
+
+-- RejBoundedPoly (Algorithm 31) from SHAKE256(rho' || IntegerToBytes(r, 2))
+-- into f[off ..]: half-bytes kept below 15 (eta 2) or 9 (eta 4), then
+-- eta - (z mod 5) or eta - z (CoeffFromHalfByte, Algorithm 15). The
+-- rejection loop branches on the half-bytes (as FIPS 204 does); the kept
+-- values are mapped without a branch (z mod 5 by multiply-and-shift).
+task kk_dl_rej_bounded(rhop: List<int>, r: int, eta: int, f: List<int>, off: int) -> void {
+    pilot xof = kk_shake_init(256)
+    kk_sponge_absorb_list(xof, rhop, 0, 64)
+    pilot rb: List<int> = [r & 255, r >> 8]
+    kk_sponge_absorb_list(xof, rb, 0, 2)
+    pilot mut buf = ByteBuffer::with_capacity(136)
+    pilot mut limit = 9
+    if eta == 2 { limit = 15 }
+    pilot mut filled = 0
+    repeat while filled < KK_DN {
+        buf.clear()
+        kk_shake_squeeze(xof, 136, buf)
+        buf.seek(0)
+        pilot mut c = 0
+        repeat while c < 136 and filled < KK_DN {
+            pilot b = buf.read_byte()
+            pilot z0 = b & 15
+            pilot z1 = b >> 4
+            if z0 < limit {
+                if eta == 2 {
+                    f[off + filled] = 2 - (z0 - ((205 * z0) >> 10) * 5)
+                } else {
+                    f[off + filled] = 4 - z0
+                }
+                filled += 1
+            }
+            if z1 < limit and filled < KK_DN {
+                if eta == 2 {
+                    f[off + filled] = 2 - (z1 - ((205 * z1) >> 10) * 5)
+                } else {
+                    f[off + filled] = 4 - z1
+                }
+                filled += 1
+            }
+            c += 1
+        }
+    }
+    kk_wipe_bytes(buf)
+    buf.release()
+    kk_sponge_wipe(xof)
+}
+
+-- ExpandA (Algorithm 32): A-hat[r][s] = RejNTTPoly(rho || s || r).
+task kk_dl_expand_a(rho: List<int>, k: int, l: int) -> List<int> {
+    pilot a = kk_zeros(k * l * KK_DN)
+    pilot mut r = 0
+    repeat while r < k {
+        pilot mut s = 0
+        repeat while s < l {
+            kk_dl_rej_ntt(rho, s, r, a, (r * l + s) * KK_DN)
+            s += 1
+        }
+        r += 1
+    }
+    give back a
+}
+
+-- ExpandMask (Algorithm 34): y[r] = BitUnpack(H(rho'' || IntegerToBytes(kappa + r, 2),
+-- 32 c), gamma1 - 1, gamma1), into y (l polynomials).
+task kk_dl_expand_mask(rhopp: List<int>, kappa: int, level: int, y: List<int>) -> void {
+    pilot l = kk_mldsa_l(level)
+    pilot bits = kk_mldsa_z_bits(level)
+    pilot gamma1 = kk_mldsa_gamma1(level)
+    pilot mut r = 0
+    repeat while r < l {
+        pilot nonce = kappa + r
+        pilot xof = kk_shake_init(256)
+        kk_sponge_absorb_list(xof, rhopp, 0, 64)
+        pilot nb: List<int> = [nonce & 255, (nonce >> 8) & 255]
+        kk_sponge_absorb_list(xof, nb, 0, 2)
+        pilot v: List<int> = []
+        kk_shake_squeeze_list(xof, 32 * bits, v)
+        kk_sponge_wipe(xof)
+        kk_dl_unpack(v, 0, KK_DN, bits, y, r * KK_DN)
+        kk_dl_flip(y, r * KK_DN, KK_DN, gamma1)
+        kk_wipe_list(v)
+        r += 1
+    }
+}
+
+-- SampleInBall (Algorithm 29) from c-tilde: tau coefficients +-1 into c
+-- (256 entries, cleared first). The positions depend on c-tilde, which an
+-- accepted signature makes public; the reference and FIPS 204 branch here.
+task kk_dl_sample_in_ball(ct: List<int>, ctlen: int, tau: int, c: List<int>) -> void {
+    pilot mut i = 0
+    repeat while i < KK_DN {
+        c[i] = 0
+        i += 1
+    }
+    pilot xof = kk_shake_init(256)
+    kk_sponge_absorb_list(xof, ct, 0, ctlen)
+    pilot mut buf = ByteBuffer::with_capacity(136)
+    kk_shake_squeeze(xof, 136, buf)
+    buf.seek(0)
+    pilot signs = buf.read_int()
+    pilot mut used = 8
+    pilot mut bit = 0
+    i = KK_DN - tau
+    repeat while i < KK_DN {
+        pilot mut j = 256
+        repeat while j > i {
+            if used == 136 {
+                buf.clear()
+                kk_shake_squeeze(xof, 136, buf)
+                buf.seek(0)
+                used = 0
+            }
+            j = buf.read_byte()
+            used += 1
+        }
+        c[i] = c[j]
+        c[j] = 1 - 2 * ((signs >> bit) & 1)
+        bit += 1
+        i += 1
+    }
+    buf.release()
+    kk_sponge_wipe(xof)
+}
+
+-- ---------------- Key generation (Algorithm 6) ----------------
+
+-- The bytes of a ByteBuffer as a list, or an empty list when the buffer's
+-- status isn't 0 or its length isn't `want`. Read position ends at 0.
+task kk_dl_take(buf: ByteBuffer, want: int) -> List<int> {
+    pilot xs: List<int> = []
+    if buf.status() != 0 or buf.length() != want { give back xs }
+    pilot mut b = buf
+    xs.reserve(want)
+    b.seek(0)
+    repeat want times { xs.push(b.read_byte()) }
+    b.seek(0)
+    give back xs
+}
+
+-- xs[from .. from + count) as a new list.
+task kk_dl_sub(xs: List<int>, from: int, count: int) -> List<int> {
+    pilot out: List<int> = []
+    out.reserve(count)
+    pilot mut i = 0
+    repeat while i < count {
+        out.push(xs[from + i])
+        i += 1
+    }
+    give back out
+}
+
+-- A copy of xs (the NTT works in place).
+task kk_dl_copy(xs: List<int>) -> List<int> {
+    give back kk_dl_sub(xs, 0, xs.length())
+}
+
+-- t-hat-free product: dst (k polynomials, normal domain, [0, q)) =
+-- NTT^-1(A-hat o vh) for vh = NTT(v) (l polynomials), plus add (k
+-- polynomials) when add is nonempty.
+task kk_dl_mat_vec(a: List<int>, vh: List<int>, k: int, l: int, z: List<int>, dst: List<int>) -> void {
+    pilot mut i = 0
+    repeat while i < k {
+        pilot mut j = 0
+        repeat while j < l {
+            kk_dl_pointwise_acc(dst, i * KK_DN, a, (i * l + j) * KK_DN, vh, j * KK_DN)
+            j += 1
+        }
+        kk_dl_intt(dst, i * KK_DN, z)
+        i += 1
+    }
+}
+
+-- ML-DSA.KeyGen_internal(xi) (Algorithm 6): appends pk to pk and sk to sk.
+task kk_dl_keygen(level: int, xi: List<int>, pk: List<int>, sk: List<int>) -> void {
+    pilot k = kk_mldsa_k(level)
+    pilot l = kk_mldsa_l(level)
+    pilot eta = kk_mldsa_eta(level)
+    pilot z = kk_mldsa_zetas()
+    -- (rho, rho', K) = H(xi || k || l, 128)  (line 1)
+    pilot seed = kk_dl_copy(xi)
+    seed.push(k)
+    seed.push(l)
+    pilot hb = kk_dl_h(seed, 34, 128)
+    pilot rho = kk_dl_sub(hb, 0, 32)
+    pilot rhop = kk_dl_sub(hb, 32, 64)
+    pilot key = kk_dl_sub(hb, 96, 32)
+    pilot a = kk_dl_expand_a(rho, k, l)
+    -- (s1, s2) = ExpandS(rho')  (Algorithm 33)
+    pilot s1 = kk_zeros(l * KK_DN)
+    pilot s2 = kk_zeros(k * KK_DN)
+    pilot mut r = 0
+    repeat while r < l {
+        kk_dl_rej_bounded(rhop, r, eta, s1, r * KK_DN)
+        r += 1
+    }
+    r = 0
+    repeat while r < k {
+        kk_dl_rej_bounded(rhop, l + r, eta, s2, r * KK_DN)
+        r += 1
+    }
+    -- t = NTT^-1(A-hat o NTT(s1)) + s2  (line 5)
+    pilot s1h = kk_dl_copy(s1)
+    r = 0
+    repeat while r < l {
+        kk_dl_ntt(s1h, r * KK_DN, z)
+        r += 1
+    }
+    pilot t = kk_zeros(k * KK_DN)
+    kk_dl_mat_vec(a, s1h, k, l, z, t)
+    -- (t1, t0) = Power2Round(t)  (line 6, Algorithm 35)
+    pilot t1 = kk_zeros(k * KK_DN)
+    pilot t0 = kk_zeros(k * KK_DN)
+    pilot mut i = 0
+    repeat while i < k * KK_DN {
+        pilot v = kk_dl_freeze(t[i] + s2[i])
+        pilot hi = (v + 4095) >> KK_DD
+        t1[i] = hi
+        t0[i] = v - (hi << KK_DD)
+        i += 1
+    }
+    -- pk = pkEncode(rho, t1)  (line 8, Algorithm 22)
+    for each b in rho { pk.push(b) }
+    kk_dl_pack(t1, 0, k * KK_DN, 10, pk)
+    -- tr = H(pk, 64); sk = skEncode(rho, K, tr, s1, s2, t0)  (lines 9-10, Algorithm 24)
+    pilot tr = kk_dl_h(pk, pk.length(), 64)
+    for each b in rho { sk.push(b) }
+    for each b in key { sk.push(b) }
+    for each b in tr { sk.push(b) }
+    pilot ebits = kk_mldsa_eta_bits(level)
+    kk_dl_flip(s1, 0, l * KK_DN, eta)
+    kk_dl_pack(s1, 0, l * KK_DN, ebits, sk)
+    kk_dl_flip(s2, 0, k * KK_DN, eta)
+    kk_dl_pack(s2, 0, k * KK_DN, ebits, sk)
+    kk_dl_flip(t0, 0, k * KK_DN, 4096)
+    kk_dl_pack(t0, 0, k * KK_DN, KK_DD, sk)
+    kk_wipe_list(seed)
+    kk_wipe_list(hb)
+    kk_wipe_list(rhop)
+    kk_wipe_list(key)
+    kk_wipe_list(s1)
+    kk_wipe_list(s2)
+    kk_wipe_list(s1h)
+    kk_wipe_list(t)
+    kk_wipe_list(t0)
+}
+
+-- ---------------- Signing (Algorithm 7) ----------------
+
+-- skDecode (Algorithm 25) of the s1, s2 and t0 parts of sk into s1, s2,
+-- t0, centered. -1 when a coefficient of s1 or s2 is outside
+-- [-eta, eta], else 0 (the check accumulates; no early exit).
+task kk_dl_sk_decode(level: int, sk: List<int>, s1: List<int>, s2: List<int>, t0: List<int>) -> int {
+    pilot k = kk_mldsa_k(level)
+    pilot l = kk_mldsa_l(level)
+    pilot eta = kk_mldsa_eta(level)
+    pilot ebits = kk_mldsa_eta_bits(level)
+    kk_dl_unpack(sk, 128, l * KK_DN, ebits, s1, 0)
+    kk_dl_unpack(sk, 128 + 32 * l * ebits, k * KK_DN, ebits, s2, 0)
+    kk_dl_unpack(sk, 128 + 32 * (k + l) * ebits, k * KK_DN, KK_DD, t0, 0)
+    -- Packed eta - s lies in [0, 2 eta] for a good key; eta 2 packs in 3
+    -- bits, so 5, 6, 7 can turn up in a bad one (eta 4 packs 9..15 in 4).
+    pilot mut bad = 0
+    pilot mut i = 0
+    repeat while i < l * KK_DN {
+        bad = bad | ((2 * eta - s1[i]) >> 63)
+        s1[i] = eta - s1[i]
+        i += 1
+    }
+    i = 0
+    repeat while i < k * KK_DN {
+        bad = bad | ((2 * eta - s2[i]) >> 63)
+        s2[i] = eta - s2[i]
+        t0[i] = 4096 - t0[i]
+        i += 1
+    }
+    give back bad
+}
+
+-- ML-DSA.Sign_internal (Algorithm 7) from mu (line 6's 64 bytes) and
+-- rnd (32 bytes): appends sigma to sig. False for a private key with s1 or
+-- s2 out of range, or after 2^16 / l rejected attempts.
+task kk_dl_sign_core(level: int, sk: List<int>, mu: List<int>, rnd: List<int>, sig: List<int>) -> bool {
+    pilot k = kk_mldsa_k(level)
+    pilot l = kk_mldsa_l(level)
+    pilot gamma1 = kk_mldsa_gamma1(level)
+    pilot gamma2 = kk_mldsa_gamma2(level)
+    pilot beta = kk_mldsa_beta(level)
+    pilot omega = kk_mldsa_omega(level)
+    pilot ctb = kk_mldsa_ctilde_bytes(level)
+    pilot tau = kk_mldsa_tau(level)
+    pilot z = kk_mldsa_zetas()
+    pilot s1 = kk_zeros(l * KK_DN)
+    pilot s2 = kk_zeros(k * KK_DN)
+    pilot t0 = kk_zeros(k * KK_DN)
+    if kk_dl_sk_decode(level, sk, s1, s2, t0) != 0 {
+        kk_wipe_list(s1)
+        kk_wipe_list(s2)
+        kk_wipe_list(t0)
+        give back false
+    }
+    pilot rho = kk_dl_sub(sk, 0, 32)
+    -- s1-hat, s2-hat, t0-hat  (lines 2-4)
+    pilot mut r = 0
+    repeat while r < l {
+        kk_dl_ntt(s1, r * KK_DN, z)
+        r += 1
+    }
+    r = 0
+    repeat while r < k {
+        kk_dl_ntt(s2, r * KK_DN, z)
+        kk_dl_ntt(t0, r * KK_DN, z)
+        r += 1
+    }
+    pilot a = kk_dl_expand_a(rho, k, l)
+    -- rho'' = H(K || rnd || mu, 64)  (line 7)
+    pilot seedin = kk_dl_sub(sk, 32, 32)
+    for each b in rnd { seedin.push(b) }
+    for each b in mu { seedin.push(b) }
+    pilot rhopp = kk_dl_h(seedin, 128, 64)
+    kk_wipe_list(seedin)
+    pilot y = kk_zeros(l * KK_DN)
+    pilot yh = kk_zeros(l * KK_DN)
+    pilot w = kk_zeros(k * KK_DN)
+    pilot w1 = kk_zeros(k * KK_DN)
+    pilot w0 = kk_zeros(k * KK_DN)
+    pilot c = kk_zeros(KK_DN)
+    pilot zz = kk_zeros(l * KK_DN)
+    pilot cs2 = kk_zeros(k * KK_DN)
+    pilot ct0 = kk_zeros(k * KK_DN)
+    pilot hint = kk_zeros(k * KK_DN)
+    pilot w1enc: List<int> = []
+    pilot mut ct: List<int> = []
+    pilot mut kappa = 0
+    pilot mut fine = false
+    repeat while not fine and kappa + l <= 65536 {
+        -- y = ExpandMask(rho'', kappa); w = NTT^-1(A-hat o NTT(y))  (lines 11-12)
+        kk_dl_expand_mask(rhopp, kappa, level, y)
+        kappa += l
+        pilot mut i = 0
+        repeat while i < l * KK_DN {
+            yh[i] = y[i]
+            i += 1
+        }
+        r = 0
+        repeat while r < l {
+            kk_dl_ntt(yh, r * KK_DN, z)
+            r += 1
+        }
+        i = 0
+        repeat while i < k * KK_DN {
+            w[i] = 0
+            i += 1
+        }
+        kk_dl_mat_vec(a, yh, k, l, z, w)
+        -- w1 = HighBits(w), w0 = LowBits(w)  (line 13)
+        i = 0
+        repeat while i < k * KK_DN {
+            pilot v = kk_dl_freeze(w[i])
+            pilot hi = kk_dl_decompose(v, gamma2)
+            w1[i] = hi
+            w0[i] = kk_dl_lowbits(v, hi, gamma2)
+            i += 1
+        }
+        -- c-tilde = H(mu || w1Encode(w1), lambda / 4)  (line 15)
+        w1enc.clear()
+        for each b in mu { w1enc.push(b) }
+        kk_dl_pack(w1, 0, k * KK_DN, kk_mldsa_w1_bits(level), w1enc)
+        ct = kk_dl_h(w1enc, w1enc.length(), ctb)
+        kk_dl_sample_in_ball(ct, ctb, tau, c)
+        kk_dl_ntt(c, 0, z)
+        -- z = y + <<c s1>>  (lines 18-20)
+        r = 0
+        repeat while r < l {
+            kk_dl_pointwise(zz, r * KK_DN, c, 0, s1, r * KK_DN)
+            kk_dl_intt(zz, r * KK_DN, z)
+            r += 1
+        }
+        i = 0
+        repeat while i < l * KK_DN {
+            zz[i] = kk_dl_center(zz[i] + y[i])
+            i += 1
+        }
+        -- r0 = LowBits(w - <<c s2>>) = w0 - <<c s2>> while no high bit moves,
+        -- which the r0 bound below guarantees (the reference's form).
+        r = 0
+        repeat while r < k {
+            kk_dl_pointwise(cs2, r * KK_DN, c, 0, s2, r * KK_DN)
+            kk_dl_intt(cs2, r * KK_DN, z)
+            kk_dl_pointwise(ct0, r * KK_DN, c, 0, t0, r * KK_DN)
+            kk_dl_intt(ct0, r * KK_DN, z)
+            r += 1
+        }
+        i = 0
+        repeat while i < k * KK_DN {
+            cs2[i] = kk_dl_center(w0[i] - cs2[i])
+            ct0[i] = kk_dl_center(ct0[i])
+            i += 1
+        }
+        -- Lines 23-28, all at once: ||z|| >= gamma1 - beta, ||r0|| >= gamma2 - beta,
+        -- ||<<c t0>>|| >= gamma2, more than omega hints. One branch on the
+        -- combined result.
+        pilot mut reject = kk_dl_norm_exceeds(zz, 0, l * KK_DN, gamma1 - beta)
+        reject = reject | kk_dl_norm_exceeds(cs2, 0, k * KK_DN, gamma2 - beta)
+        reject = reject | kk_dl_norm_exceeds(ct0, 0, k * KK_DN, gamma2)
+        pilot mut ones = 0
+        i = 0
+        repeat while i < k * KK_DN {
+            pilot hb = kk_dl_make_hint(cs2[i] + ct0[i], w1[i], gamma2)
+            hint[i] = hb
+            ones += hb
+            i += 1
+        }
+        reject = reject | ((omega - ones) >> 63)
+        if reject == 0 { fine = true }
+    }
+    if fine {
+        -- sigma = sigEncode(c-tilde, z mod+- q, h)  (line 33, Algorithm 26)
+        for each b in ct { sig.push(b) }
+        kk_dl_flip(zz, 0, l * KK_DN, gamma1)
+        kk_dl_pack(zz, 0, l * KK_DN, kk_mldsa_z_bits(level), sig)
+        -- HintBitPack (Algorithm 20): the accepted h is public.
+        pilot hp = kk_zeros(omega + k)
+        pilot mut idx = 0
+        r = 0
+        repeat while r < k {
+            pilot mut j = 0
+            repeat while j < KK_DN {
+                if hint[r * KK_DN + j] != 0 {
+                    hp[idx] = j
+                    idx += 1
+                }
+                j += 1
+            }
+            hp[omega + r] = idx
+            r += 1
+        }
+        for each b in hp { sig.push(b) }
+    }
+    kk_wipe_list(s1)
+    kk_wipe_list(s2)
+    kk_wipe_list(t0)
+    kk_wipe_list(rhopp)
+    kk_wipe_list(y)
+    kk_wipe_list(yh)
+    kk_wipe_list(w)
+    kk_wipe_list(w1)
+    kk_wipe_list(w0)
+    kk_wipe_list(c)
+    kk_wipe_list(zz)
+    kk_wipe_list(cs2)
+    kk_wipe_list(ct0)
+    kk_wipe_list(hint)
+    kk_wipe_list(w1enc)
+    give back fine
+}
+
+-- ---------------- Verification (Algorithm 8) ----------------
+
+-- HintBitUnpack (Algorithm 21) of sig[at .. at + omega + k) into h (k
+-- polynomials of 0/1, cleared by the caller). False for a malformed
+-- encoding: a limit going backwards or past omega, indices not strictly
+-- increasing inside a polynomial, or nonzero padding.
+task kk_dl_hint_decode(sig: List<int>, at: int, level: int, h: List<int>) -> bool {
+    pilot k = kk_mldsa_k(level)
+    pilot omega = kk_mldsa_omega(level)
+    pilot mut idx = 0
+    pilot mut i = 0
+    repeat while i < k {
+        pilot lim = sig[at + omega + i]
+        if lim < idx or lim > omega { give back false }
+        pilot first = idx
+        repeat while idx < lim {
+            if idx > first and sig[at + idx - 1] >= sig[at + idx] { give back false }
+            h[i * KK_DN + sig[at + idx]] = 1
+            idx += 1
+        }
+        i += 1
+    }
+    repeat while idx < omega {
+        if sig[at + idx] != 0 { give back false }
+        idx += 1
+    }
+    give back true
+}
+
+-- ML-DSA.Verify_internal (Algorithm 8) from mu; pk and sig already of the
+-- right lengths. Everything here is public.
+task kk_dl_verify_core(level: int, pk: List<int>, mu: List<int>, sig: List<int>) -> bool {
+    pilot k = kk_mldsa_k(level)
+    pilot l = kk_mldsa_l(level)
+    pilot gamma1 = kk_mldsa_gamma1(level)
+    pilot gamma2 = kk_mldsa_gamma2(level)
+    pilot beta = kk_mldsa_beta(level)
+    pilot ctb = kk_mldsa_ctilde_bytes(level)
+    pilot zbits = kk_mldsa_z_bits(level)
+    pilot z = kk_mldsa_zetas()
+    -- sigDecode (Algorithm 27): c-tilde, z, h
+    pilot zz = kk_zeros(l * KK_DN)
+    kk_dl_unpack(sig, ctb, l * KK_DN, zbits, zz, 0)
+    kk_dl_flip(zz, 0, l * KK_DN, gamma1)
+    pilot h = kk_zeros(k * KK_DN)
+    if not kk_dl_hint_decode(sig, ctb + 32 * l * zbits, level, h) { give back false }
+    if kk_dl_norm_exceeds(zz, 0, l * KK_DN, gamma1 - beta) != 0 { give back false }
+    -- pkDecode (Algorithm 23)
+    pilot rho = kk_dl_sub(pk, 0, 32)
+    pilot t1 = kk_zeros(k * KK_DN)
+    kk_dl_unpack(pk, 32, k * KK_DN, 10, t1, 0)
+    pilot a = kk_dl_expand_a(rho, k, l)
+    pilot ct = kk_dl_sub(sig, 0, ctb)
+    pilot c = kk_zeros(KK_DN)
+    kk_dl_sample_in_ball(ct, ctb, kk_mldsa_tau(level), c)
+    kk_dl_ntt(c, 0, z)
+    -- w'_approx = NTT^-1(A-hat o NTT(z) - NTT(c) o NTT(t1 2^d))  (line 9)
+    pilot mut r = 0
+    repeat while r < l {
+        kk_dl_ntt(zz, r * KK_DN, z)
+        r += 1
+    }
+    pilot w = kk_zeros(k * KK_DN)
+    pilot ct1 = kk_zeros(KK_DN)
+    r = 0
+    repeat while r < k {
+        pilot mut j = 0
+        repeat while j < l {
+            kk_dl_pointwise_acc(w, r * KK_DN, a, (r * l + j) * KK_DN, zz, j * KK_DN)
+            j += 1
+        }
+        pilot mut i = 0
+        repeat while i < KK_DN {
+            ct1[i] = t1[r * KK_DN + i] << KK_DD
+            i += 1
+        }
+        kk_dl_ntt(ct1, 0, z)
+        i = 0
+        repeat while i < KK_DN {
+            w[r * KK_DN + i] = w[r * KK_DN + i] - kk_dl_mont(c[i] * ct1[i])
+            i += 1
+        }
+        kk_dl_intt(w, r * KK_DN, z)
+        r += 1
+    }
+    -- w1' = UseHint(h, w'_approx)  (line 10)
+    pilot mut i = 0
+    repeat while i < k * KK_DN {
+        w[i] = kk_dl_use_hint(kk_dl_freeze(w[i]), h[i], gamma2)
+        i += 1
+    }
+    -- c-tilde' = H(mu || w1Encode(w1'), lambda / 4); compare  (lines 12-13)
+    pilot w1enc = kk_dl_copy(mu)
+    kk_dl_pack(w, 0, k * KK_DN, kk_mldsa_w1_bits(level), w1enc)
+    pilot ct2 = kk_dl_h(w1enc, w1enc.length(), ctb)
+    give back kk_ct_list_eq_mask(ct, ct2, ctb) != 0
+}
+
+-- ---------------- Message representative and pre-hash ----------------
+
+-- mu = H(tr || head || ctx || msg || tail, 64) (Algorithm 7 line 6 and
+-- Algorithm 8 line 7 with M' = head || ctx || msg || tail). ctx and msg
+-- must have status 0 (the callers check).
+task kk_dl_mu(tr: List<int>, head: List<int>, ctx: ByteBuffer, msg: ByteBuffer, tail: List<int>) -> List<int> {
+    pilot xof = kk_shake_init(256)
+    kk_sponge_absorb_list(xof, tr, 0, tr.length())
+    kk_sponge_absorb_list(xof, head, 0, head.length())
+    kk_sponge_absorb_range(xof, ctx, 0, ctx.length())
+    kk_sponge_absorb_range(xof, msg, 0, msg.length())
+    kk_sponge_absorb_list(xof, tail, 0, tail.length())
+    pilot out: List<int> = []
+    kk_shake_squeeze_list(xof, 64, out)
+    kk_sponge_wipe(xof)
+    give back out
+}
+
+-- OID || PH(M) for HashML-DSA (Algorithm 4 lines 10-22): the DER OID
+-- 06 09 60 86 48 01 65 03 04 02 ph, then the digest. Empty for an unknown
+-- ph or a failed hash.
+task kk_dl_prehash(ph: int, msg: ByteBuffer) -> List<int> {
+    pilot out: List<int> = []
+    pilot mut d = ByteBuffer::with_capacity(64)
+    pilot mut fine = false
+    if ph == 1 { fine = kk_sha2(256, msg, d) }
+    if ph == 2 { fine = kk_sha2(384, msg, d) }
+    if ph == 3 { fine = kk_sha2(512, msg, d) }
+    if ph == 4 { fine = kk_sha2(224, msg, d) }
+    if ph == 5 { fine = kk_sha512_t(224, msg, d) }
+    if ph == 6 { fine = kk_sha512_t(256, msg, d) }
+    if ph == 7 { fine = kk_sha3(224, msg, d) }
+    if ph == 8 { fine = kk_sha3(256, msg, d) }
+    if ph == 9 { fine = kk_sha3(384, msg, d) }
+    if ph == 10 { fine = kk_sha3(512, msg, d) }
+    if ph == 11 { fine = kk_shake(128, msg, 32, d) }
+    if ph == 12 { fine = kk_shake(256, msg, 64, d) }
+    if fine {
+        pilot oid: List<int> = [6, 9, 96, 134, 72, 1, 101, 3, 4, 2, ph]
+        for each b in oid { out.push(b) }
+        d.seek(0)
+        repeat d.length() times { out.push(d.read_byte()) }
+    }
+    d.release()
+    give back out
+}
+
+-- ---------------- Shared argument checks and output ----------------
+
+-- Append xs to out (growing it if needed; signatures and public keys are
+-- not secret). False when out's status ends up nonzero.
+task kk_dl_emit(xs: List<int>, out: ByteBuffer) -> bool {
+    pilot mut o = out
+    o.reserve(o.length() + xs.length())
+    for each b in xs { o.write_byte(b) }
+    give back o.status() == 0
+}
+
+-- The checks every signing call shares: a known level, buffers with status
+-- 0, a context of at most 255 bytes, and an output that is none of the
+-- inputs.
+task kk_dl_sign_args_ok(level: int, sk: ByteBuffer, ctx: ByteBuffer, msg: ByteBuffer, sig_out: ByteBuffer) -> bool {
+    if kk_mldsa_k(level) == 0 { give back false }
+    if sk.status() != 0 or ctx.status() != 0 or msg.status() != 0 or sig_out.status() != 0 { give back false }
+    if ctx.length() > 255 { give back false }
+    if kk_same_buffer(sig_out, sk) or kk_same_buffer(sig_out, ctx) or kk_same_buffer(sig_out, msg) { give back false }
+    give back true
+}
+
+-- Sign M' = head || ctx || msg || tail with sk (bytes) and rnd (32 bytes).
+task kk_dl_sign(level: int, sk_in: ByteBuffer, head: List<int>, ctx: ByteBuffer, msg: ByteBuffer, tail: List<int>, rnd: List<int>, sig_out: ByteBuffer) -> bool {
+    if not kk_dl_sign_args_ok(level, sk_in, ctx, msg, sig_out) or rnd.length() != 32 { give back false }
+    pilot sk = kk_dl_take(sk_in, kk_mldsa_sk_bytes(level))
+    if sk.length() == 0 { give back false }
+    pilot tr = kk_dl_sub(sk, 64, 64)
+    pilot mu = kk_dl_mu(tr, head, ctx, msg, tail)
+    pilot sig: List<int> = []
+    sig.reserve(kk_mldsa_sig_bytes(level))
+    pilot mut fine = kk_dl_sign_core(level, sk, mu, rnd, sig)
+    if fine { fine = kk_dl_emit(sig, sig_out) }
+    kk_wipe_list(sk)
+    kk_wipe_list(mu)
+    give back fine
+}
+
+-- Verify sig over M' = head || ctx || msg || tail with pk (bytes).
+task kk_dl_verify(level: int, pk_in: ByteBuffer, head: List<int>, ctx: ByteBuffer, msg: ByteBuffer, tail: List<int>, sig_in: ByteBuffer) -> bool {
+    if kk_mldsa_k(level) == 0 { give back false }
+    if ctx.status() != 0 or msg.status() != 0 or ctx.length() > 255 { give back false }
+    pilot pk = kk_dl_take(pk_in, kk_mldsa_pk_bytes(level))
+    pilot sig = kk_dl_take(sig_in, kk_mldsa_sig_bytes(level))
+    if pk.length() == 0 or sig.length() == 0 { give back false }
+    pilot tr = kk_dl_h(pk, pk.length(), 64)
+    pilot mu = kk_dl_mu(tr, head, ctx, msg, tail)
+    give back kk_dl_verify_core(level, pk, mu, sig)
+}
+
+-- 32 OS-random bytes as a list (rnd of hedged signing, Algorithm 2 line 5).
+task kk_dl_rnd() -> List<int> {
+    pilot mut b = ByteBuffer::with_capacity(32)
+    pilot out: List<int> = []
+    if kk_random_fill(b, 32) {
+        b.seek(0)
+        repeat 32 times { out.push(b.read_byte()) }
+    }
+    kk_wipe_bytes(b)
+    b.release()
+    give back out
+}
+
+-- The 2-byte header of M' (Algorithm 2 line 10 / Algorithm 4 line 23):
+-- 0 for pure ML-DSA, 1 for HashML-DSA, then the context length.
+task kk_dl_head(kind: int, ctx: ByteBuffer) -> List<int> {
+    pilot h: List<int> = [kind, ctx.length()]
+    give back h
+}
+
+-- ---------------- ML-DSA (Algorithms 1-5) ----------------
+
+-- ML-DSA.KeyGen_internal (Algorithm 6) from the 32-byte seed xi.
+task kk_mldsa_keygen_from_seed(level: int, seed: ByteBuffer, pk_out: ByteBuffer, sk_out: ByteBuffer) -> bool {
+    if kk_mldsa_k(level) == 0 or pk_out.status() != 0 or sk_out.status() != 0 { give back false }
+    if kk_same_buffer(pk_out, sk_out) or not kk_room_for(sk_out, kk_mldsa_sk_bytes(level)) { give back false }
+    if kk_same_buffer(seed, pk_out) or kk_same_buffer(seed, sk_out) { give back false }
+    pilot xi = kk_dl_take(seed, 32)
+    if xi.length() != 32 { give back false }
+    pilot pk: List<int> = []
+    pilot sk: List<int> = []
+    pk.reserve(kk_mldsa_pk_bytes(level))
+    -- sk never grows after secret bytes go in.
+    sk.reserve(kk_mldsa_sk_bytes(level))
+    kk_dl_keygen(level, xi, pk, sk)
+    pilot mut so = sk_out
+    so.reserve(so.length() + sk.length())
+    for each b in sk { so.write_byte(b) }
+    pilot fine = kk_dl_emit(pk, pk_out) and so.status() == 0
+    kk_wipe_list(xi)
+    kk_wipe_list(sk)
+    give back fine
+}
+
+-- ML-DSA.KeyGen (Algorithm 1): xi from the OS (fails closed).
+task kk_mldsa_keygen(level: int, pk_out: ByteBuffer, sk_out: ByteBuffer) -> bool {
+    if kk_mldsa_k(level) == 0 { give back false }
+    pilot xi = kk_secret_buffer(32)
+    pilot mut fine = kk_random_fill(xi, 32)
+    if fine { fine = kk_mldsa_keygen_from_seed(level, xi, pk_out, sk_out) }
+    kk_wipe_bytes(xi)
+    give back fine
+}
+
+-- ML-DSA.Sign (Algorithm 2), hedged: rnd from the OS.
+task kk_mldsa_sign(level: int, sk: ByteBuffer, msg: ByteBuffer, ctx: ByteBuffer, sig_out: ByteBuffer) -> bool {
+    if not kk_dl_sign_args_ok(level, sk, ctx, msg, sig_out) { give back false }
+    pilot rnd = kk_dl_rnd()
+    pilot empty: List<int> = []
+    pilot fine = kk_dl_sign(level, sk, kk_dl_head(0, ctx), ctx, msg, empty, rnd, sig_out)
+    kk_wipe_list(rnd)
+    give back fine
+}
+
+-- ML-DSA.Sign, deterministic variant (rnd = 0^32, Algorithm 2 line 7).
+task kk_mldsa_sign_deterministic(level: int, sk: ByteBuffer, msg: ByteBuffer, ctx: ByteBuffer, sig_out: ByteBuffer) -> bool {
+    if not kk_dl_sign_args_ok(level, sk, ctx, msg, sig_out) { give back false }
+    pilot empty: List<int> = []
+    give back kk_dl_sign(level, sk, kk_dl_head(0, ctx), ctx, msg, empty, kk_zeros(32), sig_out)
+}
+
+-- ML-DSA.Verify (Algorithm 3).
+task kk_mldsa_verify(level: int, pk: ByteBuffer, msg: ByteBuffer, ctx: ByteBuffer, sig: ByteBuffer) -> bool {
+    if ctx.status() != 0 { give back false }
+    pilot empty: List<int> = []
+    give back kk_dl_verify(level, pk, kk_dl_head(0, ctx), ctx, msg, empty, sig)
+}
+
+-- HashML-DSA.Sign (Algorithm 4), hedged / deterministic.
+task kk_hashmldsa_sign_with(level: int, sk: ByteBuffer, msg: ByteBuffer, ctx: ByteBuffer, ph: int, rnd: List<int>, sig_out: ByteBuffer) -> bool {
+    if not kk_dl_sign_args_ok(level, sk, ctx, msg, sig_out) { give back false }
+    pilot tail = kk_dl_prehash(ph, msg)
+    if tail.length() == 0 { give back false }
+    pilot none = ByteBuffer::with_capacity(1)
+    pilot fine = kk_dl_sign(level, sk, kk_dl_head(1, ctx), ctx, none, tail, rnd, sig_out)
+    none.release()
+    give back fine
+}
+task kk_hashmldsa_sign(level: int, sk: ByteBuffer, msg: ByteBuffer, ctx: ByteBuffer, ph: int, sig_out: ByteBuffer) -> bool {
+    if not kk_dl_sign_args_ok(level, sk, ctx, msg, sig_out) { give back false }
+    pilot rnd = kk_dl_rnd()
+    pilot fine = kk_hashmldsa_sign_with(level, sk, msg, ctx, ph, rnd, sig_out)
+    kk_wipe_list(rnd)
+    give back fine
+}
+task kk_hashmldsa_sign_deterministic(level: int, sk: ByteBuffer, msg: ByteBuffer, ctx: ByteBuffer, ph: int, sig_out: ByteBuffer) -> bool {
+    give back kk_hashmldsa_sign_with(level, sk, msg, ctx, ph, kk_zeros(32), sig_out)
+}
+
+-- HashML-DSA.Verify (Algorithm 5).
+task kk_hashmldsa_verify(level: int, pk: ByteBuffer, msg: ByteBuffer, ctx: ByteBuffer, ph: int, sig: ByteBuffer) -> bool {
+    if ctx.status() != 0 or msg.status() != 0 { give back false }
+    pilot tail = kk_dl_prehash(ph, msg)
+    if tail.length() == 0 { give back false }
+    pilot none = ByteBuffer::with_capacity(1)
+    pilot fine = kk_dl_verify(level, pk, kk_dl_head(1, ctx), ctx, none, tail, sig)
+    none.release()
+    give back fine
+}
+
+-- ---------------- External mu and the internal functions ----------------
+
+-- Sign / verify a 64-byte mu computed by the caller (Algorithm 7 / 8 from
+-- line 7 / 8 on): mu = H(H(pk, 64) || M', 64).
+task kk_mldsa_sign_mu_derand(level: int, sk_in: ByteBuffer, mu_in: ByteBuffer, rnd_in: ByteBuffer, sig_out: ByteBuffer) -> bool {
+    pilot none = ByteBuffer::with_capacity(1)
+    pilot args = kk_dl_sign_args_ok(level, sk_in, none, mu_in, sig_out)
+    none.release()
+    if not args { give back false }
+    pilot mu = kk_dl_take(mu_in, 64)
+    pilot rnd = kk_dl_take(rnd_in, 32)
+    pilot sk = kk_dl_take(sk_in, kk_mldsa_sk_bytes(level))
+    pilot mut fine = mu.length() == 64 and rnd.length() == 32 and sk.length() != 0
+    pilot sig: List<int> = []
+    if fine { fine = kk_dl_sign_core(level, sk, mu, rnd, sig) }
+    if fine { fine = kk_dl_emit(sig, sig_out) }
+    kk_wipe_list(sk)
+    kk_wipe_list(rnd)
+    give back fine
+}
+task kk_mldsa_sign_mu(level: int, sk: ByteBuffer, mu: ByteBuffer, sig_out: ByteBuffer) -> bool {
+    pilot rnd = kk_secret_buffer(32)
+    pilot mut fine = kk_random_fill(rnd, 32)
+    if fine { fine = kk_mldsa_sign_mu_derand(level, sk, mu, rnd, sig_out) }
+    kk_wipe_bytes(rnd)
+    give back fine
+}
+task kk_mldsa_verify_mu(level: int, pk_in: ByteBuffer, mu_in: ByteBuffer, sig_in: ByteBuffer) -> bool {
+    if kk_mldsa_k(level) == 0 { give back false }
+    pilot pk = kk_dl_take(pk_in, kk_mldsa_pk_bytes(level))
+    pilot sig = kk_dl_take(sig_in, kk_mldsa_sig_bytes(level))
+    pilot mu = kk_dl_take(mu_in, 64)
+    if pk.length() == 0 or sig.length() == 0 or mu.length() != 64 { give back false }
+    give back kk_dl_verify_core(level, pk, mu, sig)
+}
+
+-- ML-DSA.Sign_internal / Verify_internal (Algorithms 7, 8) with M' given
+-- whole. For tests (ACVP's "internal" interface) only: the public API
+-- builds M' itself.
+task kk_mldsa_sign_internal_derand(level: int, sk: ByteBuffer, mprime: ByteBuffer, rnd_in: ByteBuffer, sig_out: ByteBuffer) -> bool {
+    pilot none = ByteBuffer::with_capacity(1)
+    pilot rnd = kk_dl_take(rnd_in, 32)
+    pilot empty: List<int> = []
+    pilot fine = kk_dl_sign(level, sk, empty, none, mprime, empty, rnd, sig_out)
+    kk_wipe_list(rnd)
+    none.release()
+    give back fine
+}
+task kk_mldsa_verify_internal(level: int, pk: ByteBuffer, mprime: ByteBuffer, sig: ByteBuffer) -> bool {
+    pilot none = ByteBuffer::with_capacity(1)
+    pilot empty: List<int> = []
+    pilot fine = kk_dl_verify(level, pk, empty, none, mprime, empty, sig)
+    none.release()
+    give back fine
+}
+
+-- HashML-DSA with rnd given, for tests (ACVP's hedged pre-hash cases).
+task kk_hashmldsa_sign_derand(level: int, sk: ByteBuffer, msg: ByteBuffer, ctx: ByteBuffer, ph: int, rnd_in: ByteBuffer, sig_out: ByteBuffer) -> bool {
+    pilot rnd = kk_dl_take(rnd_in, 32)
+    pilot fine = kk_hashmldsa_sign_with(level, sk, msg, ctx, ph, rnd, sig_out)
+    kk_wipe_list(rnd)
+    give back fine
+}
+
+-- Pure ML-DSA with rnd given, for tests (ACVP's hedged external cases).
+task kk_mldsa_sign_derand(level: int, sk: ByteBuffer, msg: ByteBuffer, ctx: ByteBuffer, rnd_in: ByteBuffer, sig_out: ByteBuffer) -> bool {
+    if not kk_dl_sign_args_ok(level, sk, ctx, msg, sig_out) { give back false }
+    pilot rnd = kk_dl_take(rnd_in, 32)
+    pilot empty: List<int> = []
+    pilot fine = kk_dl_sign(level, sk, kk_dl_head(0, ctx), ctx, msg, empty, rnd, sig_out)
+    kk_wipe_list(rnd)
+    give back fine
+}
