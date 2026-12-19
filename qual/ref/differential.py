@@ -471,6 +471,21 @@ def mlkem(args):
     return 0 if report["verdict"] == "PASS" else 1
 
 
+def keep_failure(stem, text, suffix=".txt"):
+    """Write a failing run's data to a file of its own and return its path.
+
+    The name carries a UTC stamp for humans, and mkstemp adds a random part
+    and creates the file exclusively, so two runs failing in the same second
+    (or at once) never overwrite each other."""
+    kept = ROOT / "qual" / "out" / "differential-failures"
+    kept.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    fd, name = tempfile.mkstemp(prefix=f"{stamp}-{stem}-", suffix=suffix, dir=kept)
+    with os.fdopen(fd, "w", encoding="ascii") as f:
+        f.write(text)
+    return Path(name)
+
+
 def run_kekkai(args, source, env_name, rows, name, report):
     with tempfile.TemporaryDirectory(prefix="kekkai-diff-") as tmp:
         vec = Path(tmp) / f"{name}-diff.txt"
@@ -487,11 +502,7 @@ def run_kekkai(args, source, env_name, rows, name, report):
         # Keep the exact rows: some sets (rsa: OS-random keys and salts)
         # can't be rebuilt from the seed. Replay by pointing the test's
         # environment variable at this file.
-        kept = ROOT / "qual" / "out" / "differential-failures"
-        kept.mkdir(parents=True, exist_ok=True)
-        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-        path = kept / f"{name}-{args.backend}-O{args.opt}-{stamp}.txt"
-        path.write_text("\n".join(rows) + "\n", encoding="ascii")
+        path = keep_failure(f"{name}-{args.backend}-O{args.opt}", "\n".join(rows) + "\n")
         report["vectors_kept"] = str(path)
         report["replay"] = f"{env_name}={path} <{source} built with --{args.backend} --opt={args.opt}>"
     print(json.dumps(report, indent=2))
