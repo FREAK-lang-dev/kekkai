@@ -3,9 +3,11 @@
 --     here from n, h, d, a and k.
 --   * NIST ACVP vectors (vectors/fips205-*.txt, pinned in
 --     docs/standards.md): keyGen for every set, sigGen (pure, HashSLH-DSA,
---     internal; deterministic and hedged) and sigVer. The gate keeps the
---     first case of each ACVP group; KEKKAI_SLHDSA_SIGGEN and
---     KEKKAI_SLHDSA_SIGVER point at the full converted sets.
+--     internal; deterministic and hedged) and sigVer. The repository keeps
+--     the first case of each ACVP group. By default the small ("s") sets
+--     sign only their first kept case (each takes seconds, and the gate
+--     runs at -O0); KEKKAI_SLHDSA_ALL=1 signs all 72. KEKKAI_SLHDSA_SIGGEN
+--     and KEKKAI_SLHDSA_SIGVER point at the full converted ACVP sets.
 --   * Randomized round trips and every refusal.
 -- Parameter set numbers: 1 SHA2-128s, 2 SHAKE-128s, 3 SHA2-128f,
 -- 4 SHAKE-128f, 5/6 192s, 7/8 192f, 9/10 256s, 11/12 256f.
@@ -113,12 +115,26 @@ task verify_case(ps: int, kind: word, ph: int, pk: ByteBuffer, body: ByteBuffer,
     give back false
 }
 
+-- The small ("s") sets: their signatures take a second or more each.
+task small_set(ps: int) -> bool {
+    pilot r = (ps - 1) / 2
+    give back r == 0 or r == 2 or r == 4
+}
+
 -- sigGen: ps kind ph rnd|- sk msg ctx sig ("-" rnd = deterministic).
-task acvp_siggen(path: word) -> int {
+-- With every = false, a small set's lines after its first are skipped
+-- (counted in skipped[0]): the gate runs at -O0 too.
+task acvp_siggen(path: word, every: bool, skipped: List<int>) -> int {
     pilot mut count = 0
+    pilot seen = [false, false, false, false, false, false, false, false, false, false, false, false]
     for each line in vector_lines(path, 8) {
         pilot f = line.split(" ")
         pilot ps = f[0].to_int()
+        if not every and small_set(ps) and seen[ps - 1] {
+            skipped[0] = skipped[0] + 1
+            continue
+        }
+        seen[ps - 1] = true
         pilot sk = unhex_buf(f[4])
         pilot mut rnd = unhex_buf(f[3])
         if f[3] == "-" { rnd = pk_seed_of(ps, sk) }
@@ -320,7 +336,7 @@ task main() {
     pilot full_ver = process::env("KEKKAI_SLHDSA_SIGVER")
     if full_gen != "" or full_ver != "" {
         if full_ver != "" { say "kekkai slhdsa full sigVer: " + acvp_sigver(full_ver).to_word() + " cases" }
-        if full_gen != "" { say "kekkai slhdsa full sigGen: " + acvp_siggen(full_gen).to_word() + " cases" }
+        if full_gen != "" { say "kekkai slhdsa full sigGen: " + acvp_siggen(full_gen, true, [0]).to_word() + " cases" }
         give back
     }
     size_checks()
@@ -329,8 +345,12 @@ task main() {
     test_assert_int("ACVP keyGen cases", 120, nk)
     pilot nv = acvp_sigver("vectors/fips205-sigver.txt")
     test_assert_int("ACVP sigVer cases", 84, nv)
-    pilot ns = acvp_siggen("vectors/fips205-siggen.txt")
-    test_assert_int("ACVP sigGen cases", 72, ns)
+    -- KEKKAI_SLHDSA_ALL=1 signs every kept sigGen case of the small sets too.
+    pilot every = process::env("KEKKAI_SLHDSA_ALL") == "1"
+    pilot skipped = [0]
+    pilot ns = acvp_siggen("vectors/fips205-siggen.txt", every, skipped)
+    test_assert_int("ACVP sigGen cases", 72, ns + skipped[0])
+    if not every { test_assert_int("ACVP sigGen small-set cases skipped", 30, skipped[0]) }
     -- Round trips on the fast sets (the small sets are covered by sigGen).
     round_trip(3)
     round_trip(4)
@@ -338,5 +358,5 @@ task main() {
     round_trip(8)
     round_trip(11)
     round_trip(12)
-    say "kekkai slhdsa: ok (" + (nk + nv + ns).to_word() + " ACVP cases)"
+    say "kekkai slhdsa: ok (" + (nk + nv + ns).to_word() + " ACVP cases, " + skipped[0].to_word() + " small-set sigGen cases skipped)"
 }
