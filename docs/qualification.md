@@ -25,6 +25,14 @@ clang version and target, OS, CPU model and crypto-relevant CPU features
 environment. A different compiler revision, runtime API, flag or target
 needs a new run.
 
+C builds on Linux pass `--no-clang-debug` (recorded as `c_build_flags`).
+FREAK 0.16.1 gives clang a fixed 120 s per program, and debug info about
+doubles clang's time on the generated whole-formula code: the
+`sigfmt` test, which links every algorithm, needs about 66 s at C -O2
+and 72 s at -O3 without it, and more than 120 s with it, on a 4-vCPU
+container. Debug info doesn't change the machine code that the checks
+look at.
+
 ## Checks
 
 | Check | What it shows | Source |
