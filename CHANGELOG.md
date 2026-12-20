@@ -38,7 +38,7 @@
   SHAKE-256s 101 / 1760 / 2.17, SHA2-256f 3.50 / 92.4 / 2.44,
   SHAKE-256f 6.26 / 153.8 / 4.09. The generated chains took 128f signing
   from 60 to 21 ms (SHA2) and 71 to 39 ms (SHAKE). The slh-dsa reference
-  (Python with mypyc) is about 1.5-3.5x slower.
+  (Python with mypyc) is about 1.5-3.8x slower.
 
 ## Unreleased (Slice 5, part 1)
 
