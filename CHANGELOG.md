@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased (Slice 5, part 3)
+
+- `sigfmt`: algorithm identifiers and a versioned format for keys and
+  signatures (docs/signature-format.md). 18 identifiers: Ed25519, ECDSA
+  P-256/SHA-256 and P-384/SHA-384, ML-DSA-44/65/87, all twelve SLH-DSA
+  sets, each with its name, X.509 OID and sizes. Public keys, secret
+  keys and signatures travel in 8-byte-header envelopes (`KKPK`, `KKSK`,
+  `KKSG`, version 1, identifier); what is signed is
+  `"kekkai/sig" | 0 | version | identifier | len(ctx) | ctx | msg`, so a
+  signature only verifies under a key of its own identifier, a
+  relabelled one fails the signature check too, and a raw signature
+  made outside the format is not one inside it. Unknown versions,
+  identifiers, magic, reserved bytes and lengths are refused.
+  `kk_sig_keygen`, `kk_sig_wrap_public` / `_secret`, `kk_sig_sign`
+  (hedged for ML-DSA and SLH-DSA), `kk_sig_sign_deterministic`,
+  `kk_sig_verify`, `kk_sig_verify_as` (the caller's algorithm policy),
+  `kk_sig_post_quantum`, name / OID / size lookups.
+- `qual/ref/sigfmt_kat.py` builds `vectors/sigfmt-kat.txt` from the
+  format's specification with pyca/cryptography, dilithium-py and
+  slh-dsa (no Kekkai); `tests/sigfmt_test.fk` verifies and re-signs
+  every known answer and refuses malformed and relabelled envelopes.
+
 ## Unreleased (Slice 5, part 2)
 
 - `slhdsa`: SLH-DSA (FIPS 205), all twelve parameter sets
