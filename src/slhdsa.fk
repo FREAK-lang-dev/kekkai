@@ -21,8 +21,10 @@
 --
 -- Contexts are at most 255 bytes. Every function answers false and
 -- leaves its outputs untouched for a bad argument: unknown parameter set,
--- a buffer whose status isn't 0, wrong key or seed size, an output that
--- is also an input, or an OS randomness failure. A secret output (sk_out)
+-- a buffer whose status isn't 0, wrong key or seed size, or an output that
+-- is also an input. If the OS has no randomness, keygen and hedged
+-- signing stop the process (kk_random_fill never returns), so nothing is
+-- written and there is no false to recover from. A secret output (sk_out)
 -- must be empty or have room for the whole key, so it never grows (and
 -- copies) once secret bytes are in it. Verification answers false for a
 -- signature of the wrong size.
@@ -1115,8 +1117,13 @@ task kk_slhdsa_keygen(ps: int, pk_out: ByteBuffer, sk_out: ByteBuffer) -> bool {
     pilot all = kk_dl_take(s, 3 * n)
     kk_wipe_bytes(s)
     s.release()
-    pilot mut a = kk_slh_buf(kk_slh_bytes(all, 0, n))
-    pilot mut b = kk_slh_buf(kk_slh_bytes(all, n, n))
+    -- The seed lists are secret copies too: wipe them once copied.
+    pilot sa = kk_slh_bytes(all, 0, n)
+    pilot mut a = kk_slh_buf(sa)
+    kk_wipe_list(sa)
+    pilot sb = kk_slh_bytes(all, n, n)
+    pilot mut b = kk_slh_buf(sb)
+    kk_wipe_list(sb)
     pilot p = kk_slh_buf(kk_slh_bytes(all, 2 * n, n))
     pilot fine = kk_slhdsa_keygen_from_seed(ps, a, b, p, pk_out, sk_out)
     kk_wipe_list(all)

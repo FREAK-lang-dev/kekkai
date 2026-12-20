@@ -501,8 +501,8 @@ def mldsa_wycheproof(local, report):
 def fips205(local, report, full_dir=None):
     """vectors/fips205-*.txt. keyGen whole; sigGen and sigVer cut to keep the
     repository small (their signatures are 8-50 KB each): sigGen keeps the
-    first case of every (parameter set, interface, pre-hash, deterministic)
-    group (72 cases), sigVer the first case of every rejection reason and
+    first case of every (parameter set, interface, deterministic) group
+    (72 cases, six per set), sigVer the first case of every rejection reason and
     the first valid case for every parameter set (84 cases). --slh-full DIR
     writes the uncut sets there for tests/slhdsa_test.fk's
     KEKKAI_SLHDSA_SIGGEN / KEKKAI_SLHDSA_SIGVER.
