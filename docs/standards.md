@@ -289,7 +289,7 @@ says the entries add no technical requirements:
 | §2.5, §7.5 | NTT zeta written as w(zeta^...) | None (text) |
 | §6.2, §6.3 | M where M' is meant | None. Kekkai hashes M' (the formatted message) into mu |
 | §3.3, footnotes, links | c-tilde order written w1 \|\| mu, Algorithm 7 has mu \|\| w1; bold and links | None. Kekkai follows Algorithm 7 |
-| §5 Algorithms 1, 2, 4 | NULL for an RNG failure | None. Kekkai's functions return false and write nothing |
+| §5 Algorithms 1, 2, 4 | NULL for an RNG failure | None. An OS randomness failure stops the process (`kk_random_fill` never returns), so no output is written |
 | §5.3 Algorithm 3 | Return false, not bottom | Kekkai's verify already returns false |
 | §6, §7.4 | Wording; UseHint's bound is (q-1)/2gamma2 - 1 | None. w1Encode packs with the real bound |
 | Appendix A | Montgomery reduction: input bound exclusive, t is the signed representative mod 2^32 | Kekkai's `kk_dl_mont` is the reference's (signed t, sign-extended) |
