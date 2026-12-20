@@ -60,26 +60,28 @@ task size_checks() -> void {
 task acvp_keygen(path: word) -> int {
     pilot mut count = 0
     for each line in vector_lines(path, 6) {
-        pilot f = line.split(" ")
-        pilot ps = f[0].to_int()
-        pilot a = unhex_buf(f[1])
-        pilot b = unhex_buf(f[2])
-        pilot p = unhex_buf(f[3])
-        pilot pk = ByteBuffer::new()
-        pilot sk = ByteBuffer::new()
-        test_assert("keygen " + f[0], kk_slhdsa_keygen_from_seed(ps, a, b, p, pk, sk))
-        pilot sk_hex = kk_hex(sk)
-        pilot pk_hex = kk_hex(pk)
-        if sk_hex != f[4] { test_assert_word("keygen sk " + set_name(ps) + " #" + count.to_word(), f[4], sk_hex) }
-        if pk_hex != f[5] { test_assert_word("keygen pk " + set_name(ps) + " #" + count.to_word(), f[5], pk_hex) }
-        a.release()
-        b.release()
-        p.release()
-        pk.release()
-        sk.release()
+        keygen_line(line.split(" "), 0, "keygen #" + count.to_word())
         count += 1
     }
     give back count
+}
+task keygen_line(f: List<word>, at: int, tag: word) -> void {
+    pilot ps = f[at].to_int()
+    pilot a = unhex_buf(f[at + 1])
+    pilot b = unhex_buf(f[at + 2])
+    pilot p = unhex_buf(f[at + 3])
+    pilot pk = ByteBuffer::new()
+    pilot sk = ByteBuffer::new()
+    test_assert(tag + " " + set_name(ps), kk_slhdsa_keygen_from_seed(ps, a, b, p, pk, sk))
+    pilot sk_hex = kk_hex(sk)
+    pilot pk_hex = kk_hex(pk)
+    if sk_hex != f[at + 4] { test_assert_word(tag + " sk " + set_name(ps), f[at + 4], sk_hex) }
+    if pk_hex != f[at + 5] { test_assert_word(tag + " pk " + set_name(ps), f[at + 5], pk_hex) }
+    a.release()
+    b.release()
+    p.release()
+    pk.release()
+    sk.release()
 }
 
 -- PK.seed of an expanded private key (bytes 2n .. 3n), the opt_rand of
@@ -135,38 +137,67 @@ task acvp_siggen(path: word, every: bool, skipped: List<int>) -> int {
             continue
         }
         seen[ps - 1] = true
-        pilot sk = unhex_buf(f[4])
-        pilot mut rnd = unhex_buf(f[3])
-        if f[3] == "-" { rnd = pk_seed_of(ps, sk) }
-        pilot body = unhex_buf(f[5])
-        pilot ctx = unhex_buf(f[6])
-        pilot got_sig = sign_case(ps, f[1], f[2].to_int(), rnd, sk, body, ctx)
-        if got_sig != f[7] { test_assert("sigGen " + set_name(ps) + " " + f[1] + " #" + count.to_word(), false) }
-        rnd.release()
-        sk.release()
-        body.release()
-        ctx.release()
+        siggen_line(f, 0, "sigGen #" + count.to_word())
         count += 1
     }
     give back count
+}
+task siggen_line(f: List<word>, at: int, tag: word) -> void {
+    pilot ps = f[at].to_int()
+    pilot sk = unhex_buf(f[at + 4])
+    pilot mut rnd = unhex_buf(f[at + 3])
+    if f[at + 3] == "-" { rnd = pk_seed_of(ps, sk) }
+    pilot body = unhex_buf(f[at + 5])
+    pilot ctx = unhex_buf(f[at + 6])
+    pilot got_sig = sign_case(ps, f[at + 1], f[at + 2].to_int(), rnd, sk, body, ctx)
+    if got_sig != f[at + 7] { test_assert(tag + " " + set_name(ps) + " " + f[at + 1], false) }
+    rnd.release()
+    sk.release()
+    body.release()
+    ctx.release()
 }
 
 -- sigVer: ps kind ph pk msg ctx sig 1|0
 task acvp_sigver(path: word) -> int {
     pilot mut count = 0
     for each line in vector_lines(path, 8) {
+        sigver_line(line.split(" "), 0, "sigVer #" + count.to_word())
+        count += 1
+    }
+    give back count
+}
+task sigver_line(f: List<word>, at: int, tag: word) -> void {
+    pilot ps = f[at].to_int()
+    pilot pk = unhex_buf(f[at + 3])
+    pilot body = unhex_buf(f[at + 4])
+    pilot ctx = unhex_buf(f[at + 5])
+    pilot sig = unhex_buf(f[at + 6])
+    pilot answer = verify_case(ps, f[at + 1], f[at + 2].to_int(), pk, body, ctx, sig)
+    if answer != (f[at + 7] == "1") { test_assert(tag + " " + set_name(ps) + " " + f[at + 1] + " want " + f[at + 7], false) }
+    pk.release()
+    body.release()
+    ctx.release()
+    sig.release()
+}
+
+-- qual/ref/differential.py slhdsa: lines of the keyGen, sigGen and sigVer
+-- formats above, each after a tag keygen | sign | verify.
+task differential_checks(path: word) -> int {
+    pilot mut count = 0
+    for each line in vector_lines(path, 0) {
         pilot f = line.split(" ")
-        pilot ps = f[0].to_int()
-        pilot pk = unhex_buf(f[3])
-        pilot body = unhex_buf(f[4])
-        pilot ctx = unhex_buf(f[5])
-        pilot sig = unhex_buf(f[6])
-        pilot answer = verify_case(ps, f[1], f[2].to_int(), pk, body, ctx, sig)
-        if answer != (f[7] == "1") { test_assert("sigVer " + set_name(ps) + " " + f[1] + " #" + count.to_word() + " want " + f[7], false) }
-        pk.release()
-        body.release()
-        ctx.release()
-        sig.release()
+        pilot tag = "differential #" + count.to_word() + " " + f[0]
+        if f[0] == "keygen" {
+            test_assert_int(tag + " fields", 7, f.length())
+            keygen_line(f, 1, tag)
+        } else if f[0] == "sign" {
+            test_assert_int(tag + " fields", 9, f.length())
+            siggen_line(f, 1, tag)
+        } else {
+            test_assert_word(tag + " kind", "verify", f[0])
+            test_assert_int(tag + " fields", 9, f.length())
+            sigver_line(f, 1, tag)
+        }
         count += 1
     }
     give back count
@@ -332,6 +363,12 @@ task refusal_checks() -> void {
 }
 
 task main() {
+    pilot diff_file = process::env("KEKKAI_SLHDSA_FILE")
+    if diff_file != "" {
+        pilot cases = differential_checks(diff_file)
+        say "kekkai slhdsa differential: " + cases.to_word() + " cases agree"
+        give back
+    }
     pilot full_gen = process::env("KEKKAI_SLHDSA_SIGGEN")
     pilot full_ver = process::env("KEKKAI_SLHDSA_SIGVER")
     if full_gen != "" or full_ver != "" {
