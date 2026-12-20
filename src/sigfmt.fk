@@ -358,6 +358,7 @@ task kk_sig_sign_with(sk: ByteBuffer, ctx: ByteBuffer, msg: ByteBuffer, determin
     kk_wipe_bytes(raw)
     raw.release()
     m.release()
+    none.release()
     fine = fine and sig.length() == kk_sig_raw_sig_bytes(alg)
     if fine { fine = kk_sig_wrap(KK_SIG_SG, alg, sig, sig_out) }
     sig.release()
@@ -392,6 +393,7 @@ task kk_sig_verify(pk: ByteBuffer, ctx: ByteBuffer, msg: ByteBuffer, sig: ByteBu
     key.release()
     s.release()
     m.release()
+    none.release()
     give back fine
 }
 
