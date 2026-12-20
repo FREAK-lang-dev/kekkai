@@ -21,8 +21,10 @@
 --
 -- Contexts are at most 255 bytes. Every function answers false and
 -- leaves its outputs untouched for a bad argument: unknown parameter set,
--- a buffer whose status isn't 0, wrong key or seed size, an output that
--- is also an input, or an OS randomness failure. A secret output (sk_out)
+-- a buffer whose status isn't 0, wrong key or seed size, or an output that
+-- is also an input. If the OS has no randomness, keygen and hedged
+-- signing stop the process (kk_random_fill never returns), so nothing is
+-- written and there is no false to recover from. A secret output (sk_out)
 -- must be empty or have room for the whole key, so it never grows (and
 -- copies) once secret bytes are in it. Verification answers false for a
 -- signature of the wrong size.
