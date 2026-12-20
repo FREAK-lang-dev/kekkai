@@ -204,6 +204,7 @@ ecdsa = "tests/ecdsa_test.fk"
 rsa = "tests/rsa_test.fk"
 mldsa = "tests/mldsa_test.fk"
 slhdsa = "tests/slhdsa_test.fk"
+sigfmt = "tests/sigfmt_test.fk"
 readme = "tests/readme_example.fk"
 bench = "bench/bench.fk"
 
