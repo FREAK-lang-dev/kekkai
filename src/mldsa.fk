@@ -1397,6 +1397,7 @@ task kk_mldsa_keygen(level: int, pk_out: ByteBuffer, sk_out: ByteBuffer) -> bool
     pilot mut fine = kk_random_fill(xi, 32)
     if fine { fine = kk_mldsa_keygen_from_seed(level, xi, pk_out, sk_out) }
     kk_wipe_bytes(xi)
+    xi.release()
     give back fine
 }
 
@@ -1481,6 +1482,7 @@ task kk_mldsa_sign_mu(level: int, sk: ByteBuffer, mu: ByteBuffer, sig_out: ByteB
     pilot mut fine = kk_random_fill(rnd, 32)
     if fine { fine = kk_mldsa_sign_mu_derand(level, sk, mu, rnd, sig_out) }
     kk_wipe_bytes(rnd)
+    rnd.release()
     give back fine
 }
 task kk_mldsa_verify_mu(level: int, pk_in: ByteBuffer, mu_in: ByteBuffer, sig_in: ByteBuffer) -> bool {
