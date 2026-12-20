@@ -6,7 +6,8 @@ vector set is a deliberate change: update this file, re-run the vectors, and
 say so in the changelog.
 
 Frozen on 2026-12-09; Slice 3 rows added 2026-12-12; Slice 4 rows (X25519,
-Ed25519) added 2026-12-13; Slice 5 rows (ML-DSA) added 2026-12-19.
+Ed25519) added 2026-12-13; Slice 5 rows (ML-DSA) added 2026-12-19, SLH-DSA
+2026-12-20.
 
 ## Implemented or in progress
 
@@ -14,6 +15,7 @@ Ed25519) added 2026-12-13; Slice 5 rows (ML-DSA) added 2026-12-19.
 |---|---|---|---|
 | Keccak-f[1600], SHA3-224/256/384/512, SHAKE128/256 | [FIPS 202](https://doi.org/10.6028/NIST.FIPS.202) | August 2015 (final, published 2015-08-04) | `1592607831ff0908cc590632ce371c6c95e94025bb1a0c8ae90a4d0ec1ed025e` |
 | ML-DSA-44/65/87, HashML-DSA | [FIPS 204](https://doi.org/10.6028/NIST.FIPS.204) | August 13, 2024 (final) | `57239b9f84c03227eda3ca0991204dc7764c79af9ce2e6824eda774918d46b6b` |
+| SLH-DSA (all 12 parameter sets), HashSLH-DSA | [FIPS 205](https://doi.org/10.6028/NIST.FIPS.205) | August 13, 2024 (final) | `8ef34228276f3386d23cb0da8c14592b8cfb0db3358016bba64df7a004f8d13d` |
 | ML-KEM-512/768/1024 | [FIPS 203](https://doi.org/10.6028/NIST.FIPS.203) | August 13, 2024 (final) | `fe1f12f32a7e44ec9fdebbf400cda843a40b506dee676725234dc6f7923b6cac` |
 | SHA-224/256/384/512 | [FIPS 180-4](https://doi.org/10.6028/NIST.FIPS.180-4) | August 2015 | `0455b406d89648d20cbde375561e19c245b9815e894164c2670772e3d54deb82` |
 | HMAC | [FIPS 198-1](https://doi.org/10.6028/NIST.FIPS.198-1) | July 2008 | `67661ba1407b391c799ff407471de18f36697af51d78a777e817c067ac30da23` |
@@ -30,7 +32,8 @@ on 2026-12-09 (202, 203) and 2026-12-12 (180-4, 198-1); SP 800-132 from
 `https://nvlpubs.nist.gov/nistpubs/Legacy/SP/nistspecialpublication800-132.pdf`
 on 2026-12-12. FIPS 186-5, SP 800-186 and SP 800-56A Rev. 3 from
 `https://nvlpubs.nist.gov/nistpubs/` and SEC 1 from secg.org on
-2026-12-14. FIPS 204 from the same place on 2026-12-19.
+2026-12-14. FIPS 204 from the same place on 2026-12-19, FIPS 205 on
+2026-12-19.
 
 | Algorithm | Document | Text SHA-256 (rfc-editor.org .txt) |
 |---|---|---|
@@ -166,6 +169,9 @@ set (prompts plus expected answers):
 | ML-DSA-keyGen-FIPS204 | `d4f2771fcb883f8cb77503b6e10416b0e2d4f7c20f5cd4998fa387a3b8ac9c8c` |
 | ML-DSA-sigGen-FIPS204 | `ba88872cab864233a00a440bd8702fc6592ab28c46f556d608c82e36a6b0d3b6` |
 | ML-DSA-sigVer-FIPS204 | `4854f7925098fab1a5d934ad9d18c7173588257fded326749977630d5fe9173a` |
+| SLH-DSA-keyGen-FIPS205 | `37e3005b8c9592ea602157e46eb7d9cd17d95455b9c5fc0c1a1a4726609c8592` |
+| SLH-DSA-sigGen-FIPS205 | `88ebee9d9aa95a38cd4ecf6c0bb63668782c3af9a931acbcd6364f86e6693347` |
+| SLH-DSA-sigVer-FIPS205 | `fc63f0985992bad1e68d24a74b3eec2b82199b4a94b06ba7195b61c44ec092d0` |
 
 `qual/ref/fetch_vectors.py` downloads exactly these files, refuses any whose
 hash differs, and converts them to the line format in `vectors/`. Passing them
@@ -272,6 +278,21 @@ valid, 404 invalid: wrong key and signature lengths, z over the norm
 bound, malformed hint encodings, changed signatures, contexts over 255
 bytes).
 
+SLH-DSA: the three ACVP sets at the same ACVP-Server commit. keyGen whole
+(120 cases, 10 per parameter set, seeds to keys). sigGen and sigVer
+signatures are 8 to 50 KB each, so `vectors/` keeps a cut:
+
+- sigGen: the first case of each of the 72 groups (every parameter set
+  through the pure, HashSLH-DSA and internal interfaces, deterministic
+  and hedged), of 624 cases.
+- sigVer: per parameter set the first valid case and the first case of
+  each of the six rejection reasons (changed message, R, SIG_FORS or
+  SIG_HT; signature too short or too long), 84 of 504 cases.
+
+`qual/ref/fetch_vectors.py --slh-full DIR` writes the uncut sets, which
+`tests/slhdsa_test.fk` reads with `KEKKAI_SLHDSA_SIGGEN` and
+`KEKKAI_SLHDSA_SIGVER`. No Wycheproof SLH-DSA set is used.
+
 SHA-512/224 and SHA-512/256 (FIPS 180-4 §5.3.6, §6.7) have no set at the
 pinned ACVP commit that the converter reads; tests/sha2_test.fk checks
 them against Python's hashlib (OpenSSL) for empty, short, block-boundary
@@ -294,6 +315,12 @@ says the entries add no technical requirements:
 | §6, §7.4 | Wording; UseHint's bound is (q-1)/2gamma2 - 1 | None. w1Encode packs with the real bound |
 | Appendix A | Montgomery reduction: input bound exclusive, t is the signed representative mod 2^32 | Kekkai's `kk_dl_mont` is the reference's (signed t, sign-extended) |
 | §4 Table 1, App. C Table 3 | Repetitions 4.36/5.14/3.91; minimum signing loop limit 821 | Kekkai stops after kappa passes 2^16, more than 9000 attempts for every parameter set |
+
+### FIPS 205: errata (checked 2026-12-20)
+
+The CSRC page for FIPS 205 lists no errata and no "potential updates"
+sheet (the address FIPS 204's sheet uses answers 404 for 205). It names
+SP 800-230 (draft) as related, not as a revision.
 
 ### RFC 7748 and RFC 8032: errata (checked 2026-12-13, rfc-editor.org errata.json)
 
@@ -386,7 +413,6 @@ when work on the slice starts; nothing below has been checked yet.
 
 | Slice | Algorithm / protocol | Authority |
 |---|---|---|
-| 5 | SLH-DSA | FIPS 205 |
 | 6 | X.509 | RFC 5280, RFC 9525 |
 | 7 | TLS 1.3 | RFC 9846 |
 | 8 | X25519MLKEM768 | RFC 10024 |
