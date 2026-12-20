@@ -142,6 +142,14 @@ Calls answer false and append nothing for a bad argument; outputs may not
 alias inputs; a secret-key output must be empty or have room (it never
 grows, so no unwiped copy is left behind).
 
+## Building
+
+A program that uses `sigfmt` links every algorithm. With the C backend
+at -O2 or -O3, clang needs about 70 s for it on a 4-vCPU machine without
+debug info and more than FREAK 0.16.1's fixed 120 s limit with it. Use
+the LLVM backend (the default; about 45 s) or, on Linux, add
+`--no-clang-debug` to a C build.
+
 ## What version 1 does not do
 
 - **No seal on secret keys.** The label of a secret-key envelope is not
