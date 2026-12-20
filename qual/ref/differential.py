@@ -910,8 +910,14 @@ def mldsa(args):
         if not pyca_verifies(pub, msig, mu=mu):
             problems.append("pyca refuses dilithium-py's external-mu signature")
         if problems:
-            bad.append({"level": level, "seed": xi.hex(), "msg": f(msg), "ctx": f(ctx), "ph": ph,
-                        "hedged_sig": hedged.hex(), "problems": problems})
+            # Every input of every comparison, so the case can be replayed
+            # without the seed (the hedged signature is OS-random).
+            bad.append({"level": level, "seed": xi.hex(), "msg": f(msg), "ctx": f(ctx),
+                        "deterministic_sig": det.hex(), "hedged_sig": hedged.hex(),
+                        "changed_msg": f(bad_msg), "changed_sig": bad_sig.hex(),
+                        "ph": ph, "hash_sig": hsig.hex(), "hash_mu": hmu.hex(),
+                        "external_mu": mu.hex(), "external_mu_sig": msig.hex(),
+                        "problems": problems})
             continue
         rows.append(f"keygen {level} {xi.hex()} {pk.hex()} {sk.hex()}")
         rows.append(f"sign {level} pure 0 {zeros} {sk.hex()} {f(msg)} {f(ctx)} {det.hex()}")
