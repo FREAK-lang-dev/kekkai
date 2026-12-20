@@ -51,7 +51,8 @@ on 2026-12-12. FIPS 186-5, SP 800-186 and SP 800-56A Rev. 3 from
 
 - **FIPS 180-4:** NIST decided (2023) to revise it as FIPS 180-5, removing
   SHA-1; the CSRC page (updated 2025-02-03) says drafting hasn't begun.
-  Kekkai has no SHA-1. SHA-512/224 and SHA-512/256 aren't implemented yet.
+  Kekkai has no SHA-1. SHA-512/224 and SHA-512/256 are implemented
+  (Slice 5, for HashML-DSA).
 - **FIPS 198-1:** NIST proposed withdrawing it (Federal Register 2025-11497,
   comments closed 2025-07-23) and moving HMAC into SP 800-224, whose initial
   public draft (2024-06-28) adds truncation guidance. Neither is final; the
