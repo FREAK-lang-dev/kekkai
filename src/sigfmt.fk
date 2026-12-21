@@ -1,0 +1,405 @@
+-- ===================================================================
+-- kekkai::sigfmt: algorithm identifiers and versioned signature formats
+-- ===================================================================
+-- Every key and signature carries the algorithm it belongs to, so a
+-- signature is never checked under an algorithm it wasn't made for, and
+-- a classical signature is never taken for a post-quantum one (plan,
+-- Slice 5). The full specification is docs/signature-format.md; in short:
+--
+--   public key  "KKPK" | version 1 | 0 | alg (2 bytes, big endian) | key
+--   secret key  "KKSK" | version 1 | 0 | alg | key
+--   signature   "KKSG" | version 1 | 0 | alg | signature
+--
+-- The key and signature bytes have the fixed length of the algorithm;
+-- an envelope of any other length, version, magic or reserved byte is
+-- refused, never guessed at. What gets signed is not the message alone:
+--
+--   M* = "kekkai/sig" | 0 | version 1 | alg (2) | len(ctx) (1) | ctx | msg
+--
+-- so the version and the algorithm are inside the signature, a context
+-- (0-255 bytes) keeps one use of a key apart from another, and a raw
+-- signature made outside this format can't be passed off as one made in
+-- it. ML-DSA and SLH-DSA sign M* in their pure mode with an empty
+-- context of their own.
+--
+-- Algorithm identifiers (never reused; docs/signature-format.md has the
+-- OIDs and sizes):
+--   0x0101 Ed25519                     0x0301 ML-DSA-44
+--   0x0201 ECDSA P-256 with SHA-256    0x0302 ML-DSA-65
+--   0x0202 ECDSA P-384 with SHA-384    0x0303 ML-DSA-87
+--   0x0401 .. 0x040C SLH-DSA, 0x0400 + Kekkai's parameter set number
+--     (1 SHA2-128s, 2 SHAKE-128s, 3 SHA2-128f, 4 SHAKE-128f, 5/6 192s,
+--     7/8 192f, 9/10 256s, 11/12 256f)
+--
+-- Every call answers false (and appends nothing) for a bad argument: an
+-- unknown algorithm, a malformed envelope, a context over 255 bytes, a
+-- buffer whose status isn't 0, an output that aliases an input, or a
+-- secret-key output that already holds bytes and would have to grow.
+-- Inputs keep their read positions.
+-- ===================================================================
+
+use self::core::{kk_wipe_bytes, kk_same_buffer, kk_room_for}
+use self::ed25519::{kk_ed25519_keypair, kk_ed25519_sign, kk_ed25519_verify}
+use self::ecdh::{kk_ec_keypair, kk_ec_check_public}
+use self::ecdsa::{kk_ecdsa_sign_raw, kk_ecdsa_verify_raw}
+use self::mldsa::{kk_mldsa_keygen, kk_mldsa_sign, kk_mldsa_sign_deterministic, kk_mldsa_verify, kk_mldsa_pk_bytes, kk_mldsa_sk_bytes, kk_mldsa_sig_bytes}
+use self::slhdsa::{kk_slhdsa_keygen, kk_slhdsa_sign, kk_slhdsa_sign_deterministic, kk_slhdsa_verify, kk_slhdsa_pk_bytes, kk_slhdsa_sk_bytes, kk_slhdsa_sig_bytes}
+
+-- The format version this code writes and the only one it reads.
+pilot KK_SIG_VERSION = 1
+-- Envelope header: magic (4), version, reserved 0, algorithm (2).
+pilot KK_SIG_HEAD = 8
+-- Envelope kinds, the magic as a big-endian 32-bit number.
+pilot KK_SIG_PK = 0x4B4B504B   -- "KKPK"
+pilot KK_SIG_SK = 0x4B4B534B   -- "KKSK"
+pilot KK_SIG_SG = 0x4B4B5347   -- "KKSG"
+
+-- Algorithm families (the high byte of an identifier).
+pilot KK_SIG_F_ED25519 = 1
+pilot KK_SIG_F_ECDSA = 2
+pilot KK_SIG_F_MLDSA = 3
+pilot KK_SIG_F_SLHDSA = 4
+
+-- The family of alg (KK_SIG_F_*), or 0 when alg is not a defined identifier.
+task kk_sig_family(alg: int) -> int {
+    if alg == 0x0101 { give back KK_SIG_F_ED25519 }
+    if alg == 0x0201 or alg == 0x0202 { give back KK_SIG_F_ECDSA }
+    if alg >= 0x0301 and alg <= 0x0303 { give back KK_SIG_F_MLDSA }
+    if alg >= 0x0401 and alg <= 0x040C { give back KK_SIG_F_SLHDSA }
+    give back 0
+}
+
+-- True when alg is a defined identifier.
+task kk_sig_alg_ok(alg: int) -> bool {
+    give back kk_sig_family(alg) != 0
+}
+
+-- True for the post-quantum algorithms (ML-DSA, SLH-DSA).
+task kk_sig_post_quantum(alg: int) -> bool {
+    pilot f = kk_sig_family(alg)
+    give back f == KK_SIG_F_MLDSA or f == KK_SIG_F_SLHDSA
+}
+
+-- ML-DSA level (44, 65, 87) of an ML-DSA identifier.
+task kk_sig_level(alg: int) -> int {
+    pilot levels: List<int> = [44, 65, 87]
+    give back levels[alg - 0x0301]
+}
+
+-- Curve size (256, 384) of an ECDSA identifier; it is also the hash size.
+task kk_sig_curve(alg: int) -> int {
+    if alg == 0x0201 { give back 256 }
+    give back 384
+}
+
+-- Raw sizes in bytes (without the 8-byte header), 0 for an unknown alg.
+task kk_sig_raw_pk_bytes(alg: int) -> int {
+    pilot f = kk_sig_family(alg)
+    if f == KK_SIG_F_ED25519 { give back 32 }
+    if f == KK_SIG_F_ECDSA { give back 1 + kk_sig_curve(alg) / 4 }
+    if f == KK_SIG_F_MLDSA { give back kk_mldsa_pk_bytes(kk_sig_level(alg)) }
+    if f == KK_SIG_F_SLHDSA { give back kk_slhdsa_pk_bytes(alg - 0x0400) }
+    give back 0
+}
+task kk_sig_raw_sk_bytes(alg: int) -> int {
+    pilot f = kk_sig_family(alg)
+    if f == KK_SIG_F_ED25519 { give back 32 }
+    if f == KK_SIG_F_ECDSA { give back kk_sig_curve(alg) / 8 }
+    if f == KK_SIG_F_MLDSA { give back kk_mldsa_sk_bytes(kk_sig_level(alg)) }
+    if f == KK_SIG_F_SLHDSA { give back kk_slhdsa_sk_bytes(alg - 0x0400) }
+    give back 0
+}
+task kk_sig_raw_sig_bytes(alg: int) -> int {
+    pilot f = kk_sig_family(alg)
+    if f == KK_SIG_F_ED25519 { give back 64 }
+    if f == KK_SIG_F_ECDSA { give back kk_sig_curve(alg) / 4 }
+    if f == KK_SIG_F_MLDSA { give back kk_mldsa_sig_bytes(kk_sig_level(alg)) }
+    if f == KK_SIG_F_SLHDSA { give back kk_slhdsa_sig_bytes(alg - 0x0400) }
+    give back 0
+}
+
+-- Envelope sizes (header included), 0 for an unknown alg.
+task kk_sig_pk_bytes(alg: int) -> int {
+    if not kk_sig_alg_ok(alg) { give back 0 }
+    give back KK_SIG_HEAD + kk_sig_raw_pk_bytes(alg)
+}
+task kk_sig_sk_bytes(alg: int) -> int {
+    if not kk_sig_alg_ok(alg) { give back 0 }
+    give back KK_SIG_HEAD + kk_sig_raw_sk_bytes(alg)
+}
+task kk_sig_sig_bytes(alg: int) -> int {
+    if not kk_sig_alg_ok(alg) { give back 0 }
+    give back KK_SIG_HEAD + kk_sig_raw_sig_bytes(alg)
+}
+
+-- The names, in the order of the identifiers within each family.
+task kk_sig_slh_names() -> List<word> {
+    give back ["SHA2-128s", "SHAKE-128s", "SHA2-128f", "SHAKE-128f", "SHA2-192s", "SHAKE-192s", "SHA2-192f", "SHAKE-192f", "SHA2-256s", "SHAKE-256s", "SHA2-256f", "SHAKE-256f"]
+}
+
+-- The algorithm's name ("Ed25519", "ECDSA-P256-SHA256", "ML-DSA-65",
+-- "SLH-DSA-SHAKE-128f", ...), "" for an unknown alg.
+task kk_sig_name(alg: int) -> word {
+    pilot f = kk_sig_family(alg)
+    if f == KK_SIG_F_ED25519 { give back "Ed25519" }
+    if alg == 0x0201 { give back "ECDSA-P256-SHA256" }
+    if alg == 0x0202 { give back "ECDSA-P384-SHA384" }
+    if f == KK_SIG_F_MLDSA {
+        pilot names: List<word> = ["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"]
+        give back names[alg - 0x0301]
+    }
+    if f == KK_SIG_F_SLHDSA {
+        pilot names = kk_sig_slh_names()
+        give back "SLH-DSA-" + names[alg - 0x0401]
+    }
+    give back ""
+}
+
+-- The identifier for a name as kk_sig_name spells it, 0 when unknown.
+task kk_sig_alg(name: word) -> int {
+    pilot ids: List<int> = [0x0101, 0x0201, 0x0202, 0x0301, 0x0302, 0x0303, 0x0401, 0x0402, 0x0403, 0x0404, 0x0405, 0x0406, 0x0407, 0x0408, 0x0409, 0x040A, 0x040B, 0x040C]
+    for each a in ids {
+        if kk_sig_name(a) == name { give back a }
+    }
+    give back 0
+}
+
+-- The algorithm's OID in dotted form, as X.509 names it (RFC 8410,
+-- RFC 5758, RFC 9881, RFC 9909); "" for an unknown alg. For ECDSA it is
+-- the signature algorithm (ecdsa-with-SHA256/384), not the key's.
+task kk_sig_oid(alg: int) -> word {
+    pilot f = kk_sig_family(alg)
+    if f == KK_SIG_F_ED25519 { give back "1.3.101.112" }
+    if alg == 0x0201 { give back "1.2.840.10045.4.3.2" }
+    if alg == 0x0202 { give back "1.2.840.10045.4.3.3" }
+    -- NIST sigAlgs arc: ML-DSA 17-19; SLH-DSA SHA2 128s 20, 128f 21,
+    -- 192s 22, 192f 23, 256s 24, 256f 25, SHAKE 26-31 in the same order.
+    if f == KK_SIG_F_MLDSA { give back "2.16.840.1.101.3.4.3." + (17 + alg - 0x0301).to_word() }
+    if f == KK_SIG_F_SLHDSA {
+        pilot arcs: List<int> = [20, 26, 21, 27, 22, 28, 23, 29, 24, 30, 25, 31]
+        give back "2.16.840.1.101.3.4.3." + arcs[alg - 0x0401].to_word()
+    }
+    give back ""
+}
+
+-- Bits by .. by + 7 of a non-negative x.
+task kk_lsr8(x: int, by: int) -> int {
+    give back (x >> by) & 0xFF
+}
+
+-- The header of an envelope of kind magic for alg, written to out.
+task kk_sig_write_head(out: ByteBuffer, magic: int, alg: int) -> void {
+    pilot mut o = out
+    o.write_byte(kk_lsr8(magic, 24))
+    o.write_byte(kk_lsr8(magic, 16))
+    o.write_byte(kk_lsr8(magic, 8))
+    o.write_byte(magic & 0xFF)
+    o.write_byte(KK_SIG_VERSION)
+    o.write_byte(0)
+    o.write_byte(kk_lsr8(alg, 8))
+    o.write_byte(alg & 0xFF)
+}
+
+-- The algorithm of an envelope of kind magic, or 0 when env isn't one:
+-- wrong magic, version, reserved byte, unknown algorithm or length.
+task kk_sig_parse(env: ByteBuffer, magic: int) -> int {
+    if env.status() != 0 or env.length() < KK_SIG_HEAD { give back 0 }
+    pilot m = (env.byte_at(0) << 24) | (env.byte_at(1) << 16) | (env.byte_at(2) << 8) | env.byte_at(3)
+    if m != magic or env.byte_at(4) != KK_SIG_VERSION or env.byte_at(5) != 0 { give back 0 }
+    pilot alg = (env.byte_at(6) << 8) | env.byte_at(7)
+    if not kk_sig_alg_ok(alg) { give back 0 }
+    pilot mut want = kk_sig_raw_sig_bytes(alg)
+    if magic == KK_SIG_PK { want = kk_sig_raw_pk_bytes(alg) }
+    if magic == KK_SIG_SK { want = kk_sig_raw_sk_bytes(alg) }
+    if env.length() != KK_SIG_HEAD + want { give back 0 }
+    give back alg
+}
+
+-- The algorithm of a public-key, secret-key or signature envelope, or 0
+-- when env is none of them (or malformed).
+task kk_sig_public_alg(env: ByteBuffer) -> int { give back kk_sig_parse(env, KK_SIG_PK) }
+task kk_sig_secret_alg(env: ByteBuffer) -> int { give back kk_sig_parse(env, KK_SIG_SK) }
+task kk_sig_signature_alg(env: ByteBuffer) -> int { give back kk_sig_parse(env, KK_SIG_SG) }
+
+-- The raw bytes after the header, as a new buffer sized to fit (the
+-- caller wipes it when it held a secret).
+task kk_sig_body(env: ByteBuffer) -> ByteBuffer {
+    pilot n = env.length() - KK_SIG_HEAD
+    pilot body = ByteBuffer::with_capacity(n)
+    pilot mut b = body
+    pilot mut i = 0
+    repeat while i < n {
+        b.write_byte(env.byte_at(KK_SIG_HEAD + i))
+        i += 1
+    }
+    give back body
+}
+
+-- Appends header and raw bytes to out.
+task kk_sig_wrap(magic: int, alg: int, raw: ByteBuffer, out: ByteBuffer) -> bool {
+    pilot mut o = out
+    o.reserve(o.length() + KK_SIG_HEAD + raw.length())
+    kk_sig_write_head(o, magic, alg)
+    pilot n = raw.length()
+    pilot mut i = 0
+    repeat while i < n {
+        o.write_byte(raw.byte_at(i))
+        i += 1
+    }
+    give back o.status() == 0
+}
+
+-- Wraps an existing raw public key of algorithm alg (Ed25519: 32 bytes;
+-- ECDSA: SEC1 uncompressed 04 X Y, validated; ML-DSA and SLH-DSA: the
+-- FIPS 204 / 205 encoding) into a public-key envelope appended to out.
+task kk_sig_wrap_public(alg: int, raw: ByteBuffer, out: ByteBuffer) -> bool {
+    if not kk_sig_alg_ok(alg) or raw.status() != 0 or out.status() != 0 { give back false }
+    if raw.length() != kk_sig_raw_pk_bytes(alg) or kk_same_buffer(out, raw) { give back false }
+    if kk_sig_family(alg) == KK_SIG_F_ECDSA {
+        if raw.byte_at(0) != 4 or not kk_ec_check_public(kk_sig_curve(alg), raw) { give back false }
+    }
+    give back kk_sig_wrap(KK_SIG_PK, alg, raw, out)
+}
+
+-- Wraps an existing raw secret key (Ed25519: the 32-byte seed; ECDSA:
+-- the big-endian scalar; ML-DSA and SLH-DSA: the FIPS 204 / 205 encoding)
+-- into a secret-key envelope appended to out. out must be empty or have
+-- room: a secret never makes it grow.
+task kk_sig_wrap_secret(alg: int, raw: ByteBuffer, out: ByteBuffer) -> bool {
+    if not kk_sig_alg_ok(alg) or raw.status() != 0 or out.status() != 0 { give back false }
+    if raw.length() != kk_sig_raw_sk_bytes(alg) or kk_same_buffer(out, raw) { give back false }
+    if not kk_room_for(out, KK_SIG_HEAD + raw.length()) { give back false }
+    give back kk_sig_wrap(KK_SIG_SK, alg, raw, out)
+}
+
+-- A fresh key pair for alg from OS randomness: a public-key envelope
+-- appended to pk_out and a secret-key envelope to sk_out.
+task kk_sig_keygen(alg: int, pk_out: ByteBuffer, sk_out: ByteBuffer) -> bool {
+    if not kk_sig_alg_ok(alg) or pk_out.status() != 0 or sk_out.status() != 0 { give back false }
+    if kk_same_buffer(pk_out, sk_out) { give back false }
+    if not kk_room_for(sk_out, kk_sig_sk_bytes(alg)) { give back false }
+    pilot f = kk_sig_family(alg)
+    pilot pk = ByteBuffer::with_capacity(kk_sig_raw_pk_bytes(alg))
+    pilot sk = ByteBuffer::with_capacity(kk_sig_raw_sk_bytes(alg))
+    pilot mut fine = false
+    if f == KK_SIG_F_ED25519 { fine = kk_ed25519_keypair(sk, pk) }
+    if f == KK_SIG_F_ECDSA { fine = kk_ec_keypair(kk_sig_curve(alg), sk, pk) }
+    if f == KK_SIG_F_MLDSA { fine = kk_mldsa_keygen(kk_sig_level(alg), pk, sk) }
+    if f == KK_SIG_F_SLHDSA { fine = kk_slhdsa_keygen(alg - 0x0400, pk, sk) }
+    fine = fine and pk.length() == kk_sig_raw_pk_bytes(alg) and sk.length() == kk_sig_raw_sk_bytes(alg)
+    if fine {
+        pilot mut so = sk_out
+        so.reserve(so.length() + KK_SIG_HEAD + sk.length())
+        fine = kk_sig_wrap(KK_SIG_PK, alg, pk, pk_out) and kk_sig_wrap(KK_SIG_SK, alg, sk, so)
+    }
+    kk_wipe_bytes(sk)
+    sk.release()
+    pk.release()
+    give back fine
+}
+
+-- M* (see the top of this file) for alg, context ctx and message msg.
+task kk_sig_message(alg: int, ctx: ByteBuffer, msg: ByteBuffer) -> ByteBuffer {
+    -- "kekkai/sig" in ASCII.
+    pilot tag: List<int> = [0x6B, 0x65, 0x6B, 0x6B, 0x61, 0x69, 0x2F, 0x73, 0x69, 0x67]
+    pilot m = ByteBuffer::with_capacity(tag.length() + 5 + ctx.length() + msg.length())
+    pilot mut o = m
+    for each t in tag { o.write_byte(t) }
+    o.write_byte(0)
+    o.write_byte(KK_SIG_VERSION)
+    o.write_byte(kk_lsr8(alg, 8))
+    o.write_byte(alg & 0xFF)
+    o.write_byte(ctx.length())
+    pilot mut i = 0
+    repeat while i < ctx.length() {
+        o.write_byte(ctx.byte_at(i))
+        i += 1
+    }
+    i = 0
+    pilot n = msg.length()
+    repeat while i < n {
+        o.write_byte(msg.byte_at(i))
+        i += 1
+    }
+    give back m
+}
+
+-- Signs msg under the secret-key envelope sk with context ctx (0-255
+-- bytes): a signature envelope appended to sig_out. Ed25519 and ECDSA
+-- are deterministic by design (RFC 8032, RFC 6979); ML-DSA and SLH-DSA
+-- sign hedged, with fresh OS randomness, unless deterministic is set.
+task kk_sig_sign_with(sk: ByteBuffer, ctx: ByteBuffer, msg: ByteBuffer, deterministic: bool, sig_out: ByteBuffer) -> bool {
+    pilot alg = kk_sig_secret_alg(sk)
+    if alg == 0 or ctx.status() != 0 or msg.status() != 0 or sig_out.status() != 0 { give back false }
+    if ctx.length() > 255 { give back false }
+    if kk_same_buffer(sig_out, sk) or kk_same_buffer(sig_out, ctx) or kk_same_buffer(sig_out, msg) { give back false }
+    pilot f = kk_sig_family(alg)
+    pilot raw = kk_sig_body(sk)
+    pilot m = kk_sig_message(alg, ctx, msg)
+    pilot none = ByteBuffer::with_capacity(1)
+    pilot sig = ByteBuffer::with_capacity(kk_sig_raw_sig_bytes(alg))
+    pilot mut fine = false
+    if f == KK_SIG_F_ED25519 { fine = kk_ed25519_sign(raw, m, sig) }
+    if f == KK_SIG_F_ECDSA { fine = kk_ecdsa_sign_raw(kk_sig_curve(alg), kk_sig_curve(alg), raw, m, sig) }
+    if f == KK_SIG_F_MLDSA {
+        if deterministic {
+            fine = kk_mldsa_sign_deterministic(kk_sig_level(alg), raw, m, none, sig)
+        } else {
+            fine = kk_mldsa_sign(kk_sig_level(alg), raw, m, none, sig)
+        }
+    }
+    if f == KK_SIG_F_SLHDSA {
+        if deterministic {
+            fine = kk_slhdsa_sign_deterministic(alg - 0x0400, raw, m, none, sig)
+        } else {
+            fine = kk_slhdsa_sign(alg - 0x0400, raw, m, none, sig)
+        }
+    }
+    kk_wipe_bytes(raw)
+    raw.release()
+    m.release()
+    none.release()
+    fine = fine and sig.length() == kk_sig_raw_sig_bytes(alg)
+    if fine { fine = kk_sig_wrap(KK_SIG_SG, alg, sig, sig_out) }
+    sig.release()
+    give back fine
+}
+
+task kk_sig_sign(sk: ByteBuffer, ctx: ByteBuffer, msg: ByteBuffer, sig_out: ByteBuffer) -> bool {
+    give back kk_sig_sign_with(sk, ctx, msg, false, sig_out)
+}
+
+task kk_sig_sign_deterministic(sk: ByteBuffer, ctx: ByteBuffer, msg: ByteBuffer, sig_out: ByteBuffer) -> bool {
+    give back kk_sig_sign_with(sk, ctx, msg, true, sig_out)
+}
+
+-- True only when sig is a well-formed signature envelope made by the
+-- key in the public-key envelope pk over msg with context ctx. The two
+-- envelopes must name the same algorithm; nothing is converted.
+task kk_sig_verify(pk: ByteBuffer, ctx: ByteBuffer, msg: ByteBuffer, sig: ByteBuffer) -> bool {
+    pilot alg = kk_sig_public_alg(pk)
+    if alg == 0 or kk_sig_signature_alg(sig) != alg { give back false }
+    if ctx.status() != 0 or msg.status() != 0 or ctx.length() > 255 { give back false }
+    pilot f = kk_sig_family(alg)
+    pilot key = kk_sig_body(pk)
+    pilot s = kk_sig_body(sig)
+    pilot m = kk_sig_message(alg, ctx, msg)
+    pilot none = ByteBuffer::with_capacity(1)
+    pilot mut fine = false
+    if f == KK_SIG_F_ED25519 { fine = kk_ed25519_verify(key, m, s) }
+    if f == KK_SIG_F_ECDSA { fine = kk_ecdsa_verify_raw(kk_sig_curve(alg), kk_sig_curve(alg), key, m, s) }
+    if f == KK_SIG_F_MLDSA { fine = kk_mldsa_verify(kk_sig_level(alg), key, m, none, s) }
+    if f == KK_SIG_F_SLHDSA { fine = kk_slhdsa_verify(alg - 0x0400, key, m, none, s) }
+    key.release()
+    s.release()
+    m.release()
+    none.release()
+    give back fine
+}
+
+-- kk_sig_verify, and the key must also be of algorithm alg: the caller's
+-- policy (say, post-quantum only) decides, not the envelope.
+task kk_sig_verify_as(alg: int, pk: ByteBuffer, ctx: ByteBuffer, msg: ByteBuffer, sig: ByteBuffer) -> bool {
+    if not kk_sig_alg_ok(alg) or kk_sig_public_alg(pk) != alg { give back false }
+    give back kk_sig_verify(pk, ctx, msg, sig)
+}

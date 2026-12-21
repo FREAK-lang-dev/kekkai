@@ -25,6 +25,14 @@ clang version and target, OS, CPU model and crypto-relevant CPU features
 environment. A different compiler revision, runtime API, flag or target
 needs a new run.
 
+C builds on Linux pass `--no-clang-debug` (recorded as `c_build_flags`).
+FREAK 0.16.1 gives clang a fixed 120 s per program, and debug info about
+doubles clang's time on the generated whole-formula code: the
+`sigfmt` test, which links every algorithm, needs about 66 s at C -O2
+and 72 s at -O3 without it, and more than 120 s with it, on a 4-vCPU
+container. Debug info doesn't change the machine code that the checks
+look at.
+
 ## Checks
 
 | Check | What it shows | Source |
@@ -46,6 +54,7 @@ needs a new run.
 | `test:rsa` | all 1119 Wycheproof RSASSA-PSS cases with SHA-256/384/512 (2048, 3072 and 4096 bits, salts of 0 to 64 bytes, MGF1 hashes; valid verify, invalid refused), a changed byte in every 64th valid signature refused, key-size and exponent refusals | `tests/rsa_test.fk` |
 | `test:mldsa` | all 615 NIST ACVP ML-DSA cases (75 keyGen; 360 sigGen through the pure, HashML-DSA with all twelve pre-hashes, internal and external-mu interfaces, deterministic and hedged; 180 sigVer, invalid refused), all 1138 Wycheproof ML-DSA cases (deterministic signatures equal byte for byte; bad contexts, private and public keys, lengths, hints and z refused), the Appendix B zetas recomputed, Decompose and LowBits against their definitions on every input below q for both gamma2, Montgomery and freeze bounds, round trips for every parameter set and interface, refusals | `tests/mldsa_test.fk` |
 | `test:slhdsa` | all 120 NIST ACVP SLH-DSA keyGen cases; 72 of the 624 sigGen cases stored (six per set: the first case of each interface, pure, HashSLH-DSA and internal, deterministic and hedged; the stored HashSLH-DSA cases use pre-hashes 2-12, SHA2-384 to SHAKE-256, SHA2-256 only in the round trips). By default 42 are signed: all six on each fast set, only the first on each of the six small sets, which keeps the O0 run under a minute; `KEKKAI_SLHDSA_ALL=1` signs all 72; 84 of the 504 sigVer cases (per set the first valid case and one each of a changed message, R, SIGFORS and SIGHT, a short and a long signature); round trips on the six fast sets (random keys; pure hedged and deterministic, HashSLH-DSA with SHA2-256; the small sets are covered by sigGen), refusals; `KEKKAI_SLHDSA_SIGGEN` / `KEKKAI_SLHDSA_SIGVER` run the full ACVP files instead | `tests/slhdsa_test.fk` |
+| `test:sigfmt` | the signature format (docs/signature-format.md): identifier table (names, OIDs, sizes from the standards), unknown identifiers refused; `vectors/sigfmt-kat.txt` (built by `qual/ref/sigfmt_kat.py` from the specification with pyca/cryptography, dilithium-py and slh-dsa, no Kekkai) verified and re-signed byte for byte (the small SLH-DSA sets only with `KEKKAI_SIGFMT_ALL=1`); fresh key pairs for all 18 algorithms; every known answer and fresh signature refused when malformed (magic, version, reserved byte, identifier, length, bare signature, changed bits, message and context) or relabelled to an algorithm of the same size | `tests/sigfmt_test.fk` |
 | `test:readme` | the README's ML-KEM and HMAC/HKDF examples compile and give the printed answers | `tests/readme_example.fk` |
 | `test:entropy` | the OS randomness path fills and refuses bad sizes | `tests/entropy_test.fk` |
 | `trap:*` (11) | overflow on `+ - *` and negation, division and remainder by zero, `INT_MIN / -1`, list index out of bounds (get, set, negative) and use of a released buffer each stop the program before it goes on | `qual/traps/*.fk` |

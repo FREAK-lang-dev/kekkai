@@ -197,6 +197,7 @@ def identity(args):
         "cpu": cpu_identity(),
         "runtime_config": {k: os.environ[k] for k in sorted(os.environ)
                            if k.startswith("FREAK_")},
+        "c_build_flags": c_build_flags("c"),
     }
 
 
@@ -214,9 +215,21 @@ def manifest_tests():
     return tests
 
 
+def c_build_flags(backend):
+    """Extra `freak build` flags. C builds on Linux go without debug info:
+    FREAK 0.16.1 gives clang a fixed 120 s, and -g doubles clang's time on
+    the generated whole-formula code (tests/sigfmt_test.fk, which links
+    every algorithm, takes about 66 s at C -O2 without it and more than
+    120 s with it on a 4-vCPU container). Debug info doesn't change the
+    machine code the checks look at; symbols stay for the shape check."""
+    if backend == "c" and sys.platform.startswith("linux"):
+        return ["--no-clang-debug"]
+    return []
+
+
 def build(args, source, output, backend, opt, cwd):
     cmd = [args.freak, "build", str(source), f"--{backend}", f"--opt={opt}",
-           f"--output={output}"]
+           f"--output={output}"] + c_build_flags(backend)
     env = dict(os.environ, FREAK_PLAIN="1")
     code, out, err, ms = run(cmd, cwd=cwd, env=env, timeout=BUILD_TIMEOUT_S)
     log = ANSI.sub("", out + err)

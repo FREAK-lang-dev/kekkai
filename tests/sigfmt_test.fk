@@ -1,0 +1,384 @@
+-- Algorithm identifiers and versioned signature formats (kekkai::sigfmt,
+-- docs/signature-format.md), Slice 5 exit gate (implementation plan §11):
+--   * The identifier table: names, OIDs and sizes written out here from
+--     the standards (RFC 8032, SEC 1, FIPS 204 Table 2, FIPS 205 Table 2).
+--   * vectors/sigfmt-kat.txt, built by qual/ref/sigfmt_kat.py from the
+--     specification with pyca/cryptography, dilithium-py and slh-dsa:
+--     Kekkai must verify every signature, make the same one where the
+--     algorithm is deterministic (the small SLH-DSA sets only with
+--     KEKKAI_SIGFMT_ALL=1: seconds each at -O0), and refuse it under a
+--     changed context, message, algorithm label or bit.
+--   * Fresh keys for every algorithm (sign / verify on all but the small
+--     SLH-DSA sets) and malformed envelopes: wrong magic, version,
+--     reserved byte, unknown identifier, wrong length, a raw signature,
+--     an envelope relabelled to another algorithm of the same size.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::core::{kk_hex, kk_unhex, kk_bytes_to_list, kk_list_to_bytes, kk_secret_buffer}
+use self::ed25519::{kk_ed25519_keypair, kk_ed25519_sign}
+use self::ecdh::{kk_ec_keypair}
+use self::sigfmt::{kk_sig_alg_ok, kk_sig_post_quantum, kk_sig_name, kk_sig_alg, kk_sig_oid, kk_sig_pk_bytes, kk_sig_sk_bytes, kk_sig_sig_bytes, kk_sig_public_alg, kk_sig_secret_alg, kk_sig_signature_alg, kk_sig_wrap_public, kk_sig_wrap_secret, kk_sig_keygen, kk_sig_sign, kk_sig_sign_deterministic, kk_sig_verify, kk_sig_verify_as}
+
+task unhex_buf(h: word) -> ByteBuffer {
+    if h == "-" { give back ByteBuffer::with_capacity(1) }
+    pilot b = ByteBuffer::with_capacity(h.byte_length() / 2 + 1)
+    test_assert("vector hex", kk_unhex(h, b))
+    give back b
+}
+
+task bytes_of(n: int, seed: int) -> ByteBuffer {
+    pilot b = ByteBuffer::with_capacity(n + 1)
+    pilot mut i = 0
+    repeat while i < n {
+        b.write_byte((i * 31 + seed * 7 + 5) & 255)
+        i += 1
+    }
+    give back b
+}
+
+-- A buffer whose status is not 0 (an out-of-range seek sets it).
+task broken() -> ByteBuffer {
+    pilot mut b = ByteBuffer::with_capacity(4)
+    b.write_byte(1)
+    b.seek(9)
+    give back b
+}
+
+-- A copy of buf with byte at ^= bits.
+task changed(buf: ByteBuffer, at: int, bits: int) -> ByteBuffer {
+    pilot xs = kk_bytes_to_list(buf)
+    xs[at] = xs[at] ^ bits
+    pilot out = ByteBuffer::with_capacity(xs.length() + 1)
+    kk_list_to_bytes(xs, 0, xs.length(), out)
+    give back out
+}
+
+-- A copy of buf from byte `from`, count bytes long.
+task part(buf: ByteBuffer, from: int, count: int) -> ByteBuffer {
+    pilot xs = kk_bytes_to_list(buf)
+    pilot out = ByteBuffer::with_capacity(count + 1)
+    kk_list_to_bytes(xs, from, count, out)
+    give back out
+}
+
+-- A copy of buf with the algorithm bytes (6-7) set to alg.
+task relabel(buf: ByteBuffer, alg: int) -> ByteBuffer {
+    pilot xs = kk_bytes_to_list(buf)
+    xs[6] = (alg >> 8) & 255
+    xs[7] = alg & 255
+    pilot out = ByteBuffer::with_capacity(xs.length() + 1)
+    kk_list_to_bytes(xs, 0, xs.length(), out)
+    give back out
+}
+
+task all_algs() -> List<int> {
+    give back [0x0101, 0x0201, 0x0202, 0x0301, 0x0302, 0x0303, 0x0401, 0x0402, 0x0403, 0x0404, 0x0405, 0x0406, 0x0407, 0x0408, 0x0409, 0x040A, 0x040B, 0x040C]
+}
+
+-- The small ("s") SLH-DSA sets: 0x0401, 0x0402, 0x0405, 0x0406, 0x0409, 0x040A.
+task slow(alg: int) -> bool {
+    pilot ps = alg - 0x0400
+    give back alg > 0x0400 and (ps == 1 or ps == 2 or ps == 5 or ps == 6 or ps == 9 or ps == 10)
+}
+
+-- Identifiers, names, OIDs and sizes, from the standards.
+task table_checks() -> void {
+    pilot algs = all_algs()
+    pilot names: List<word> = ["Ed25519", "ECDSA-P256-SHA256", "ECDSA-P384-SHA384", "ML-DSA-44", "ML-DSA-65", "ML-DSA-87", "SLH-DSA-SHA2-128s", "SLH-DSA-SHAKE-128s", "SLH-DSA-SHA2-128f", "SLH-DSA-SHAKE-128f", "SLH-DSA-SHA2-192s", "SLH-DSA-SHAKE-192s", "SLH-DSA-SHA2-192f", "SLH-DSA-SHAKE-192f", "SLH-DSA-SHA2-256s", "SLH-DSA-SHAKE-256s", "SLH-DSA-SHA2-256f", "SLH-DSA-SHAKE-256f"]
+    -- RFC 8410 §3; RFC 5758 §3.2; NIST CSOR sigAlgs (RFC 9881, RFC 9909).
+    pilot oids: List<word> = ["1.3.101.112", "1.2.840.10045.4.3.2", "1.2.840.10045.4.3.3", "2.16.840.1.101.3.4.3.17", "2.16.840.1.101.3.4.3.18", "2.16.840.1.101.3.4.3.19", "2.16.840.1.101.3.4.3.20", "2.16.840.1.101.3.4.3.26", "2.16.840.1.101.3.4.3.21", "2.16.840.1.101.3.4.3.27", "2.16.840.1.101.3.4.3.22", "2.16.840.1.101.3.4.3.28", "2.16.840.1.101.3.4.3.23", "2.16.840.1.101.3.4.3.29", "2.16.840.1.101.3.4.3.24", "2.16.840.1.101.3.4.3.30", "2.16.840.1.101.3.4.3.25", "2.16.840.1.101.3.4.3.31"]
+    -- Raw sizes: RFC 8032 §5.1.5-6; SEC 1 §2.3.3 uncompressed, r || s;
+    -- FIPS 204 Table 2; FIPS 205 Table 2 (pk 2n, sk 4n).
+    pilot pks: List<int> = [32, 65, 97, 1312, 1952, 2592, 32, 32, 32, 32, 48, 48, 48, 48, 64, 64, 64, 64]
+    pilot sks: List<int> = [32, 32, 48, 2560, 4032, 4896, 64, 64, 64, 64, 96, 96, 96, 96, 128, 128, 128, 128]
+    pilot sigs: List<int> = [64, 64, 96, 2420, 3309, 4627, 7856, 7856, 17088, 17088, 16224, 16224, 35664, 35664, 29792, 29792, 49856, 49856]
+    pilot mut i = 0
+    repeat while i < algs.length() {
+        pilot a = algs[i]
+        test_assert("alg ok " + names[i], kk_sig_alg_ok(a))
+        test_assert_word("name", names[i], kk_sig_name(a))
+        test_assert_int("by name " + names[i], a, kk_sig_alg(names[i]))
+        test_assert_word("oid " + names[i], oids[i], kk_sig_oid(a))
+        test_assert_int("pk bytes " + names[i], 8 + pks[i], kk_sig_pk_bytes(a))
+        test_assert_int("sk bytes " + names[i], 8 + sks[i], kk_sig_sk_bytes(a))
+        test_assert_int("sig bytes " + names[i], 8 + sigs[i], kk_sig_sig_bytes(a))
+        test_assert("post-quantum " + names[i], kk_sig_post_quantum(a) == (i >= 3))
+        i += 1
+    }
+    pilot unknown: List<int> = [0, 1, 0x0100, 0x0102, 0x0200, 0x0203, 0x0300, 0x0304, 0x0400, 0x040D, 0x0501, 0xFFFF, 0 - 1, 0x10101]
+    for each u in unknown {
+        test_assert("unknown alg " + u.to_word(), not kk_sig_alg_ok(u))
+        test_assert_word("unknown name", "", kk_sig_name(u))
+        test_assert_word("unknown oid", "", kk_sig_oid(u))
+        test_assert_int("unknown pk bytes", 0, kk_sig_pk_bytes(u))
+        test_assert_int("unknown sig bytes", 0, kk_sig_sig_bytes(u))
+        test_assert("unknown not pq", not kk_sig_post_quantum(u))
+    }
+    test_assert_int("unknown name", 0, kk_sig_alg("ed25519"))
+    test_assert_int("empty name", 0, kk_sig_alg(""))
+}
+
+-- Malformed versions of the valid triple (pk, sig) over (ctx, msg): every
+-- one must be refused, and the valid one accepted.
+task malformed_checks(label: word, alg: int, pk: ByteBuffer, ctx: ByteBuffer, msg: ByteBuffer, sig: ByteBuffer) -> void {
+    test_assert(label + " valid", kk_sig_verify(pk, ctx, msg, sig))
+    test_assert(label + " verify_as", kk_sig_verify_as(alg, pk, ctx, msg, sig))
+    pilot mut other = 0x0101
+    if alg == 0x0101 { other = 0x0301 }
+    test_assert(label + " verify_as other alg", not kk_sig_verify_as(other, pk, ctx, msg, sig))
+    test_assert(label + " verify_as unknown", not kk_sig_verify_as(0x0102, pk, ctx, msg, sig))
+    -- Header: magic, version, reserved byte, algorithm.
+    test_assert(label + " sig magic", not kk_sig_verify(pk, ctx, msg, changed(sig, 2, 0x10)))
+    test_assert(label + " pk magic", not kk_sig_verify(changed(pk, 0, 1), ctx, msg, sig))
+    test_assert(label + " pk as sig", not kk_sig_verify(pk, ctx, msg, pk))
+    test_assert(label + " sig as pk", not kk_sig_verify(sig, ctx, msg, sig))
+    test_assert(label + " version 0", not kk_sig_verify(pk, ctx, msg, changed(sig, 4, 1)))
+    test_assert(label + " version 2", not kk_sig_verify(pk, ctx, msg, changed(sig, 4, 3)))
+    test_assert(label + " version 255", not kk_sig_verify(pk, ctx, msg, changed(sig, 4, 0xFE)))
+    test_assert(label + " pk version", not kk_sig_verify(changed(pk, 4, 3), ctx, msg, sig))
+    test_assert(label + " reserved", not kk_sig_verify(pk, ctx, msg, changed(sig, 5, 1)))
+    test_assert(label + " pk reserved", not kk_sig_verify(changed(pk, 5, 0x80), ctx, msg, sig))
+    test_assert(label + " unknown alg", not kk_sig_verify(pk, ctx, msg, relabel(sig, 0x0102)))
+    test_assert(label + " alg high byte", not kk_sig_verify(pk, ctx, msg, changed(sig, 6, 0x80)))
+    -- Lengths.
+    test_assert(label + " short", not kk_sig_verify(pk, ctx, msg, part(sig, 0, sig.length() - 1)))
+    test_assert(label + " header only", not kk_sig_verify(pk, ctx, msg, part(sig, 0, 8)))
+    test_assert(label + " empty", not kk_sig_verify(pk, ctx, msg, ByteBuffer::with_capacity(1)))
+    pilot longer = part(sig, 0, sig.length())
+    longer.write_byte(0)
+    test_assert(label + " long", not kk_sig_verify(pk, ctx, msg, longer))
+    test_assert(label + " short pk", not kk_sig_verify(part(pk, 0, pk.length() - 1), ctx, msg, sig))
+    -- The bare signature, without its envelope.
+    test_assert(label + " raw sig", not kk_sig_verify(pk, ctx, msg, part(sig, 8, sig.length() - 8)))
+    -- Content: a bit of the signature, message and context.
+    test_assert(label + " sig bit", not kk_sig_verify(pk, ctx, msg, changed(sig, sig.length() - 1, 0x40)))
+    test_assert(label + " sig first bit", not kk_sig_verify(pk, ctx, msg, changed(sig, 8, 1)))
+    pilot extra = part(msg, 0, msg.length())
+    extra.write_byte(0)
+    test_assert(label + " longer msg", not kk_sig_verify(pk, ctx, extra, sig))
+    if msg.length() > 0 { test_assert(label + " msg bit", not kk_sig_verify(pk, ctx, changed(msg, 0, 1), sig)) }
+    if ctx.length() > 0 {
+        test_assert(label + " ctx bit", not kk_sig_verify(pk, changed(ctx, ctx.length() - 1, 2), msg, sig))
+        test_assert(label + " no ctx", not kk_sig_verify(pk, ByteBuffer::with_capacity(1), msg, sig))
+    } else {
+        test_assert(label + " some ctx", not kk_sig_verify(pk, bytes_of(1, 0), msg, sig))
+    }
+    test_assert(label + " ctx 256", not kk_sig_verify(pk, bytes_of(256, 1), msg, sig))
+    test_assert(label + " broken ctx", not kk_sig_verify(pk, broken(), msg, sig))
+    test_assert(label + " broken msg", not kk_sig_verify(pk, ctx, broken(), sig))
+    test_assert(label + " broken sig", not kk_sig_verify(pk, ctx, msg, broken()))
+    test_assert(label + " broken pk", not kk_sig_verify(broken(), ctx, msg, sig))
+}
+
+-- vectors/sigfmt-kat.txt: name alg pk sk ctx msg sig
+task kat_checks(every: bool) -> int {
+    pilot text = fs::read("vectors/sigfmt-kat.txt")
+    test_assert("kat file read", text.byte_length() > 0)
+    pilot mut n = 0
+    for each line in text.split("\n") {
+        if line == "" { continue }
+        pilot f = line.split(" ")
+        test_assert_int("kat fields", 7, f.length())
+        pilot name = f[0]
+        pilot alg = kk_sig_alg(name)
+        test_assert("kat alg " + name, alg != 0)
+        test_assert_word("kat alg hex " + name, f[1], hex4(alg))
+        pilot pk = unhex_buf(f[2])
+        pilot sk = unhex_buf(f[3])
+        pilot ctx = unhex_buf(f[4])
+        pilot msg = unhex_buf(f[5])
+        pilot sig = unhex_buf(f[6])
+        test_assert_int("kat pk alg " + name, alg, kk_sig_public_alg(pk))
+        test_assert_int("kat sk alg " + name, alg, kk_sig_secret_alg(sk))
+        test_assert_int("kat sig alg " + name, alg, kk_sig_signature_alg(sig))
+        test_assert_int("kat pk is no sig " + name, 0, kk_sig_signature_alg(pk))
+        test_assert_int("kat sig is no sk " + name, 0, kk_sig_secret_alg(sig))
+        malformed_checks("kat " + name, alg, pk, ctx, msg, sig)
+        -- Deterministic signatures must come out the same.
+        if every or not slow(alg) {
+            pilot mine = ByteBuffer::new()
+            test_assert("kat sign " + name, kk_sig_sign_deterministic(sk, ctx, msg, mine))
+            test_assert_word("kat signature " + name, f[6], kk_hex(mine))
+        }
+        n += 1
+    }
+    give back n
+}
+
+-- alg as four lowercase hex digits.
+task hex4(alg: int) -> word {
+    pilot digits: List<word> = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    give back digits[(alg >> 12) & 15] + digits[(alg >> 8) & 15] + digits[(alg >> 4) & 15] + digits[alg & 15]
+}
+
+-- Relabelling: same-size algorithms must not verify each other's
+-- signatures, even with both envelopes relabelled consistently.
+task relabel_checks() -> void {
+    -- Ed25519 and ECDSA P-256 signatures are both 64 bytes.
+    pilot pk = ByteBuffer::new()
+    pilot sk = kk_secret_buffer(kk_sig_sk_bytes(0x0101))
+    test_assert("ed keygen", kk_sig_keygen(0x0101, pk, sk))
+    pilot msg = bytes_of(40, 3)
+    pilot ctx = bytes_of(5, 4)
+    pilot sig = ByteBuffer::new()
+    test_assert("ed sign", kk_sig_sign(sk, ctx, msg, sig))
+    test_assert("ed sig as P-256", not kk_sig_verify(pk, ctx, msg, relabel(sig, 0x0201)))
+    test_assert_int("ed pk as P-256 key", 0, kk_sig_public_alg(relabel(pk, 0x0201)))
+    -- SLH-DSA SHA2-128f and SHAKE-128f have the same sizes: relabelling
+    -- key and signature together parses, and must still be refused.
+    pilot spk = ByteBuffer::new()
+    pilot ssk = kk_secret_buffer(kk_sig_sk_bytes(0x0403))
+    test_assert("slh keygen", kk_sig_keygen(0x0403, spk, ssk))
+    pilot ssig = ByteBuffer::new()
+    test_assert("slh sign", kk_sig_sign(ssk, ctx, msg, ssig))
+    test_assert("slh valid", kk_sig_verify(spk, ctx, msg, ssig))
+    pilot rpk = relabel(spk, 0x0404)
+    pilot rsig = relabel(ssig, 0x0404)
+    test_assert_int("relabelled pk parses", 0x0404, kk_sig_public_alg(rpk))
+    test_assert("SHA2 signature as SHAKE", not kk_sig_verify(rpk, ctx, msg, rsig))
+    test_assert("key relabelled only", not kk_sig_verify(rpk, ctx, msg, ssig))
+    -- A raw Ed25519 signature over msg itself (not over M*), wrapped in a
+    -- signature envelope, is not a signature in this format.
+    pilot seed = kk_secret_buffer(32)
+    pilot raw_pk = ByteBuffer::new()
+    test_assert("raw ed keypair", kk_ed25519_keypair(seed, raw_pk))
+    pilot wpk = ByteBuffer::new()
+    test_assert("wrap ed pk", kk_sig_wrap_public(0x0101, raw_pk, wpk))
+    pilot raw_sig = ByteBuffer::new()
+    test_assert("raw ed sign", kk_ed25519_sign(seed, msg, raw_sig))
+    pilot fake = ByteBuffer::new()
+    -- "KKSG" 1 0 01 01, then the raw signature.
+    pilot head: List<int> = [0x4B, 0x4B, 0x53, 0x47, 1, 0, 1, 1]
+    kk_list_to_bytes(head, 0, 8, fake)
+    kk_list_to_bytes(kk_bytes_to_list(raw_sig), 0, 64, fake)
+    test_assert_int("fake parses", 0x0101, kk_sig_signature_alg(fake))
+    test_assert("raw signature in an envelope", not kk_sig_verify(wpk, ByteBuffer::with_capacity(1), msg, fake))
+    -- The same key, wrapped, signs in the format.
+    pilot wsk = kk_secret_buffer(40)
+    test_assert("wrap ed sk", kk_sig_wrap_secret(0x0101, seed, wsk))
+    pilot good = ByteBuffer::new()
+    test_assert("wrapped sign", kk_sig_sign(wsk, ByteBuffer::with_capacity(1), msg, good))
+    test_assert("wrapped verify", kk_sig_verify(wpk, ByteBuffer::with_capacity(1), msg, good))
+}
+
+-- Fresh keys: keygen for every algorithm, sign and verify for all but
+-- the small SLH-DSA sets (unless every), malformed checks on each.
+task fresh_checks(every: bool) -> int {
+    pilot mut n = 0
+    for each a in all_algs() {
+        pilot name = kk_sig_name(a)
+        pilot pk = ByteBuffer::new()
+        pilot sk = kk_secret_buffer(kk_sig_sk_bytes(a))
+        test_assert("keygen " + name, kk_sig_keygen(a, pk, sk))
+        test_assert_int("pk length " + name, kk_sig_pk_bytes(a), pk.length())
+        test_assert_int("sk length " + name, kk_sig_sk_bytes(a), sk.length())
+        test_assert_int("sk capacity " + name, kk_sig_sk_bytes(a), sk.capacity())
+        test_assert_int("pk alg " + name, a, kk_sig_public_alg(pk))
+        test_assert_int("sk alg " + name, a, kk_sig_secret_alg(sk))
+        if every or not slow(a) {
+            pilot msg = bytes_of(n * 13, n)
+            pilot ctx = bytes_of(n % 4, n + 1)
+            pilot sig = ByteBuffer::new()
+            test_assert("sign " + name, kk_sig_sign(sk, ctx, msg, sig))
+            test_assert_int("sig length " + name, kk_sig_sig_bytes(a), sig.length())
+            malformed_checks(name, a, pk, ctx, msg, sig)
+            -- A secret key is not a public key, and keys don't cross.
+            test_assert("sk as pk " + name, not kk_sig_verify(sk, ctx, msg, sig))
+            n += 1
+        }
+    }
+    give back n
+}
+
+task refusal_checks() -> void {
+    pilot pk = ByteBuffer::new()
+    pilot sk = kk_secret_buffer(40)
+    test_assert("keygen", kk_sig_keygen(0x0101, pk, sk))
+    pilot msg = bytes_of(10, 1)
+    pilot empty = ByteBuffer::with_capacity(1)
+    pilot out = ByteBuffer::new()
+    -- Unknown algorithms.
+    test_assert("keygen unknown", not kk_sig_keygen(0x0102, ByteBuffer::new(), ByteBuffer::new()))
+    test_assert("keygen 0", not kk_sig_keygen(0, ByteBuffer::new(), ByteBuffer::new()))
+    -- Contexts: 255 bytes is the limit.
+    test_assert("ctx 255", kk_sig_sign(sk, bytes_of(255, 1), msg, out))
+    test_assert("ctx 255 verify", kk_sig_verify(pk, bytes_of(255, 1), msg, out))
+    pilot out2 = ByteBuffer::new()
+    test_assert("ctx 256", not kk_sig_sign(sk, bytes_of(256, 1), msg, out2))
+    -- Bad secret-key envelopes.
+    test_assert("pk as sk", not kk_sig_sign(pk, empty, msg, out2))
+    test_assert("sk version", not kk_sig_sign(changed(sk, 4, 3), empty, msg, out2))
+    test_assert("sk reserved", not kk_sig_sign(changed(sk, 5, 1), empty, msg, out2))
+    test_assert("sk short", not kk_sig_sign(part(sk, 0, sk.length() - 1), empty, msg, out2))
+    test_assert("sk unknown alg", not kk_sig_sign(relabel(sk, 0x0102), empty, msg, out2))
+    -- An Ed25519 seed relabelled as a P-256 scalar has the right length,
+    -- so it signs as P-256 (labels are not a seal on secret-key files);
+    -- the signature says P-256 and the Ed25519 key refuses it.
+    pilot as_p256 = ByteBuffer::new()
+    test_assert("sk relabelled P-256 signs", kk_sig_sign(relabel(sk, 0x0201), empty, msg, as_p256))
+    test_assert_int("its signature says P-256", 0x0201, kk_sig_signature_alg(as_p256))
+    test_assert("Ed25519 key refuses it", not kk_sig_verify(pk, empty, msg, as_p256))
+    test_assert("nor as Ed25519", not kk_sig_verify(pk, empty, msg, relabel(as_p256, 0x0101)))
+    -- Broken buffers and aliasing.
+    test_assert("broken sk", not kk_sig_sign(broken(), empty, msg, out2))
+    test_assert("broken ctx", not kk_sig_sign(sk, broken(), msg, out2))
+    test_assert("broken msg", not kk_sig_sign(sk, empty, broken(), out2))
+    test_assert("broken out", not kk_sig_sign(sk, empty, msg, broken()))
+    test_assert("sig into sk", not kk_sig_sign(sk, empty, msg, sk))
+    test_assert("sig into msg", not kk_sig_sign(sk, empty, msg, msg))
+    test_assert("sig into ctx", not kk_sig_sign(sk, msg, empty, msg))
+    test_assert_int("refused signs write nothing", 0, out2.length())
+    -- keygen outputs: aliasing, a secret output that would have to grow.
+    pilot k1 = ByteBuffer::new()
+    test_assert("pk = sk", not kk_sig_keygen(0x0101, k1, k1))
+    pilot full = ByteBuffer::with_capacity(40)
+    full.write_byte(7)
+    test_assert("sk out would grow", not kk_sig_keygen(0x0101, ByteBuffer::new(), full))
+    test_assert_int("refused keygens write nothing", 0, k1.length() + full.length() - 1)
+    pilot roomy = ByteBuffer::with_capacity(41)
+    roomy.write_byte(7)
+    pilot k2 = ByteBuffer::new()
+    test_assert("sk out with room", kk_sig_keygen(0x0101, k2, roomy))
+    test_assert_int("sk appended", 41, roomy.length())
+    -- wrap_public: sizes, ECDSA point checks (uncompressed only, on the curve).
+    pilot priv = kk_secret_buffer(32)
+    pilot raw = ByteBuffer::new()
+    test_assert("ec keypair", kk_ec_keypair(256, priv, raw))
+    pilot w = ByteBuffer::new()
+    test_assert("wrap P-256", kk_sig_wrap_public(0x0201, raw, w))
+    test_assert_int("wrapped P-256", 0x0201, kk_sig_public_alg(w))
+    pilot w2 = ByteBuffer::new()
+    test_assert("P-256 key as P-384", not kk_sig_wrap_public(0x0202, raw, w2))
+    test_assert("P-256 off the curve", not kk_sig_wrap_public(0x0201, changed(raw, 64, 1), w2))
+    -- The same point compressed (02/03 X) is not taken.
+    pilot xs = kk_bytes_to_list(raw)
+    pilot comp = ByteBuffer::new()
+    comp.write_byte(2 + (xs[64] & 1))
+    kk_list_to_bytes(xs, 1, 32, comp)
+    test_assert("compressed", not kk_sig_wrap_public(0x0201, comp, w2))
+    pilot padded = ByteBuffer::new()
+    comp.seek(0)
+    kk_list_to_bytes(kk_bytes_to_list(comp), 0, 33, padded)
+    kk_list_to_bytes(kk_zeros_list(32), 0, 32, padded)
+    test_assert("compressed, padded to 65", not kk_sig_wrap_public(0x0201, padded, w2))
+    test_assert("wrap unknown", not kk_sig_wrap_public(0x0102, raw, w2))
+    test_assert("wrap short", not kk_sig_wrap_public(0x0101, bytes_of(31, 1), w2))
+    test_assert("wrap into itself", not kk_sig_wrap_public(0x0201, raw, raw))
+    test_assert("wrap secret short", not kk_sig_wrap_secret(0x0101, bytes_of(31, 1), w2))
+    test_assert_int("refused wraps write nothing", 0, w2.length())
+}
+
+task kk_zeros_list(n: int) -> List<int> {
+    give back List::filled(0, n)
+}
+
+task main() {
+    pilot every = process::env("KEKKAI_SIGFMT_ALL") == "1"
+    table_checks()
+    refusal_checks()
+    relabel_checks()
+    pilot nk = kat_checks(every)
+    test_assert_int("kat lines", 18, nk)
+    pilot nf = fresh_checks(every)
+    if not every { test_assert_int("fresh sign checks", 12, nf) }
+    say "kekkai sigfmt: ok (" + nk.to_word() + " known answers, " + nf.to_word() + " fresh key pairs signed)"
+}
