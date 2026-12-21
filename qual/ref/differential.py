@@ -66,10 +66,25 @@ rsa      RSA-PSS: a few 2048/3072/4096-bit keys from pyca/cryptography,
          pyca/cryptography, verified by PyCryptodome; Kekkai verifies, and
          refuses a one-bit change of signature or message that both
          references refuse (tests/rsa_test.fk, KEKKAI_RSA_FILE).
+mldsa    ML-DSA-44/65/87 against pyca/cryptography (OpenSSL) and
+         dilithium-py (pure Python, written from FIPS 204). Per case: the
+         key pair from a random seed (both must give the same public key);
+         a deterministic pure signature by dilithium-py over a random
+         message and context, which pyca must verify; a hedged signature by
+         pyca (OS randomness), which dilithium-py must verify, plus a
+         one-bit change both must refuse; a deterministic HashML-DSA
+         signature (SHA-256, SHA-512 or SHAKE128, the pre-hashes
+         dilithium-py has) checked by pyca's verify_mu on mu built here
+         from FIPS 204 §5.4; and an external-mu signature by dilithium-py
+         that pyca verifies. Kekkai derives the same keys, makes the same
+         deterministic signatures byte for byte and gives the same verdicts
+         (tests/mldsa_test.fk, KEKKAI_MLDSA_FILE). pyca's hedged signatures
+         can't be rebuilt from the seed; failing rows are kept.
 
 The seed is printed and recorded so a run can be replayed. rsa draws its
-keys and PSS salts from the OS, so the seed can't rebuild them: a failing
-rsa run (Kekkai or a reference disagreement) keeps its exact rows in
+keys and PSS salts from the OS, and mldsa its hedged signatures, so the
+seed can't rebuild those: a failing rsa or mldsa run (Kekkai or a
+reference disagreement) keeps its exact data in
 qual/out/differential-failures/ instead, and so does every failing
 Kekkai run of x25519, ed25519, ecdh and ecdsa (the modes that hand rows
 to a test program). The other modes rebuild from the seed:
@@ -86,6 +101,7 @@ to a test program). The other modes rebuild from the seed:
     python3 -I qual/ref/differential.py ecdh --freak /path/to/freak --cases 400
     python3 -I qual/ref/differential.py ecdsa --freak /path/to/freak --cases 400
     python3 -I qual/ref/differential.py rsa --freak /path/to/freak --cases 200
+    python3 -I qual/ref/differential.py mldsa --freak /path/to/freak --cases 120
 """
 import argparse
 import hashlib
@@ -812,6 +828,116 @@ def rsa(args):
     return run_kekkai(args, "tests/rsa_test.fk", "KEKKAI_RSA_FILE", rows, "rsa", report)
 
 
+MLDSA_PH_NAMES = {1: ("SHA256", hashlib.sha256, 32), 3: ("SHA512", hashlib.sha512, 64),
+                  11: ("SHAKE128", None, 32)}
+
+
+def mldsa(args):
+    try:
+        from cryptography.hazmat.primitives.asymmetric import mldsa as pyml
+        from cryptography.exceptions import InvalidSignature
+        from dilithium_py.ml_dsa import ML_DSA_44, ML_DSA_65, ML_DSA_87
+        from dilithium_py.ml_dsa import HASH_ML_DSA_44_WITH_SHA512 as H44
+        from dilithium_py.ml_dsa import HASH_ML_DSA_65_WITH_SHA512 as H65
+        from dilithium_py.ml_dsa import HASH_ML_DSA_87_WITH_SHA512 as H87
+    except ImportError:
+        sys.exit("not testable: pyca/cryptography (with ML-DSA) and dilithium-py are needed")
+    seed = args.seed if args.seed is not None else random.SystemRandom().randrange(2**32)
+    rng = random.Random(seed)
+    dil = {44: ML_DSA_44, 65: ML_DSA_65, 87: ML_DSA_87}
+    hash_dil = {44: H44, 65: H65, 87: H87}
+    pyk = {44: pyml.MLDSA44PrivateKey, 65: pyml.MLDSA65PrivateKey, 87: pyml.MLDSA87PrivateKey}
+    f = lambda b: b.hex() or "-"
+    zeros = "00" * 32
+
+    def rb(n):
+        return bytes(rng.getrandbits(8) for _ in range(n))
+
+    def pyca_verifies(pub, sig, msg=None, ctx=b"", mu=None):
+        try:
+            if mu is not None:
+                pub.verify_mu(sig, mu)
+            else:
+                pub.verify(sig, msg, ctx or None)
+            return True
+        except InvalidSignature:
+            return False
+
+    rows, bad = [], []
+    for _ in range(args.cases):
+        level = rng.choice((44, 65, 87))
+        d = dil[level]
+        xi = rb(32)
+        pk, sk = d.key_derive(xi)
+        key = pyk[level].from_seed_bytes(xi)
+        pub = key.public_key()
+        problems = []
+        if pub.public_bytes_raw() != pk:
+            problems.append("public keys differ")
+        msg = rb(rng.choice((0, 1, 63, 64, 65, rng.randint(0, 300))))
+        ctx = rb(rng.choice((0, 0, 1, 32, 255, rng.randint(0, 64))))
+        # Deterministic pure signature (dilithium-py), verified by pyca.
+        det = d.sign(sk, msg, ctx, deterministic=True)
+        if not pyca_verifies(pub, det, msg, ctx):
+            problems.append("pyca refuses dilithium-py's deterministic signature")
+        # Hedged signature (pyca), verified by dilithium-py; a one-bit change refused by both.
+        hedged = key.sign(msg, ctx or None)
+        if not d.verify(pk, msg, hedged, ctx):
+            problems.append("dilithium-py refuses pyca's signature")
+        flip = rng.randrange(8 * (len(hedged) + len(msg)))
+        bad_sig, bad_msg = bytearray(hedged), bytearray(msg)
+        if flip < 8 * len(hedged):
+            bad_sig[flip >> 3] ^= 1 << (flip & 7)
+        else:
+            flip -= 8 * len(hedged)
+            bad_msg[flip >> 3] ^= 1 << (flip & 7)
+        bad_sig, bad_msg = bytes(bad_sig), bytes(bad_msg)
+        if d.verify(pk, bad_msg, bad_sig, ctx) or pyca_verifies(pub, bad_sig, bad_msg, ctx):
+            problems.append("a reference accepts a changed signature")
+        # HashML-DSA: dilithium-py signs; pyca checks it on mu built from §5.4.
+        ph = rng.choice(sorted(MLDSA_PH_NAMES))
+        name, fn, size = MLDSA_PH_NAMES[ph]
+        hsig = hash_dil[level]._sign_with_pre_hash(sk, msg, name, ctx, True)
+        digest = hashlib.shake_128(msg).digest(32) if fn is None else fn(msg).digest()
+        oid = bytes([6, 9, 96, 134, 72, 1, 101, 3, 4, 2, ph])
+        tr = hashlib.shake_256(pk).digest(64)
+        hmu = hashlib.shake_256(tr + bytes([1, len(ctx)]) + ctx + oid + digest).digest(64)
+        if not pyca_verifies(pub, hsig, mu=hmu):
+            problems.append(f"pyca refuses dilithium-py's HashML-DSA ({name}) signature")
+        # External mu (dilithium-py), verified by pyca.
+        mu = rb(64)
+        msig = d.sign_external_mu(sk, mu, deterministic=True)
+        if not pyca_verifies(pub, msig, mu=mu):
+            problems.append("pyca refuses dilithium-py's external-mu signature")
+        if problems:
+            # Every input of every comparison, so the case can be replayed
+            # without the seed (the hedged signature is OS-random).
+            bad.append({"level": level, "seed": xi.hex(), "msg": f(msg), "ctx": f(ctx),
+                        "deterministic_sig": det.hex(), "hedged_sig": hedged.hex(),
+                        "changed_msg": f(bad_msg), "changed_sig": bad_sig.hex(),
+                        "ph": ph, "hash_sig": hsig.hex(), "hash_mu": hmu.hex(),
+                        "external_mu": mu.hex(), "external_mu_sig": msig.hex(),
+                        "problems": problems})
+            continue
+        rows.append(f"keygen {level} {xi.hex()} {pk.hex()} {sk.hex()}")
+        rows.append(f"sign {level} pure 0 {zeros} {sk.hex()} {f(msg)} {f(ctx)} {det.hex()}")
+        rows.append(f"verify {level} pure 0 {pk.hex()} {f(msg)} {f(ctx)} {hedged.hex()} 1")
+        rows.append(f"verify {level} pure 0 {pk.hex()} {f(bad_msg)} {f(ctx)} {bad_sig.hex()} 0")
+        rows.append(f"sign {level} hash {ph} {zeros} {sk.hex()} {f(msg)} {f(ctx)} {hsig.hex()}")
+        rows.append(f"verify {level} hash {ph} {pk.hex()} {f(msg)} {f(ctx)} {hsig.hex()} 1")
+        rows.append(f"sign {level} mu 0 {zeros} {sk.hex()} {mu.hex()} - {msig.hex()}")
+        rows.append(f"verify {level} mu 0 {pk.hex()} {mu.hex()} - {msig.hex()} 1")
+    report = {"seed": seed, "cases": len(rows), "reference_disagreements": bad,
+              "backend": args.backend, "opt": args.opt}
+    if bad:
+        path = keep_failure("mldsa-reference-disagreements", json.dumps(bad, indent=2) + "\n", ".json")
+        report["reference_disagreements"] = f"{len(bad)} cases, kept in {path}"
+        report["disagreements_kept"] = str(path)
+        print(json.dumps(report, indent=2))
+        sys.exit("the references disagree: investigate against FIPS 204 before anything else")
+    return run_kekkai(args, "tests/mldsa_test.fk", "KEKKAI_MLDSA_FILE", rows, "mldsa", report)
+
+
 def positive_int(text):
     """--cases: a run with no cases would compare nothing and still pass."""
     n = int(text)
@@ -863,7 +989,8 @@ def main():
                           ("ed25519", 600, "Ed25519 against pyca + PyCryptodome"),
                           ("ecdh", 400, "P-256/P-384 ECDH against pyca + PyCryptodome"),
                           ("ecdsa", 400, "P-256/P-384 ECDSA against pyca + PyCryptodome"),
-                          ("rsa", 200, "RSA-PSS verification against pyca + PyCryptodome")):
+                          ("rsa", 200, "RSA-PSS verification against pyca + PyCryptodome"),
+                          ("mldsa", 120, "ML-DSA against pyca + dilithium-py")):
         c = sub.add_parser(name, help=what)
         c.add_argument("--freak", required=True)
         c.add_argument("--cases", type=positive_int, default=n)
@@ -881,6 +1008,8 @@ def main():
         return ecdsa(args)
     if args.mode == "rsa":
         return rsa(args)
+    if args.mode == "mldsa":
+        return mldsa(args)
     if args.mode == "argon2":
         return argon2(args)
     if args.mode == "aead":

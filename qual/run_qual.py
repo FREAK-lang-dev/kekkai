@@ -87,6 +87,14 @@ BRANCH_FREE = {
         "f_mul", "f_sq", "f_add", "f_sub", "f_frombytes", "f_tolist", "f_inv",
         "n_mul", "n_add", "n_frombytes", "n_tolist", "n_inv", "add",
         "select", "tojac", "jdouble", "fromjac"))),
+    # ML-DSA arithmetic mod q that secrets pass through: Montgomery and
+    # reduce32 reductions, freeze and centering, Decompose / LowBits and
+    # MakeHint (branch-free, in the reference's form). The NTT passes and
+    # the norm checks loop on public counters around the same arithmetic,
+    # so they aren't listed.
+    "mldsa": ("mldsa", tuple(f"kk_dl_{h}" for h in (
+        "mont", "reduce", "caddq", "freeze", "center", "decompose",
+        "lowbits", "make_hint"))),
 }
 # An x86 conditional jump: mnemonic and target address.
 X86_JCC = re.compile(r"^\s*[0-9a-f]+:\s+(j(?!mp\b)[a-z]+)\s+([0-9a-f]+)\b")
@@ -99,12 +107,10 @@ TRAP_WINDOW = 8
 TRAP_HOPS = 3
 X86_CONTROL = re.compile(r"^\s*[0-9a-f]+:\s+(j[a-z]+|call|ret)\b")
 X86_JMP = re.compile(r"^\s*[0-9a-f]+:\s+jmp\s+([0-9a-f]+)\b")
-# Environment variables that put a test into differential mode.
-DIFFERENTIAL_ENV = ("KEKKAI_FIPS202_FILE", "KEKKAI_FIPS203_DIR", "KEKKAI_FIPS180_FILE",
-                    "KEKKAI_FIPS198_FILE", "KEKKAI_HKDF_FILE", "KEKKAI_PBKDF2_FILE",
-                    "KEKKAI_AEAD_FILE", "KEKKAI_GCM_FILE", "KEKKAI_ARGON2_FILE",
-                    "KEKKAI_X25519_FILE", "KEKKAI_ED25519_FILE", "KEKKAI_ECDH_FILE",
-                    "KEKKAI_ECDSA_FILE", "KEKKAI_RSA_FILE")
+# Every test switch is an environment variable with this prefix
+# (differential replays such as KEKKAI_MLDSA_FILE, full-vector runs).
+# The gate removes them all, so only the pinned suites earn a pass.
+TEST_SWITCH_PREFIX = "KEKKAI_"
 # Per-run limits: a hung program fails instead of stalling the run.
 BUILD_TIMEOUT_S = 600
 RUN_TIMEOUT_S = 1800
@@ -673,10 +679,11 @@ def main():
     args = ap.parse_args()
     self_check_branch_classifier()
     args.freak = str(Path(args.freak).resolve())
-    # These switch the hash, MAC, KDF and mlkem tests into differential mode
+    # Test switches put tests into differential or replay mode
     # (qual/ref/differential.py sets them on purpose). Inherited here they
-    # would replace the pinned vectors with whatever the files hold.
-    for var in DIFFERENTIAL_ENV:
+    # would replace the pinned vectors with whatever the files hold, and a
+    # replay could pass in place of the conformance suite.
+    for var in [v for v in os.environ if v.startswith(TEST_SWITCH_PREFIX)]:
         os.environ.pop(var, None)
 
     stamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")

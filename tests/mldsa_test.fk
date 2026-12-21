@@ -1,0 +1,596 @@
+-- ML-DSA (FIPS 204), Slice 5 exit gate (implementation plan §11, Slice 5):
+--   * The NTT zetas recomputed here from FIPS 204 Appendix B's zeta = 1753
+--     with plain `%`, never from Kekkai.
+--   * Exhaustive checks of Decompose (both gamma2) and Montgomery
+--     reduction against the definitions written here with `/` and `%`.
+--   * NIST ACVP vectors for ML-DSA-44/65/87 (vectors/fips204-*.txt, pinned
+--     in docs/standards.md): keyGen, sigGen (pure, HashML-DSA with every
+--     pre-hash, internal, external mu; deterministic and hedged) and
+--     sigVer.
+--   * Wycheproof ML-DSA (vectors/mldsa-wycheproof.txt): signing from seeds
+--     and expanded keys, out-of-range private keys, malformed hints,
+--     norm violations, bad lengths and contexts.
+--   * Randomized round trips and every refusal.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::hash::{kk_shake256}
+use self::core::{kk_hex, kk_unhex, kk_bytes_to_list, kk_list_to_bytes, kk_secret_buffer, kk_wipe_bytes}
+use self::mldsa::{kk_mldsa_zetas, kk_dl_mont, kk_dl_decompose, kk_dl_lowbits, kk_dl_freeze, kk_dl_center, kk_mldsa_pk_bytes, kk_mldsa_sk_bytes, kk_mldsa_sig_bytes, kk_mldsa_keygen, kk_mldsa_keygen_from_seed, kk_mldsa_sign, kk_mldsa_sign_deterministic, kk_mldsa_sign_derand, kk_mldsa_verify, kk_hashmldsa_sign, kk_hashmldsa_sign_deterministic, kk_hashmldsa_sign_derand, kk_hashmldsa_verify, kk_mldsa_sign_mu, kk_mldsa_sign_mu_derand, kk_mldsa_verify_mu, kk_mldsa_sign_internal_derand, kk_mldsa_verify_internal}
+
+task unhex_buf(h: word) -> ByteBuffer {
+    if h == "-" { give back ByteBuffer::with_capacity(1) }
+    pilot b = ByteBuffer::with_capacity(h.byte_length() / 2 + 1)
+    test_assert("vector hex", kk_unhex(h, b))
+    give back b
+}
+
+task vector_lines(path: word, fields: int) -> List<word> {
+    pilot text = fs::read(path)
+    test_assert("vector file read: " + path, text.byte_length() > 0)
+    pilot raw = text.split("\n")
+    pilot lines: List<word> = []
+    for each line in raw {
+        if line == "" { continue }
+        if fields > 0 { test_assert_int("vector fields " + path, fields, line.split(" ").length()) }
+        lines.push(line)
+    }
+    give back lines
+}
+
+task hexo(buf: ByteBuffer) -> word {
+    pilot h = kk_hex(buf)
+    if h == "" { give back "-" }
+    give back h
+}
+
+-- a^e mod m by squaring (test-side, plain `%`).
+task pow_mod(a: int, e: int, m: int) -> int {
+    pilot mut r = 1
+    pilot mut b = a % m
+    pilot mut x = e
+    repeat while x > 0 {
+        if (x & 1) == 1 { r = (r * b) % m }
+        b = (b * b) % m
+        x = x >> 1
+    }
+    give back r
+}
+
+task bitrev8(i: int) -> int {
+    pilot mut r = 0
+    pilot mut b = 0
+    repeat while b < 8 {
+        r = r | (((i >> b) & 1) << (7 - b))
+        b += 1
+    }
+    give back r
+}
+
+task table_checks() -> void {
+    pilot q = 8380417
+    pilot z = kk_mldsa_zetas()
+    test_assert_int("zetas length", 256, z.length())
+    -- 2^32 mod q
+    pilot mont = 4193792
+    test_assert_int("2^32 mod q", (4294967296 % q), mont)
+    -- 1753 is a primitive 512th root of unity: 1753^256 = -1.
+    test_assert_int("zeta^256", q - 1, pow_mod(1753, 256, q))
+    pilot mut i = 0
+    repeat while i < 256 {
+        pilot mut v = (pow_mod(1753, bitrev8(i), q) * mont) % q
+        if v > q / 2 { v = v - q }
+        if z[i] != v { test_assert_int("zeta " + i.to_word(), v, z[i]) }
+        i += 1
+    }
+}
+
+-- Algorithm 36 written with `%` and `/`: r0 = r mod+- (2 gamma2), and
+-- r1 = (r - r0) / (2 gamma2), except r1 = 0, r0 = r0 - 1 at r - r0 = q - 1.
+task decompose_ref(r: int, gamma2: int, want_hi: bool) -> int {
+    pilot q = 8380417
+    pilot a = 2 * gamma2
+    pilot mut r0 = r % a
+    if r0 > gamma2 { r0 = r0 - a }
+    pilot mut r1 = (r - r0) / a
+    if r - r0 == q - 1 {
+        r1 = 0
+        r0 = r0 - 1
+    }
+    if want_hi { give back r1 }
+    give back r0
+}
+
+task arithmetic_checks() -> void {
+    pilot q = 8380417
+    -- Decompose: every r in [0, q) for both gamma2.
+    pilot gs: List<int> = [95232, 261888]
+    for each g in gs {
+        pilot mut r = 0
+        pilot mut bad = 0
+        repeat while r < q {
+            pilot hi = kk_dl_decompose(r, g)
+            pilot lo = kk_dl_lowbits(r, hi, g)
+            if hi != decompose_ref(r, g, true) or lo != decompose_ref(r, g, false) {
+                if bad < 5 {
+                    test_assert_int("decompose hi " + r.to_word(), decompose_ref(r, g, true), hi)
+                    test_assert_int("decompose lo " + r.to_word(), decompose_ref(r, g, false), lo)
+                }
+                bad += 1
+            }
+            r += 1
+        }
+        test_assert_int("decompose mismatches gamma2 " + g.to_word(), 0, bad)
+    }
+    -- Montgomery reduction: mont(a) * 2^32 == a (mod q), |mont(a)| < q for
+    -- |a| < 2^31 q, on a spread of values including the extremes.
+    pilot mont = 4193792
+    pilot mut x = 0 - 18014398509481984
+    pilot step = 1234567890123
+    repeat while x < 18014398509481984 {
+        pilot m = kk_dl_mont(x)
+        pilot lhs = ((m % q + q) % q) * mont % q
+        pilot rhs = (x % q + q) % q
+        if lhs != rhs { test_assert_int("mont congruence " + x.to_word(), rhs, lhs) }
+        if m >= q or m <= 0 - q { test_assert("mont size " + x.to_word(), false) }
+        x += step
+    }
+    -- freeze / center
+    pilot vs: List<int> = [0, 1, q - 1, q, q + 1, 0 - 1, 0 - q, 2 * q + 5, 0 - 3 * q - 7, 4190208, 4190209, 0 - 4190208, 1099511627776, 0 - 1099511627776, 4294967295, 0 - 4294967296]
+    for each v in vs {
+        pilot want = ((v % q) + q) % q
+        test_assert_int("freeze " + v.to_word(), want, kk_dl_freeze(v))
+        pilot mut c = want
+        if c > 4190208 { c = c - q }
+        test_assert_int("center " + v.to_word(), c, kk_dl_center(v))
+    }
+}
+
+task size_checks() -> void {
+    test_assert_int("pk 44", 1312, kk_mldsa_pk_bytes(44))
+    test_assert_int("sk 44", 2560, kk_mldsa_sk_bytes(44))
+    test_assert_int("sig 44", 2420, kk_mldsa_sig_bytes(44))
+    test_assert_int("pk 65", 1952, kk_mldsa_pk_bytes(65))
+    test_assert_int("sk 65", 4032, kk_mldsa_sk_bytes(65))
+    test_assert_int("sig 65", 3309, kk_mldsa_sig_bytes(65))
+    test_assert_int("pk 87", 2592, kk_mldsa_pk_bytes(87))
+    test_assert_int("sk 87", 4896, kk_mldsa_sk_bytes(87))
+    test_assert_int("sig 87", 4627, kk_mldsa_sig_bytes(87))
+    test_assert_int("unknown level", 0, kk_mldsa_sig_bytes(64))
+}
+
+-- keyGen: level seed pk sk
+task acvp_keygen(path: word) -> int {
+    pilot mut count = 0
+    for each line in vector_lines(path, 4) {
+        pilot f = line.split(" ")
+        pilot level = f[0].to_int()
+        pilot seed = unhex_buf(f[1])
+        pilot pk = ByteBuffer::new()
+        pilot sk = ByteBuffer::new()
+        test_assert("keygen " + f[0], kk_mldsa_keygen_from_seed(level, seed, pk, sk))
+        pilot pk_hex = kk_hex(pk)
+        pilot sk_hex = kk_hex(sk)
+        if pk_hex != f[2] { test_assert_word("keygen pk " + f[0] + " #" + count.to_word(), f[2], pk_hex) }
+        if sk_hex != f[3] { test_assert_word("keygen sk " + f[0] + " #" + count.to_word(), f[3], sk_hex) }
+        seed.release()
+        pk.release()
+        sk.release()
+        count += 1
+    }
+    give back count
+}
+
+-- One signing case: kind pure|hash|internal|mu, ph, rnd, sk, body
+-- (message, M' or mu), ctx. The signature's hex, "-" when refused.
+task sign_case(level: int, kind: word, ph: int, rnd: ByteBuffer, sk: ByteBuffer, body: ByteBuffer, ctx: ByteBuffer) -> word {
+    pilot sig = ByteBuffer::new()
+    pilot mut fine = false
+    if kind == "pure" { fine = kk_mldsa_sign_derand(level, sk, body, ctx, rnd, sig) }
+    else if kind == "hash" { fine = kk_hashmldsa_sign_derand(level, sk, body, ctx, ph, rnd, sig) }
+    else if kind == "internal" { fine = kk_mldsa_sign_internal_derand(level, sk, body, rnd, sig) }
+    else if kind == "mu" { fine = kk_mldsa_sign_mu_derand(level, sk, body, rnd, sig) }
+    else { test_assert("known signing kind " + kind, false) }
+    pilot mut h = "-"
+    if fine { h = kk_hex(sig) }
+    sig.release()
+    give back h
+}
+
+task verify_case(level: int, kind: word, ph: int, pk: ByteBuffer, body: ByteBuffer, ctx: ByteBuffer, sig: ByteBuffer) -> bool {
+    if kind == "pure" { give back kk_mldsa_verify(level, pk, body, ctx, sig) }
+    if kind == "hash" { give back kk_hashmldsa_verify(level, pk, body, ctx, ph, sig) }
+    if kind == "internal" { give back kk_mldsa_verify_internal(level, pk, body, sig) }
+    if kind == "mu" { give back kk_mldsa_verify_mu(level, pk, body, sig) }
+    test_assert("known verify kind " + kind, false)
+    give back false
+}
+
+-- sigGen: level kind ph rnd sk body ctx sig
+task acvp_siggen(path: word) -> int {
+    pilot mut count = 0
+    for each line in vector_lines(path, 8) {
+        pilot f = line.split(" ")
+        pilot level = f[0].to_int()
+        pilot rnd = unhex_buf(f[3])
+        pilot sk = unhex_buf(f[4])
+        pilot body = unhex_buf(f[5])
+        pilot ctx = unhex_buf(f[6])
+        pilot got_sig = sign_case(level, f[1], f[2].to_int(), rnd, sk, body, ctx)
+        if got_sig != f[7] { test_assert_word("sigGen " + f[0] + " " + f[1] + " #" + count.to_word(), f[7], got_sig) }
+        rnd.release()
+        sk.release()
+        body.release()
+        ctx.release()
+        count += 1
+    }
+    give back count
+}
+
+-- sigVer: level kind ph pk body ctx sig 1|0
+task acvp_sigver(path: word) -> int {
+    pilot mut count = 0
+    for each line in vector_lines(path, 8) {
+        pilot f = line.split(" ")
+        pilot level = f[0].to_int()
+        pilot pk = unhex_buf(f[3])
+        pilot body = unhex_buf(f[4])
+        pilot ctx = unhex_buf(f[5])
+        pilot sig = unhex_buf(f[6])
+        pilot answer = verify_case(level, f[1], f[2].to_int(), pk, body, ctx, sig)
+        if answer != (f[7] == "1") { test_assert("sigVer " + f[0] + " " + f[1] + " #" + count.to_word() + " want " + f[7], false) }
+        pk.release()
+        body.release()
+        ctx.release()
+        sig.release()
+        count += 1
+    }
+    give back count
+}
+
+-- Wycheproof (format in qual/ref/fetch_vectors.py, mldsa_wycheproof()).
+task wycheproof_checks(path: word) -> int {
+    pilot mut count = 0
+    for each line in vector_lines(path, 0) {
+        pilot f = line.split(" ")
+        pilot level = f[0].to_int()
+        pilot valid = f[f.length() - 2] == "valid"
+        pilot tag = "wycheproof " + f[0] + " " + f[1] + " #" + count.to_word() + " " + f[f.length() - 1]
+        if f[1] == "verify" {
+            test_assert_int("verify fields", 8, f.length())
+            pilot pk = unhex_buf(f[2])
+            pilot msg = unhex_buf(f[3])
+            pilot ctx = unhex_buf(f[4])
+            pilot sig = unhex_buf(f[5])
+            if kk_mldsa_verify(level, pk, msg, ctx, sig) != valid { test_assert(tag, false) }
+            pk.release()
+            msg.release()
+            ctx.release()
+            sig.release()
+        } else {
+            test_assert_int("sign fields", 11, f.length())
+            pilot mut sk = unhex_buf(f[3])
+            if f[2] != "-" {
+                pilot seed = unhex_buf(f[2])
+                pilot pk = ByteBuffer::new()
+                sk = ByteBuffer::new()
+                if not kk_mldsa_keygen_from_seed(level, seed, pk, sk) {
+                    -- A seed of the wrong length can't expand; that is the refusal.
+                    if valid { test_assert(tag + " keygen", false) }
+                }
+                seed.release()
+                pk.release()
+            }
+            pilot msg = unhex_buf(f[4])
+            pilot mu = unhex_buf(f[5])
+            pilot ctx = unhex_buf(f[6])
+            pilot mut rnd = unhex_buf(f[7])
+            if f[7] == "-" {
+                rnd = ByteBuffer::with_capacity(32)
+                repeat 32 times { rnd.write_byte(0) }
+            }
+            pilot sig = ByteBuffer::new()
+            pilot mut fine = false
+            if f[5] != "-" {
+                fine = kk_mldsa_sign_mu_derand(level, sk, mu, rnd, sig)
+            } else {
+                fine = kk_mldsa_sign_derand(level, sk, msg, ctx, rnd, sig)
+            }
+            if fine != valid { test_assert(tag + " signed=" + fine.to_word(), false) }
+            if fine and valid and kk_hex(sig) != f[8] { test_assert_word(tag, f[8], kk_hex(sig)) }
+            sk.release()
+            msg.release()
+            mu.release()
+            ctx.release()
+            rnd.release()
+            sig.release()
+        }
+        count += 1
+    }
+    give back count
+}
+
+
+-- qual/ref/differential.py's file: one case per line,
+--   keygen <level> <seed> <pk> <sk>
+--   sign <level> <kind> <ph> <rnd> <sk> <body> <ctx> <sig>
+--   verify <level> <kind> <ph> <pk> <body> <ctx> <sig> <1|0>
+task differential_checks(path: word) -> int {
+    pilot mut count = 0
+    for each line in vector_lines(path, 0) {
+        pilot f = line.split(" ")
+        pilot level = f[1].to_int()
+        pilot tag = "differential #" + count.to_word() + " " + f[0] + " " + f[1]
+        if f[0] == "keygen" {
+            pilot seed = unhex_buf(f[2])
+            pilot pk = ByteBuffer::new()
+            pilot sk = ByteBuffer::new()
+            test_assert(tag, kk_mldsa_keygen_from_seed(level, seed, pk, sk))
+            if kk_hex(pk) != f[3] { test_assert_word(tag + " pk", f[3], kk_hex(pk)) }
+            if kk_hex(sk) != f[4] { test_assert_word(tag + " sk", f[4], kk_hex(sk)) }
+            seed.release()
+            pk.release()
+            sk.release()
+        } else if f[0] == "sign" {
+            pilot rnd = unhex_buf(f[4])
+            pilot sk = unhex_buf(f[5])
+            pilot body = unhex_buf(f[6])
+            pilot ctx = unhex_buf(f[7])
+            pilot h = sign_case(level, f[2], f[3].to_int(), rnd, sk, body, ctx)
+            if h != f[8] { test_assert_word(tag + " " + f[2], f[8], h) }
+            rnd.release()
+            sk.release()
+            body.release()
+            ctx.release()
+        } else {
+            pilot pk = unhex_buf(f[4])
+            pilot body = unhex_buf(f[5])
+            pilot ctx = unhex_buf(f[6])
+            pilot sig = unhex_buf(f[7])
+            if verify_case(level, f[2], f[3].to_int(), pk, body, ctx, sig) != (f[8] == "1") { test_assert(tag + " " + f[2] + " want " + f[8], false) }
+            pk.release()
+            body.release()
+            ctx.release()
+            sig.release()
+        }
+        count += 1
+    }
+    give back count
+}
+
+-- A copy of buf with byte i xored by x.
+task flipped(buf: ByteBuffer, i: int, x: int) -> ByteBuffer {
+    pilot xs = kk_bytes_to_list(buf)
+    xs[i] = xs[i] ^ x
+    pilot out = ByteBuffer::with_capacity(xs.length() + 1)
+    kk_list_to_bytes(xs, 0, xs.length(), out)
+    give back out
+}
+
+task bytes_of(n: int, seed: int) -> ByteBuffer {
+    pilot b = ByteBuffer::with_capacity(n + 1)
+    pilot mut i = 0
+    repeat while i < n {
+        b.write_byte((i * 31 + seed * 7 + 5) & 255)
+        i += 1
+    }
+    give back b
+}
+
+-- A buffer whose status is not 0 (an out-of-range seek sets it).
+task broken() -> ByteBuffer {
+    pilot mut b = ByteBuffer::with_capacity(4)
+    b.write_byte(1)
+    b.seek(9)
+    give back b
+}
+
+task round_trip(level: int) -> void {
+    pilot name = "ML-DSA-" + level.to_word()
+    pilot pk = ByteBuffer::new()
+    pilot sk = kk_secret_buffer(kk_mldsa_sk_bytes(level))
+    test_assert(name + " keygen", kk_mldsa_keygen(level, pk, sk))
+    test_assert_int(name + " pk length", kk_mldsa_pk_bytes(level), pk.length())
+    test_assert_int(name + " sk length", kk_mldsa_sk_bytes(level), sk.length())
+    pilot msg = bytes_of(100, level)
+    pilot ctx = bytes_of(17, 3)
+    pilot empty = ByteBuffer::with_capacity(1)
+    -- Hedged signatures differ and both verify; deterministic ones repeat.
+    pilot s1 = ByteBuffer::new()
+    pilot s2 = ByteBuffer::new()
+    test_assert(name + " sign", kk_mldsa_sign(level, sk, msg, ctx, s1))
+    test_assert(name + " sign again", kk_mldsa_sign(level, sk, msg, ctx, s2))
+    test_assert_int(name + " sig length", kk_mldsa_sig_bytes(level), s1.length())
+    test_assert(name + " hedged signatures differ", kk_hex(s1) != kk_hex(s2))
+    test_assert(name + " verify", kk_mldsa_verify(level, pk, msg, ctx, s1))
+    test_assert(name + " verify again", kk_mldsa_verify(level, pk, msg, ctx, s2))
+    pilot d1 = ByteBuffer::new()
+    pilot d2 = ByteBuffer::new()
+    test_assert(name + " deterministic", kk_mldsa_sign_deterministic(level, sk, msg, ctx, d1))
+    test_assert(name + " deterministic again", kk_mldsa_sign_deterministic(level, sk, msg, ctx, d2))
+    test_assert_word(name + " deterministic repeats", kk_hex(d1), kk_hex(d2))
+    test_assert(name + " deterministic verifies", kk_mldsa_verify(level, pk, msg, ctx, d1))
+    -- Empty message and context.
+    pilot e1 = ByteBuffer::new()
+    test_assert(name + " sign empty", kk_mldsa_sign(level, sk, empty, empty, e1))
+    test_assert(name + " verify empty", kk_mldsa_verify(level, pk, empty, empty, e1))
+    test_assert(name + " empty sig, other context", not kk_mldsa_verify(level, pk, empty, ctx, e1))
+    -- Tampering: message, context, signature bytes (c-tilde, z, hints, last), level.
+    pilot m2 = flipped(msg, 50, 1)
+    pilot c2 = flipped(ctx, 0, 128)
+    test_assert(name + " changed message", not kk_mldsa_verify(level, pk, m2, ctx, s1))
+    test_assert(name + " changed context", not kk_mldsa_verify(level, pk, msg, c2, s1))
+    test_assert(name + " no context", not kk_mldsa_verify(level, pk, msg, empty, s1))
+    pilot at: List<int> = [0, 5, 40, 700, s1.length() - 90, s1.length() - 1]
+    for each i in at {
+        pilot bad = flipped(s1, i, 4)
+        test_assert(name + " changed signature byte " + i.to_word(), not kk_mldsa_verify(level, pk, msg, ctx, bad))
+        bad.release()
+    }
+    pilot pk2 = flipped(pk, 40, 1)
+    test_assert(name + " changed public key", not kk_mldsa_verify(level, pk2, msg, ctx, s1))
+    pilot mut other = 44
+    if level == 44 { other = 65 }
+    test_assert(name + " other level", not kk_mldsa_verify(other, pk, msg, ctx, s1))
+    -- HashML-DSA with every pre-hash; neither form verifies as the other.
+    pilot mut ph = 1
+    repeat while ph <= 12 {
+        pilot hs = ByteBuffer::new()
+        test_assert(name + " hash sign " + ph.to_word(), kk_hashmldsa_sign(level, sk, msg, ctx, ph, hs))
+        test_assert(name + " hash verify " + ph.to_word(), kk_hashmldsa_verify(level, pk, msg, ctx, ph, hs))
+        test_assert(name + " hash, other ph " + ph.to_word(), not kk_hashmldsa_verify(level, pk, msg, ctx, (ph % 12) + 1, hs))
+        test_assert(name + " hash sig is not a pure sig " + ph.to_word(), not kk_mldsa_verify(level, pk, msg, ctx, hs))
+        test_assert(name + " hash, changed message " + ph.to_word(), not kk_hashmldsa_verify(level, pk, m2, ctx, ph, hs))
+        hs.release()
+        ph += 1
+    }
+    test_assert(name + " pure sig is not a hash sig", not kk_hashmldsa_verify(level, pk, msg, ctx, 1, s1))
+    pilot hd1 = ByteBuffer::new()
+    pilot hd2 = ByteBuffer::new()
+    test_assert(name + " hash deterministic", kk_hashmldsa_sign_deterministic(level, sk, msg, ctx, 8, hd1))
+    test_assert(name + " hash deterministic again", kk_hashmldsa_sign_deterministic(level, sk, msg, ctx, 8, hd2))
+    test_assert_word(name + " hash deterministic repeats", kk_hex(hd1), kk_hex(hd2))
+    -- External mu: mu = H(H(pk, 64) || 0 || |ctx| || ctx || msg, 64), so a
+    -- mu signature verifies as a pure one and the other way round.
+    pilot tr = ByteBuffer::new()
+    test_assert(name + " tr", kk_shake256(pk, 64, tr))
+    pilot mp = ByteBuffer::with_capacity(256)
+    tr.seek(0)
+    repeat 64 times { mp.write_byte(tr.read_byte()) }
+    mp.write_byte(0)
+    mp.write_byte(ctx.length())
+    ctx.seek(0)
+    repeat ctx.length() times { mp.write_byte(ctx.read_byte()) }
+    ctx.seek(0)
+    msg.seek(0)
+    repeat msg.length() times { mp.write_byte(msg.read_byte()) }
+    msg.seek(0)
+    pilot mu = ByteBuffer::new()
+    test_assert(name + " mu", kk_shake256(mp, 64, mu))
+    pilot ms = ByteBuffer::new()
+    test_assert(name + " sign mu", kk_mldsa_sign_mu(level, sk, mu, ms))
+    test_assert(name + " mu signature verifies as pure", kk_mldsa_verify(level, pk, msg, ctx, ms))
+    test_assert(name + " pure signature verifies by mu", kk_mldsa_verify_mu(level, pk, mu, s1))
+    test_assert(name + " mu of other message", not kk_mldsa_verify_mu(level, pk, flipped(mu, 3, 1), s1))
+    -- Keys from the same seed are the same; the seed form round-trips.
+    pilot seed = bytes_of(32, 9)
+    pilot pa = ByteBuffer::new()
+    pilot sa = kk_secret_buffer(kk_mldsa_sk_bytes(level))
+    pilot pb = ByteBuffer::new()
+    pilot sb = kk_secret_buffer(kk_mldsa_sk_bytes(level))
+    test_assert(name + " from seed", kk_mldsa_keygen_from_seed(level, seed, pa, sa))
+    test_assert(name + " from seed again", kk_mldsa_keygen_from_seed(level, seed, pb, sb))
+    test_assert_word(name + " same seed, same pk", kk_hex(pa), kk_hex(pb))
+    test_assert(name + " same seed, same sk", kk_hex(sa) == kk_hex(sb))
+    kk_wipe_bytes(sk)
+    kk_wipe_bytes(sa)
+    kk_wipe_bytes(sb)
+}
+
+task refusal_checks() -> void {
+    pilot level = 44
+    pilot pk = ByteBuffer::new()
+    pilot sk = kk_secret_buffer(kk_mldsa_sk_bytes(level))
+    test_assert("keygen", kk_mldsa_keygen(level, pk, sk))
+    pilot msg = bytes_of(20, 1)
+    pilot ctx = bytes_of(10, 2)
+    pilot sig = ByteBuffer::new()
+    test_assert("sign", kk_mldsa_sign(level, sk, msg, ctx, sig))
+    pilot out = ByteBuffer::new()
+    -- Unknown level.
+    test_assert("keygen level 64", not kk_mldsa_keygen(64, ByteBuffer::new(), ByteBuffer::new()))
+    test_assert("sign level 64", not kk_mldsa_sign(64, sk, msg, ctx, out))
+    test_assert("verify level 64", not kk_mldsa_verify(64, pk, msg, ctx, sig))
+    -- Context of 256 bytes (FIPS 204 Algorithm 2 line 1); 255 is fine.
+    pilot c256 = bytes_of(256, 4)
+    pilot c255 = bytes_of(255, 4)
+    test_assert("sign context 256", not kk_mldsa_sign(level, sk, msg, c256, out))
+    test_assert("hash sign context 256", not kk_hashmldsa_sign(level, sk, msg, c256, 1, out))
+    test_assert("verify context 256", not kk_mldsa_verify(level, pk, msg, c256, sig))
+    pilot s255 = ByteBuffer::new()
+    test_assert("sign context 255", kk_mldsa_sign(level, sk, msg, c255, s255))
+    test_assert("verify context 255", kk_mldsa_verify(level, pk, msg, c255, s255))
+    -- Lengths.
+    pilot sk_short = bytes_of(kk_mldsa_sk_bytes(level) - 1, 0)
+    pilot pk_long = ByteBuffer::with_capacity(pk.length() + 2)
+    pk.seek(0)
+    repeat pk.length() times { pk_long.write_byte(pk.read_byte()) }
+    pk.seek(0)
+    pk_long.write_byte(0)
+    pilot sig_short = bytes_of(kk_mldsa_sig_bytes(level) - 1, 0)
+    test_assert("short sk", not kk_mldsa_sign(level, sk_short, msg, ctx, out))
+    test_assert("long pk", not kk_mldsa_verify(level, pk_long, msg, ctx, sig))
+    test_assert("short sig", not kk_mldsa_verify(level, pk, msg, ctx, sig_short))
+    test_assert("short seed", not kk_mldsa_keygen_from_seed(level, bytes_of(31, 0), ByteBuffer::new(), ByteBuffer::new()))
+    test_assert("short mu", not kk_mldsa_sign_mu(level, sk, bytes_of(63, 0), out))
+    test_assert("short mu verify", not kk_mldsa_verify_mu(level, pk, bytes_of(63, 0), sig))
+    -- Unknown pre-hash.
+    test_assert("ph 0", not kk_hashmldsa_sign(level, sk, msg, ctx, 0, out))
+    test_assert("ph 13", not kk_hashmldsa_sign(level, sk, msg, ctx, 13, out))
+    test_assert("verify ph 13", not kk_hashmldsa_verify(level, pk, msg, ctx, 13, sig))
+    -- Failed buffers.
+    test_assert("failed sk", not kk_mldsa_sign(level, broken(), msg, ctx, out))
+    test_assert("failed msg", not kk_mldsa_sign(level, sk, broken(), ctx, out))
+    test_assert("failed ctx", not kk_mldsa_sign(level, sk, msg, broken(), out))
+    test_assert("failed sig out", not kk_mldsa_sign(level, sk, msg, ctx, broken()))
+    test_assert("failed pk", not kk_mldsa_verify(level, broken(), msg, ctx, sig))
+    test_assert("failed verify msg", not kk_mldsa_verify(level, pk, broken(), ctx, sig))
+    test_assert("failed verify sig", not kk_mldsa_verify(level, pk, msg, ctx, broken()))
+    test_assert("failed pk out", not kk_mldsa_keygen(level, broken(), ByteBuffer::new()))
+    test_assert("failed sk out", not kk_mldsa_keygen(level, ByteBuffer::new(), broken()))
+    -- Aliasing: the signature can't go into an input; pk and sk can't share.
+    test_assert("sig into msg", not kk_mldsa_sign(level, sk, msg, ctx, msg))
+    test_assert("sig into sk", not kk_mldsa_sign(level, sk, msg, ctx, sk))
+    pilot both = ByteBuffer::new()
+    test_assert("pk and sk the same buffer", not kk_mldsa_keygen(level, both, both))
+    -- A nonempty secret output without room is never grown.
+    pilot tight = ByteBuffer::with_capacity(8)
+    tight.write_byte(7)
+    test_assert("sk out without room", not kk_mldsa_keygen(level, ByteBuffer::new(), tight))
+    test_assert_int("sk out untouched", 1, tight.length())
+    -- Refused calls append nothing.
+    test_assert_int("refusals appended nothing", 0, out.length())
+    -- A private key with an s1 coefficient out of range (eta 2 packs
+    -- 2 - s in 3 bits: 7 means s = -5).
+    pilot skl = kk_bytes_to_list(sk)
+    skl[128] = skl[128] | 7
+    pilot bad_sk = ByteBuffer::with_capacity(skl.length())
+    kk_list_to_bytes(skl, 0, skl.length(), bad_sk)
+    test_assert("s1 out of range", not kk_mldsa_sign(level, bad_sk, msg, ctx, out))
+    pilot skl2 = kk_bytes_to_list(sk)
+    pilot s2at = 128 + 32 * 4 * 3
+    skl2[s2at] = skl2[s2at] | 7
+    pilot bad_sk2 = ByteBuffer::with_capacity(skl2.length())
+    kk_list_to_bytes(skl2, 0, skl2.length(), bad_sk2)
+    test_assert("s2 out of range", not kk_mldsa_sign(level, bad_sk2, msg, ctx, out))
+    test_assert_int("out still empty", 0, out.length())
+    -- Inputs are left at read position 0 and unchanged.
+    msg.seek(3)
+    pilot again = ByteBuffer::new()
+    test_assert("sign from a moved read position", kk_mldsa_sign(level, sk, msg, ctx, again))
+    test_assert("verify from a moved read position", kk_mldsa_verify(level, pk, msg, ctx, again))
+    kk_wipe_bytes(sk)
+}
+
+task main() {
+    pilot diff_file = process::env("KEKKAI_MLDSA_FILE")
+    if diff_file != "" {
+        pilot cases = differential_checks(diff_file)
+        say "kekkai mldsa differential: " + cases.to_word() + " cases agree"
+        give back
+    }
+    table_checks()
+    refusal_checks()
+    round_trip(44)
+    round_trip(65)
+    round_trip(87)
+    size_checks()
+    pilot nk = acvp_keygen("vectors/fips204-keygen.txt")
+    test_assert_int("ACVP keyGen cases", 75, nk)
+    pilot nv = acvp_sigver("vectors/fips204-sigver.txt")
+    test_assert_int("ACVP sigVer cases", 180, nv)
+    pilot ns = acvp_siggen("vectors/fips204-siggen.txt")
+    test_assert_int("ACVP sigGen cases", 360, ns)
+    pilot nw = wycheproof_checks("vectors/mldsa-wycheproof.txt")
+    test_assert_int("Wycheproof cases", 1138, nw)
+    arithmetic_checks()
+    say "kekkai mldsa: ok (" + (nk + nv + ns).to_word() + " ACVP cases, " + nw.to_word() + " Wycheproof)"
+}

@@ -44,12 +44,13 @@ needs a new run.
 | `test:ecdh` | P-256 1G, 2G, (n - 1)G and P-384 1G public keys, all 1145 Wycheproof ECDH cases on P-256/P-384 (invalid, off-curve and wrong-curve peer keys refused, compressed keys decoded, every other shared secret equal), private keys 0 and n refused, bad sizes, aliasing, no-room and failed-buffer refusals, key pairs that agree | `tests/ecdh_test.fk` |
 | `test:ecdsa` | RFC 6979 A.2.5 and A.2.6 (P-256 and P-384 with SHA-256/384/512, 12 signatures equal byte for byte), the RFC's public keys, all 3748 Wycheproof ECDSA cases over SHA-256/384/512 in DER and P1363 (valid verify, every BER, extra-zero, negative, out-of-range and trailing-byte encoding refused), signatures Kekkai makes for the differential keys equal byte for byte, refusals | `tests/ecdsa_test.fk` |
 | `test:rsa` | all 1119 Wycheproof RSASSA-PSS cases with SHA-256/384/512 (2048, 3072 and 4096 bits, salts of 0 to 64 bytes, MGF1 hashes; valid verify, invalid refused), a changed byte in every 64th valid signature refused, key-size and exponent refusals | `tests/rsa_test.fk` |
+| `test:mldsa` | all 615 NIST ACVP ML-DSA cases (75 keyGen; 360 sigGen through the pure, HashML-DSA with all twelve pre-hashes, internal and external-mu interfaces, deterministic and hedged; 180 sigVer, invalid refused), all 1138 Wycheproof ML-DSA cases (deterministic signatures equal byte for byte; bad contexts, private and public keys, lengths, hints and z refused), the Appendix B zetas recomputed, Decompose and LowBits against their definitions on every input below q for both gamma2, Montgomery and freeze bounds, round trips for every parameter set and interface, refusals | `tests/mldsa_test.fk` |
 | `test:readme` | the README's ML-KEM and HMAC/HKDF examples compile and give the printed answers | `tests/readme_example.fk` |
 | `test:entropy` | the OS randomness path fills and refuses bad sizes | `tests/entropy_test.fk` |
 | `trap:*` (11) | overflow on `+ - *` and negation, division and remainder by zero, `INT_MIN / -1`, list index out of bounds (get, set, negative) and use of a released buffer each stop the program before it goes on | `qual/traps/*.fk` |
 | `entropy:*` (2) | with the OS generator failing (getrandom EIO; no source at all), the program stops between BEFORE and AFTER: nothing random is handed out | `qual/entropy/*.c` (LD_PRELOAD) |
 | `ct-shape:canary` | the shape check still sees a secret-dependent loop (if it doesn't, every shape result is void) | `qual/ct/canary.fk` |
-| `ct-shape:kekkai::core`, `::mlkem`, `::aesblock`, `::blake2block`, `::fe25519`, `::p256`, `::p384` | the listed helpers secrets pass through (incl. the packed-polynomial slot helpers, the AES S-box circuit in `kk_aes_sub_word`, round-key bitslicing, the unrolled GHASH multiply, BLAKE2b and Argon2's G, the GF(2^255 - 19) operations, the Ed25519 point add / double, and for P-256/P-384 the GF(p) and GF(n) operations, the inversion chains and the complete point add / double) compile to code whose only conditional jumps are overflow-trap edges and the C backend's list-handle releases (a null test of the handle itself, a public value: at exit followed only by its release, the epilogue, a bool result or the next handle's exit; mid-function a jump over exactly one release of a call argument); a listed helper with no out-of-line body (inlined everywhere) makes the group "not testable", not a pass | `BRANCH_FREE` in `qual/run_qual.py` |
+| `ct-shape:kekkai::core`, `::mlkem`, `::aesblock`, `::blake2block`, `::fe25519`, `::p256`, `::p384`, `::mldsa` | the listed helpers secrets pass through (incl. the packed-polynomial slot helpers, the AES S-box circuit in `kk_aes_sub_word`, round-key bitslicing, the unrolled GHASH multiply, BLAKE2b and Argon2's G, the GF(2^255 - 19) operations, the Ed25519 point add / double, for P-256/P-384 the GF(p) and GF(n) operations, the inversion chains and the complete point add / double, and the ML-DSA reductions mod q, Decompose, LowBits and MakeHint) compile to code whose only conditional jumps are overflow-trap edges and the C backend's list-handle releases (a null test of the handle itself, a public value: at exit followed only by its release, the epilogue, a bool result or the next handle's exit; mid-function a jump over exactly one release of a call argument); a listed helper with no out-of-line body (inlined everywhere) makes the group "not testable", not a pass | `BRANCH_FREE` in `qual/run_qual.py` |
 
 ## Differential runs
 
@@ -99,6 +100,15 @@ every case:
   checked by PyCryptodome; Kekkai verifies them and refuses changed ones.
   Each case picks one of the five keys, so a run covers many cases over
   a five-key pool. The keys and salts can't be rebuilt from the seed.
+
+- `mldsa`: per case a random seed and level; pyca/cryptography and
+  dilithium-py must derive the same keys, which Kekkai must derive too.
+  dilithium-py signs deterministically (Kekkai must match byte for byte)
+  and pyca signs hedged; each verifies the other's signature, and both
+  refuse a one-bit change, as Kekkai must. HashML-DSA signatures
+  (SHA-256, SHA-512, SHAKE128) come from dilithium-py and are checked by
+  pyca's external-mu verification on a mu built in Python; external-mu
+  signatures come from dilithium-py and are verified by pyca.
 
 When Kekkai disagrees in any of the modes that run a test program
 (x25519, ed25519, ecdh, ecdsa, rsa), the runner keeps the exact rows in
@@ -204,6 +214,18 @@ Slice 3 exit item; not a measurement):
   time on purpose). Secret scalars and intermediates in locals and on the
   stack can't be wiped (the same as ref10); lists that held them are
   zeroed.
+
+- **ML-DSA** (`mldsa`): the reference's arithmetic (Montgomery reduction
+  with the signed 32-bit t, reduce32, caddq, multiply-shift Decompose,
+  MakeHint in its branch-free form), so secret coefficients meet only
+  + - * & | ^ and shifts. The norm checks and the hint count fold masks
+  over whole vectors; signing branches once per attempt on the result,
+  as FIPS 204 §3.6.3 allows for rejected candidates. Variable time on
+  purpose, as in FIPS 204: ExpandA (public rho), the number of SHAKE
+  blocks ExpandS draws, SampleInBall's positions (public with the
+  signature) and the number of attempts. The NTT passes loop on public
+  counters around the gated arithmetic. Lists that held s1, s2, t0, K,
+  rho', rho'', y and each candidate's intermediates are zeroed.
 
 - **P-256 / P-384** (`p256`, `p384` generated, `ecp`, `ecdh`, `ecdsa`):
   field elements are 28-bit limbs in Montgomery form, always canonical

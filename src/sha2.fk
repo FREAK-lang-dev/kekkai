@@ -7,6 +7,7 @@
 -- One-shot (append the digest to out):
 --   kk_sha224(data, out) / kk_sha256 / kk_sha384 / kk_sha512 -> bool
 --   kk_sha2(bits, data, out) -> bool          bits = 224, 256, 384 or 512
+--   kk_sha512_224(data, out) / kk_sha512_256  SHA-512/t (§6.7)
 -- Incremental:
 --   pilot s = kk_sha2_init(bits)
 --   kk_sha2_absorb(s, chunk)                   any number of times, or
@@ -295,6 +296,55 @@ task kk_sha2(bits: int, data: ByteBuffer, out: ByteBuffer) -> bool {
     kk_sha2_wipe(st)
     give back fine
 }
+
+-- SHA-512/224 and SHA-512/256 (FIPS 180-4 §6.7): SHA-512 from their own
+-- initial hash values (§5.3.6.1, §5.3.6.2), digest truncated to the
+-- leftmost 28 or 32 bytes. t is 224 or 256; appends t / 8 bytes to out.
+task kk_sha512_t(t: int, data: ByteBuffer, out: ByteBuffer) -> bool {
+    if t != 224 and t != 256 { give back false }
+    pilot st = kk_sha2_init(512)
+    if not kk_sha2_live(st) or out.status() != 0 { give back false }
+    if t == 224 {
+        -- §5.3.6.1: 8C3D37C819544DA2 73E1996689DCD4D6 1DFAB7AE32FF9C82 679DD514582F9FCF
+        --           0F6D2B697BD44DA8 77E36F7304C48942 3F9D85A86A1D36C8 1112E6AD91D692A1
+        st[0] = 0x8C3D37C819544DA2
+        st[1] = 0x73E1996689DCD4D6
+        st[2] = 0x1DFAB7AE32FF9C82
+        st[3] = 0x679DD514582F9FCF
+        st[4] = 0x0F6D2B697BD44DA8
+        st[5] = 0x77E36F7304C48942
+        st[6] = 0x3F9D85A86A1D36C8
+        st[7] = 0x1112E6AD91D692A1
+    } else {
+        -- §5.3.6.2: 22312194FC2BF72C 9F555FA3C84C64C2 2393B86B6F53B151 963877195940EABD
+        --           96283EE2A88EFFE3 BE5E1E2553863992 2B0199FC2C85B8AA 0EB72DDC81C52CA2
+        st[0] = 0x22312194FC2BF72C
+        st[1] = 0x9F555FA3C84C64C2
+        st[2] = 0x2393B86B6F53B151
+        st[3] = 0x963877195940EABD
+        st[4] = 0x96283EE2A88EFFE3
+        st[5] = 0xBE5E1E2553863992
+        st[6] = 0x2B0199FC2C85B8AA
+        st[7] = 0x0EB72DDC81C52CA2
+    }
+    pilot mut full = ByteBuffer::with_capacity(64)
+    pilot mut fine = kk_sha2_absorb(st, data)
+    if fine { fine = kk_sha2_final(st, full) }
+    kk_sha2_wipe(st)
+    if fine {
+        pilot mut o = out
+        o.reserve(o.length() + (t >> 3))
+        full.seek(0)
+        repeat (t >> 3) times { o.write_byte(full.read_byte()) }
+        fine = o.status() == 0
+    }
+    kk_wipe_bytes(full)
+    full.release()
+    give back fine
+}
+
+task kk_sha512_224(data: ByteBuffer, out: ByteBuffer) -> bool { give back kk_sha512_t(224, data, out) }
+task kk_sha512_256(data: ByteBuffer, out: ByteBuffer) -> bool { give back kk_sha512_t(256, data, out) }
 
 task kk_sha224(data: ByteBuffer, out: ByteBuffer) -> bool { give back kk_sha2(224, data, out) }
 task kk_sha256(data: ByteBuffer, out: ByteBuffer) -> bool { give back kk_sha2(256, data, out) }

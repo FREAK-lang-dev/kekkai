@@ -206,6 +206,24 @@ def reference_numbers():
             lambda: rpk.verify(rsig, b"", pss, hashes.SHA256()), 500)}
     except ImportError:
         pass
+    try:
+        from cryptography.hazmat.primitives.asymmetric import mldsa
+        # The same fixed inputs as bench_mldsa in bench/bench.fk. pyca's
+        # sign is hedged (Kekkai's bench signs deterministically); the cost
+        # is the same apart from 32 random bytes.
+        seed = bytes((i * 131 + 21) & 255 for i in range(32))
+        cm = bytes((i * 131 + 13) & 255 for i in range(64))
+        for level, cls in ((44, mldsa.MLDSA44PrivateKey), (65, mldsa.MLDSA65PrivateKey),
+                           (87, mldsa.MLDSA87PrivateKey)):
+            sk = cls.from_seed_bytes(seed)
+            pk = sk.public_key()
+            sig = sk.sign(cm)
+            ref = "pyca/cryptography (C)"
+            refs[f"mldsa{level}/keygen"] = {ref: timed(lambda: cls.from_seed_bytes(seed).public_key(), 500)}
+            refs[f"mldsa{level}/sign"] = {ref: timed(lambda: sk.sign(cm), 500)}
+            refs[f"mldsa{level}/verify"] = {ref: timed(lambda: pk.verify(sig, cm), 500)}
+    except ImportError:
+        pass
     return refs
 
 
