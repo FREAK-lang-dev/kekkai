@@ -224,6 +224,33 @@ def reference_numbers():
             refs[f"mldsa{level}/verify"] = {ref: timed(lambda: pk.verify(sig, cm), 500)}
     except ImportError:
         pass
+    try:
+        import slhdsa as slh
+        from slhdsa.lowlevel import slhdsa as ll
+        from slhdsa.lowlevel.xmss import XMSS
+        from slhdsa.lowlevel.addresses import Address
+        # The same fixed inputs as bench_slhdsa in bench/bench.fk: keys from
+        # the seeds, a deterministic pure signature (empty context) over a
+        # 64-byte message.
+        cm = bytes([0, 0]) + bytes((i * 131 + 13) & 255 for i in range(64))
+        ref = "slh-dsa (Python, mypyc)"
+        for name in ("sha2_128s", "shake_128s", "sha2_128f", "shake_128f", "sha2_192s",
+                     "shake_192s", "sha2_192f", "shake_192f", "sha2_256s", "shake_256s",
+                     "sha2_256f", "shake_256f"):
+            par = getattr(slh, name)
+            seeds = [bytes((i * 131 + s) & 255 for i in range(par.n)) for s in (21, 22, 23)]
+            rounds = 1 if name.endswith("s") else 5
+
+            def keygen(par=par, seeds=seeds):
+                return XMSS(par).node(seeds[0], 0, par.h_m, seeds[2], Address(par.d - 1, 0))
+            key = (seeds[0], seeds[1], seeds[2], keygen())
+            sig = ll.sign(cm, key, par)
+            refs[f"slhdsa_{name}/keygen"] = {ref: timed(keygen, rounds)}
+            refs[f"slhdsa_{name}/sign"] = {ref: timed(lambda par=par, key=key: ll.sign(cm, key, par), rounds)}
+            refs[f"slhdsa_{name}/verify"] = {ref: timed(
+                lambda par=par, key=key, sig=sig: ll.verify(cm, sig, (key[2], key[3]), par), 20)}
+    except ImportError:
+        pass
     return refs
 
 

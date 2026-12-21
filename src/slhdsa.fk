@@ -1,0 +1,1207 @@
+-- ===================================================================
+-- kekkai::slhdsa: SLH-DSA (FIPS 205), all twelve parameter sets
+-- ===================================================================
+-- Parameter sets by number (odd = SHA2, even = SHAKE):
+--    1 SLH-DSA-SHA2-128s    2 SLH-DSA-SHAKE-128s
+--    3 SLH-DSA-SHA2-128f    4 SLH-DSA-SHAKE-128f
+--    5 SLH-DSA-SHA2-192s    6 SLH-DSA-SHAKE-192s
+--    7 SLH-DSA-SHA2-192f    8 SLH-DSA-SHAKE-192f
+--    9 SLH-DSA-SHA2-256s   10 SLH-DSA-SHAKE-256s
+--   11 SLH-DSA-SHA2-256f   12 SLH-DSA-SHAKE-256f
+--
+--   kk_slhdsa_keygen(ps, pk_out, sk_out) -> bool          OS randomness
+--   kk_slhdsa_keygen_from_seed(ps, sk_seed, sk_prf, pk_seed, pk_out, sk_out)
+--   kk_slhdsa_sign(ps, sk, msg, ctx, sig_out) -> bool      hedged (§9.2)
+--   kk_slhdsa_sign_deterministic(ps, sk, msg, ctx, sig_out)
+--   kk_slhdsa_verify(ps, pk, msg, ctx, sig) -> bool
+--   kk_hashslhdsa_sign / _sign_deterministic / _verify(..., ph, ...)
+--       HashSLH-DSA (§10.2): ph as in kekkai::mldsa (the last byte of the
+--       hash function's OID 2.16.840.1.101.3.4.2.ph, 1..12)
+--   kk_slhdsa_pk_bytes(ps) / _sk_bytes / _sig_bytes
+--
+-- Contexts are at most 255 bytes. Every function answers false and
+-- leaves its outputs untouched for a bad argument: unknown parameter set,
+-- a buffer whose status isn't 0, wrong key or seed size, or an output that
+-- is also an input. If the OS has no randomness, keygen and hedged
+-- signing stop the process (kk_random_fill never returns), so nothing is
+-- written and there is no false to recover from. A secret output (sk_out)
+-- must be empty or have room for the whole key, so it never grows (and
+-- copies) once secret bytes are in it. Verification answers false for a
+-- signature of the wrong size.
+--
+-- Constant time: SK.seed and SK.prf meet only the hash functions. The
+-- FORS indices, the hypertree leaf and tree indices and the WOTS+ digits
+-- come from public values (the message digest, which the signature
+-- reveals) and are branched on, as in FIPS 205's own algorithms.
+--
+-- Values (seeds, hash outputs, signatures) are bytes, one per List<int>
+-- entry. An address (ADRS, §4.2) is 8 words of 32 bits:
+--   0 layer, 1-3 tree address (1 is always 0 here: trees fit 64 bits),
+--   4 type, 5 key pair, 6 chain address / tree height,
+--   7 hash address / tree index.
+-- ===================================================================
+
+use self::core::{kk_lsr, kk_wipe_list, kk_wipe_bytes, kk_zeros, kk_same_buffer, kk_room_for, kk_ct_list_eq_mask}
+use self::keccak::{kk_keccak_f1600}
+use self::hash::{kk_shake_init, kk_sponge_absorb_list, kk_sponge_absorb_range, kk_shake_squeeze_list, kk_sponge_wipe}
+use self::sha2block::{kk_sha256_iv, kk_sha512_iv, kk_sha256_blocks, kk_sha512_blocks}
+use self::slhchain::{kk_slh_f256_16, kk_slh_f256_24, kk_slh_f256_32, kk_slh_fshake_16, kk_slh_fshake_24, kk_slh_fshake_32, kk_slh_h256_16, kk_slh_h512_24, kk_slh_h512_32, kk_slh_hshake_16, kk_slh_hshake_24, kk_slh_hshake_32}
+use self::sha2::{kk_sha2_init, kk_sha2_absorb, kk_sha2_absorb_range, kk_sha2_final, kk_sha2_wipe}
+use self::hmac::{kk_hmac_init, kk_hmac_absorb, kk_hmac_absorb_range, kk_hmac_final, kk_hmac_wipe}
+use self::random::{kk_random_fill}
+use self::mldsa::{kk_dl_prehash, kk_dl_take, kk_dl_emit}
+
+-- Address types (§4.2).
+pilot KK_S_WOTS_HASH = 0
+pilot KK_S_WOTS_PK = 1
+pilot KK_S_TREE = 2
+pilot KK_S_FORS_TREE = 3
+pilot KK_S_FORS_ROOTS = 4
+pilot KK_S_WOTS_PRF = 5
+pilot KK_S_FORS_PRF = 6
+
+-- The parameter context (one List<int>):
+--   0 family (1 SHA2, 0 SHAKE), 1 n, 2 h, 3 d, 4 h', 5 a, 6 k, 7 m, 8 len
+--   16.. PK.seed, 48.. SK.seed, 80.. PK.root, 112.. SK.prf (n bytes each)
+--   144.. SHA-256 state after the PK.seed block, 152.. SHA-512 state after
+--   the PK.seed block (SHA2 sets), 160.. working hash state.
+pilot KK_S_FAM = 0
+pilot KK_S_N = 1
+pilot KK_S_H = 2
+pilot KK_S_D = 3
+pilot KK_S_HP = 4
+pilot KK_S_A = 5
+pilot KK_S_K = 6
+pilot KK_S_M = 7
+pilot KK_S_LEN = 8
+pilot KK_S_PKS = 16
+pilot KK_S_SKS = 48
+pilot KK_S_PKR = 80
+pilot KK_S_SKP = 112
+pilot KK_S_S256 = 144
+pilot KK_S_S512 = 152
+pilot KK_S_HS = 160
+pilot KK_S_CTX = 168
+
+-- ---------------- Parameter sets (FIPS 205 Table 2) ----------------
+
+-- n, h, d, h', a, k, m of the six shapes (index (ps - 1) / 2).
+task kk_slh_row(ps: int, col: int) -> int {
+    if ps < 1 or ps > 12 { give back 0 }
+    pilot t: List<int> = [
+        16, 63, 7, 9, 12, 14, 30,
+        16, 66, 22, 3, 6, 33, 34,
+        24, 63, 7, 9, 14, 17, 39,
+        24, 66, 22, 3, 8, 33, 42,
+        32, 64, 8, 8, 14, 22, 47,
+        32, 68, 17, 4, 9, 35, 49
+    ]
+    give back t[((ps - 1) / 2) * 7 + col]
+}
+task kk_slhdsa_n(ps: int) -> int { give back kk_slh_row(ps, 0) }
+task kk_slhdsa_pk_bytes(ps: int) -> int { give back 2 * kk_slh_row(ps, 0) }
+task kk_slhdsa_sk_bytes(ps: int) -> int { give back 4 * kk_slh_row(ps, 0) }
+-- (1 + k(1 + a) + h + d len) n, len = 2n + 3 (lg w = 4).
+task kk_slhdsa_sig_bytes(ps: int) -> int {
+    pilot n = kk_slh_row(ps, 0)
+    pilot len = 2 * n + 3
+    give back (1 + kk_slh_row(ps, 5) * (1 + kk_slh_row(ps, 4)) + kk_slh_row(ps, 1) + kk_slh_row(ps, 2) * len) * n
+}
+
+-- A context for parameter set ps with PK.seed, SK.seed and SK.prf from
+-- seeds[so ..] (in that order; SK parts may be absent for verification)
+-- and PK.root from root[ro ..] when ro >= 0.
+task kk_slh_ctx(ps: int, pks: List<int>, po: int, sks: List<int>, so: int, skp: List<int>, spo: int) -> List<int> {
+    pilot c = kk_zeros(KK_S_CTX)
+    pilot n = kk_slh_row(ps, 0)
+    c[KK_S_FAM] = ps & 1
+    c[KK_S_N] = n
+    c[KK_S_H] = kk_slh_row(ps, 1)
+    c[KK_S_D] = kk_slh_row(ps, 2)
+    c[KK_S_HP] = kk_slh_row(ps, 3)
+    c[KK_S_A] = kk_slh_row(ps, 4)
+    c[KK_S_K] = kk_slh_row(ps, 5)
+    c[KK_S_M] = kk_slh_row(ps, 6)
+    c[KK_S_LEN] = 2 * n + 3
+    pilot mut i = 0
+    repeat while i < n {
+        pilot vp = pks[po + i]
+        c[KK_S_PKS + i] = vp
+        if so >= 0 {
+            pilot vs = sks[so + i]
+            c[KK_S_SKS + i] = vs
+        }
+        if spo >= 0 {
+            pilot vq = skp[spo + i]
+            c[KK_S_SKP + i] = vq
+        }
+        i += 1
+    }
+    if c[KK_S_FAM] == 1 {
+        -- SHA-256 and SHA-512 states after PK.seed || toByte(0, 64 - n)
+        -- and PK.seed || toByte(0, 128 - n): every F, H, T and PRF call
+        -- starts from them (§11.2).
+        pilot mut b = ByteBuffer::with_capacity(128)
+        i = 0
+        repeat while i < n {
+            b.write_byte(c[KK_S_PKS + i])
+            i += 1
+        }
+        repeat while b.length() < 64 { b.write_byte(0) }
+        b.seek(0)
+        kk_sha256_iv(c, KK_S_S256)
+        kk_sha256_blocks(c, KK_S_S256, b, 1)
+        repeat while b.length() < 128 { b.write_byte(0) }
+        b.seek(0)
+        kk_sha512_iv(c, KK_S_S512)
+        kk_sha512_blocks(c, KK_S_S512, b, 1)
+        b.release()
+    }
+    give back c
+}
+task kk_slh_set_root(c: List<int>, xs: List<int>, off: int) -> void {
+    pilot n = c[KK_S_N]
+    pilot mut i = 0
+    repeat while i < n {
+        pilot v = xs[off + i]
+        c[KK_S_PKR + i] = v
+        i += 1
+    }
+}
+
+-- ---------------- Addresses (§4.2, §4.3) ----------------
+
+task kk_slh_adrs() -> List<int> { give back kk_zeros(8) }
+task kk_slh_adrs_copy(a: List<int>) -> List<int> {
+    pilot b = kk_zeros(8)
+    pilot mut i = 0
+    repeat while i < 8 {
+        pilot v = a[i]
+        b[i] = v
+        i += 1
+    }
+    give back b
+}
+-- The tree address: a 64-bit pattern t in words 2 (high) and 3 (low).
+task kk_slh_set_tree(a: List<int>, t: int) -> void {
+    a[1] = 0
+    a[2] = kk_lsr(t, 32)
+    a[3] = t & 0xFFFFFFFF
+}
+task kk_slh_set_type(a: List<int>, ty: int) -> void {
+    a[4] = ty
+    a[5] = 0
+    a[6] = 0
+    a[7] = 0
+}
+-- Byte i of the 32-byte ADRS (big-endian words).
+task kk_slh_adrs_byte(a: List<int>, i: int) -> int {
+    pilot w = a[i >> 2]
+    give back (w >> (8 * (3 - (i & 3)))) & 255
+}
+
+-- ---------------- Tweakable hashes (§11) ----------------
+
+-- out[oo .. oo + n) = F, H or T_l of in[io .. io + il) under adrs
+-- (§11.1, §11.2). wide: H or T_l, which use SHA-512 for SHA2 sets with
+-- n > 16 (F and PRF always use SHA-256). ks is a 25-lane scratch list,
+-- bb a scratch ByteBuffer. in and out may be the same range.
+task kk_slh_thash(c: List<int>, ks: List<int>, bb: ByteBuffer, adrs: List<int>, inp: List<int>, io: int, il: int, wide: bool, out: List<int>, oo: int) -> void {
+    pilot n = c[KK_S_N]
+    if il == n {
+        kk_slh_f(c, adrs, inp, io, out, oo, 0, 1, false)
+    } else if il == 2 * n {
+        kk_slh_h(c, adrs, inp, io, out, oo)
+    } else if c[KK_S_FAM] == 0 {
+        kk_slh_thash_shake(c, ks, adrs, inp, io, il, out, oo)
+    } else {
+        kk_slh_thash_sha2(c, bb, adrs, inp, io, il, wide and n > 16, out, oo)
+    }
+}
+
+-- SHAKE256(PK.seed || ADRS || M, 8n). One permutation when the input fits
+-- the 136-byte rate with its padding (F, H, PRF), else the sponge.
+task kk_slh_thash_shake(c: List<int>, ks: List<int>, adrs: List<int>, inp: List<int>, io: int, il: int, out: List<int>, oo: int) -> void {
+    pilot n = c[KK_S_N]
+    pilot total = n + 32 + il
+    if total <= 135 {
+        pilot mut i = 0
+        repeat while i < 25 {
+            ks[i] = 0
+            i += 1
+        }
+        -- n is a multiple of 8: PK.seed, ADRS and M start on lanes.
+        pilot pl = n >> 3
+        i = 0
+        repeat while i < pl {
+            pilot lv = kk_slh_lane(c, KK_S_PKS + 8 * i)
+            ks[i] = lv
+            i += 1
+        }
+        -- ADRS words are big-endian; a lane holds two of them, low first.
+        i = 0
+        repeat while i < 4 {
+            pilot lo = kk_slh_bswap32(adrs[2 * i])
+            pilot hi = kk_slh_bswap32(adrs[2 * i + 1])
+            ks[pl + i] = lo | (hi << 32)
+            i += 1
+        }
+        pilot base = n + 32
+        i = 0
+        repeat while i + 8 <= il {
+            pilot lm = kk_slh_lane(inp, io + i)
+            ks[(base + i) >> 3] = lm
+            i += 8
+        }
+        repeat while i < il {
+            pilot p = base + i
+            pilot bv = ks[p >> 3] ^ (inp[io + i] << ((p & 7) << 3))
+            ks[p >> 3] = bv
+            i += 1
+        }
+        pilot pv = ks[total >> 3] ^ (31 << ((total & 7) << 3))
+        ks[total >> 3] = pv
+        pilot ev = ks[16] ^ (128 << 56)
+        ks[16] = ev
+        kk_keccak_f1600(ks)
+        i = 0
+        repeat while i < n {
+            pilot ob = (ks[i >> 3] >> ((i & 7) << 3)) & 255
+            out[oo + i] = ob
+            i += 1
+        }
+    } else {
+        pilot xof = kk_shake_init(256)
+        kk_sponge_absorb_list(xof, c, KK_S_PKS, n)
+        pilot ab = kk_zeros(32)
+        pilot mut i = 0
+        repeat while i < 32 {
+            pilot v = kk_slh_adrs_byte(adrs, i)
+            ab[i] = v
+            i += 1
+        }
+        kk_sponge_absorb_list(xof, ab, 0, 32)
+        kk_sponge_absorb_list(xof, inp, io, il)
+        pilot t: List<int> = []
+        kk_shake_squeeze_list(xof, n, t)
+        kk_sponge_wipe(xof)
+        i = 0
+        repeat while i < n {
+            pilot v = t[i]
+            out[oo + i] = v
+            i += 1
+        }
+    }
+}
+
+-- Little-endian 64-bit lane from xs[off .. off + 8).
+task kk_slh_lane(xs: List<int>, off: int) -> int {
+    give back xs[off] | (xs[off + 1] << 8) | (xs[off + 2] << 16) | (xs[off + 3] << 24) | (xs[off + 4] << 32) | (xs[off + 5] << 40) | (xs[off + 6] << 48) | (xs[off + 7] << 56)
+}
+task kk_slh_bswap32(w: int) -> int {
+    give back ((w & 255) << 24) | (((w >> 8) & 255) << 16) | (((w >> 16) & 255) << 8) | ((w >> 24) & 255)
+}
+
+-- Trunc_n(SHA-256 or SHA-512(PK.seed || toByte(0, 64 or 128 - n) ||
+-- ADRSc || M)), from the state saved after the first block.
+task kk_slh_thash_sha2(c: List<int>, bb: ByteBuffer, adrs: List<int>, inp: List<int>, io: int, il: int, use512: bool, out: List<int>, oo: int) -> void {
+    pilot n = c[KK_S_N]
+    pilot mut b = bb
+    b.clear()
+    -- ADRSc = ADRS[3] || ADRS[8 : 16] || ADRS[19] || ADRS[20 : 32].
+    b.write_byte(adrs[0] & 255)
+    kk_slh_put32(b, adrs[2])
+    kk_slh_put32(b, adrs[3])
+    b.write_byte(adrs[4] & 255)
+    kk_slh_put32(b, adrs[5])
+    kk_slh_put32(b, adrs[6])
+    kk_slh_put32(b, adrs[7])
+    pilot mut i = 0
+    repeat while i < il {
+        b.write_byte(inp[io + i])
+        i += 1
+    }
+    pilot mut blk = 64
+    if use512 { blk = 128 }
+    pilot bits = (blk + 22 + il) * 8
+    b.write_byte(128)
+    pilot mut tail = 8
+    if use512 { tail = 16 }
+    repeat while (b.length() + tail) % blk != 0 { b.write_byte(0) }
+    if use512 { b.write_int_be(0) }
+    b.write_int_be(bits)
+    b.seek(0)
+    i = 0
+    if use512 {
+        repeat while i < 8 {
+            pilot v = c[KK_S_S512 + i]
+            c[KK_S_HS + i] = v
+            i += 1
+        }
+        kk_sha512_blocks(c, KK_S_HS, b, b.length() / 128)
+        i = 0
+        repeat while i < n {
+            pilot w = c[KK_S_HS + (i >> 3)]
+            pilot ob = (w >> (8 * (7 - (i & 7)))) & 255
+            out[oo + i] = ob
+            i += 1
+        }
+    } else {
+        repeat while i < 8 {
+            pilot v = c[KK_S_S256 + i]
+            c[KK_S_HS + i] = v
+            i += 1
+        }
+        kk_sha256_blocks(c, KK_S_HS, b, b.length() / 64)
+        i = 0
+        repeat while i < n {
+            pilot w = c[KK_S_HS + (i >> 2)]
+            pilot ob = (w >> (8 * (3 - (i & 3)))) & 255
+            out[oo + i] = ob
+            i += 1
+        }
+    }
+}
+-- F, whole in locals (kekkai::slhchain, generated): s chain steps from
+-- hash address i (chain = true), or one F under ADRS as given.
+task kk_slh_f(c: List<int>, adrs: List<int>, inp: List<int>, io: int, out: List<int>, oo: int, i: int, s: int, chain: bool) -> void {
+    pilot n = c[KK_S_N]
+    if c[KK_S_FAM] == 1 {
+        if n == 16 { kk_slh_f256_16(c, KK_S_S256, adrs, inp, io, out, oo, i, s, chain) }
+        else if n == 24 { kk_slh_f256_24(c, KK_S_S256, adrs, inp, io, out, oo, i, s, chain) }
+        else { kk_slh_f256_32(c, KK_S_S256, adrs, inp, io, out, oo, i, s, chain) }
+    } else {
+        if n == 16 { kk_slh_fshake_16(c, KK_S_PKS, adrs, inp, io, out, oo, i, s, chain) }
+        else if n == 24 { kk_slh_fshake_24(c, KK_S_PKS, adrs, inp, io, out, oo, i, s, chain) }
+        else { kk_slh_fshake_32(c, KK_S_PKS, adrs, inp, io, out, oo, i, s, chain) }
+    }
+}
+-- H (two n-byte inputs), whole in locals: SHA-256 for n = 16, SHA-512
+-- for n = 24, 32 (§11.2.2), or SHAKE256 (§11.1).
+task kk_slh_h(c: List<int>, adrs: List<int>, inp: List<int>, io: int, out: List<int>, oo: int) -> void {
+    pilot n = c[KK_S_N]
+    if c[KK_S_FAM] == 1 {
+        if n == 16 { kk_slh_h256_16(c, KK_S_S256, adrs, inp, io, out, oo) }
+        else if n == 24 { kk_slh_h512_24(c, KK_S_S512, adrs, inp, io, out, oo) }
+        else { kk_slh_h512_32(c, KK_S_S512, adrs, inp, io, out, oo) }
+    } else {
+        if n == 16 { kk_slh_hshake_16(c, KK_S_PKS, adrs, inp, io, out, oo) }
+        else if n == 24 { kk_slh_hshake_24(c, KK_S_PKS, adrs, inp, io, out, oo) }
+        else { kk_slh_hshake_32(c, KK_S_PKS, adrs, inp, io, out, oo) }
+    }
+}
+task kk_slh_put32(b: ByteBuffer, w: int) -> void {
+    pilot mut o = b
+    o.write_byte((w >> 24) & 255)
+    o.write_byte((w >> 16) & 255)
+    o.write_byte((w >> 8) & 255)
+    o.write_byte(w & 255)
+}
+
+-- PRF(PK.seed, SK.seed, ADRS) into out[oo ..] (§11: F's shape with SK.seed).
+task kk_slh_prf(c: List<int>, ks: List<int>, bb: ByteBuffer, adrs: List<int>, out: List<int>, oo: int) -> void {
+    kk_slh_thash(c, ks, bb, adrs, c, KK_S_SKS, c[KK_S_N], false, out, oo)
+}
+
+-- ---------------- WOTS+ (§5) ----------------
+
+-- chain (Algorithm 5) in place on v[vo .. vo + n): s steps from index i.
+task kk_slh_chain(c: List<int>, ks: List<int>, bb: ByteBuffer, adrs: List<int>, v: List<int>, vo: int, i: int, s: int) -> void {
+    kk_slh_f(c, adrs, v, vo, v, vo, i, s, true)
+}
+
+-- base_2b (Algorithm 4): out_len digits of b bits from x[xo ..].
+task kk_slh_base_2b(x: List<int>, xo: int, b: int, out_len: int) -> List<int> {
+    pilot out: List<int> = []
+    out.reserve(out_len)
+    pilot mut at = xo
+    pilot mut bits = 0
+    pilot mut total = 0
+    pilot mask = (1 << b) - 1
+    repeat out_len times {
+        repeat while bits < b {
+            total = (total << 8) | x[at]
+            at += 1
+            bits += 8
+        }
+        bits -= b
+        out.push((total >> bits) & mask)
+        total = total & ((1 << bits) - 1)
+    }
+    give back out
+}
+
+-- The len digits signed for message m[mo .. mo + n): base-16 digits and
+-- the checksum (Algorithm 7 lines 1-7).
+task kk_slh_wots_digits(c: List<int>, m: List<int>, mo: int) -> List<int> {
+    pilot n = c[KK_S_N]
+    pilot len1 = 2 * n
+    pilot msg = kk_slh_base_2b(m, mo, 4, len1)
+    pilot mut csum = 0
+    for each d in msg { csum += 15 - d }
+    -- len2 = 3 digits of 4 bits: shift left by (8 - (12 mod 8)) mod 8 = 4.
+    csum = csum << 4
+    pilot cb: List<int> = [(csum >> 8) & 255, csum & 255]
+    pilot tail = kk_slh_base_2b(cb, 0, 4, 3)
+    for each d in tail { msg.push(d) }
+    give back msg
+}
+
+-- wots_pkGen (Algorithm 6): the compressed public key into out[oo ..].
+-- adrs is a WOTS_HASH address with its key pair set.
+task kk_slh_wots_pk(c: List<int>, ks: List<int>, bb: ByteBuffer, adrs: List<int>, out: List<int>, oo: int) -> void {
+    pilot n = c[KK_S_N]
+    pilot len = c[KK_S_LEN]
+    pilot sk_adrs = kk_slh_adrs_copy(adrs)
+    kk_slh_set_type(sk_adrs, KK_S_WOTS_PRF)
+    sk_adrs[5] = adrs[5]
+    pilot tmp = kk_zeros(len * n)
+    pilot mut i = 0
+    repeat while i < len {
+        sk_adrs[6] = i
+        kk_slh_prf(c, ks, bb, sk_adrs, tmp, i * n)
+        adrs[6] = i
+        kk_slh_chain(c, ks, bb, adrs, tmp, i * n, 0, 15)
+        i += 1
+    }
+    pilot pk_adrs = kk_slh_adrs_copy(adrs)
+    kk_slh_set_type(pk_adrs, KK_S_WOTS_PK)
+    pk_adrs[5] = adrs[5]
+    kk_slh_thash(c, ks, bb, pk_adrs, tmp, 0, len * n, true, out, oo)
+    kk_wipe_list(tmp)
+}
+
+-- wots_sign (Algorithm 7): appends len * n bytes to sig.
+task kk_slh_wots_sign(c: List<int>, ks: List<int>, bb: ByteBuffer, m: List<int>, mo: int, adrs: List<int>, sig: List<int>) -> void {
+    pilot n = c[KK_S_N]
+    pilot len = c[KK_S_LEN]
+    pilot msg = kk_slh_wots_digits(c, m, mo)
+    pilot sk_adrs = kk_slh_adrs_copy(adrs)
+    kk_slh_set_type(sk_adrs, KK_S_WOTS_PRF)
+    sk_adrs[5] = adrs[5]
+    pilot v = kk_zeros(n)
+    pilot mut i = 0
+    repeat while i < len {
+        sk_adrs[6] = i
+        kk_slh_prf(c, ks, bb, sk_adrs, v, 0)
+        adrs[6] = i
+        kk_slh_chain(c, ks, bb, adrs, v, 0, 0, msg[i])
+        for each b in v { sig.push(b) }
+        i += 1
+    }
+    kk_wipe_list(v)
+}
+
+-- wots_pkFromSig (Algorithm 8) into out[oo ..].
+task kk_slh_wots_pk_from_sig(c: List<int>, ks: List<int>, bb: ByteBuffer, sig: List<int>, so: int, m: List<int>, mo: int, adrs: List<int>, out: List<int>, oo: int) -> void {
+    pilot n = c[KK_S_N]
+    pilot len = c[KK_S_LEN]
+    pilot msg = kk_slh_wots_digits(c, m, mo)
+    pilot tmp = kk_zeros(len * n)
+    pilot mut i = 0
+    repeat while i < len * n {
+        pilot v = sig[so + i]
+        tmp[i] = v
+        i += 1
+    }
+    i = 0
+    repeat while i < len {
+        adrs[6] = i
+        kk_slh_chain(c, ks, bb, adrs, tmp, i * n, msg[i], 15 - msg[i])
+        i += 1
+    }
+    pilot pk_adrs = kk_slh_adrs_copy(adrs)
+    kk_slh_set_type(pk_adrs, KK_S_WOTS_PK)
+    pk_adrs[5] = adrs[5]
+    kk_slh_thash(c, ks, bb, pk_adrs, tmp, 0, len * n, true, out, oo)
+}
+
+-- ---------------- XMSS (§6) ----------------
+
+-- xmss_node (Algorithm 9): node i at height z into out[oo ..].
+task kk_slh_xmss_node(c: List<int>, ks: List<int>, bb: ByteBuffer, i: int, z: int, adrs: List<int>, out: List<int>, oo: int) -> void {
+    pilot n = c[KK_S_N]
+    if z == 0 {
+        kk_slh_set_type(adrs, KK_S_WOTS_HASH)
+        adrs[5] = i
+        kk_slh_wots_pk(c, ks, bb, adrs, out, oo)
+    } else {
+        pilot two = kk_zeros(2 * n)
+        kk_slh_xmss_node(c, ks, bb, 2 * i, z - 1, adrs, two, 0)
+        kk_slh_xmss_node(c, ks, bb, 2 * i + 1, z - 1, adrs, two, n)
+        kk_slh_set_type(adrs, KK_S_TREE)
+        adrs[6] = z
+        adrs[7] = i
+        kk_slh_thash(c, ks, bb, adrs, two, 0, 2 * n, true, out, oo)
+    }
+}
+
+-- xmss_sign (Algorithm 10): appends the WOTS+ signature and the
+-- authentication path to sig.
+task kk_slh_xmss_sign(c: List<int>, ks: List<int>, bb: ByteBuffer, m: List<int>, mo: int, idx: int, adrs: List<int>, sig: List<int>) -> void {
+    pilot n = c[KK_S_N]
+    pilot hp = c[KK_S_HP]
+    pilot auth = kk_zeros(hp * n)
+    pilot mut j = 0
+    repeat while j < hp {
+        pilot kk = (idx >> j) ^ 1
+        kk_slh_xmss_node(c, ks, bb, kk, j, adrs, auth, j * n)
+        j += 1
+    }
+    kk_slh_set_type(adrs, KK_S_WOTS_HASH)
+    adrs[5] = idx
+    kk_slh_wots_sign(c, ks, bb, m, mo, adrs, sig)
+    for each b in auth { sig.push(b) }
+}
+
+-- xmss_pkFromSig (Algorithm 11): the root into out[oo ..]. The XMSS
+-- signature is sig[so ..] (len * n WOTS+ bytes, then h' * n of path).
+task kk_slh_xmss_pk_from_sig(c: List<int>, ks: List<int>, bb: ByteBuffer, idx: int, sig: List<int>, so: int, m: List<int>, mo: int, adrs: List<int>, out: List<int>, oo: int) -> void {
+    pilot n = c[KK_S_N]
+    pilot hp = c[KK_S_HP]
+    pilot len = c[KK_S_LEN]
+    kk_slh_set_type(adrs, KK_S_WOTS_HASH)
+    adrs[5] = idx
+    pilot two = kk_zeros(2 * n)
+    pilot node = kk_zeros(n)
+    kk_slh_wots_pk_from_sig(c, ks, bb, sig, so, m, mo, adrs, node, 0)
+    kk_slh_set_type(adrs, KK_S_TREE)
+    adrs[7] = idx
+    pilot ao = so + len * n
+    pilot mut k = 0
+    repeat while k < hp {
+        adrs[6] = k + 1
+        pilot mut t = 0
+        if ((idx >> k) & 1) == 0 {
+            adrs[7] = adrs[7] >> 1
+            repeat while t < n {
+                pilot x = node[t]
+                pilot y = sig[ao + k * n + t]
+                two[t] = x
+                two[n + t] = y
+                t += 1
+            }
+        } else {
+            adrs[7] = (adrs[7] - 1) >> 1
+            repeat while t < n {
+                pilot x = node[t]
+                pilot y = sig[ao + k * n + t]
+                two[t] = y
+                two[n + t] = x
+                t += 1
+            }
+        }
+        kk_slh_thash(c, ks, bb, adrs, two, 0, 2 * n, true, node, 0)
+        k += 1
+    }
+    pilot mut t = 0
+    repeat while t < n {
+        pilot v = node[t]
+        out[oo + t] = v
+        t += 1
+    }
+}
+
+-- ---------------- Hypertree (§7) ----------------
+
+-- ht_sign (Algorithm 12): appends SIG_HT for m[mo .. mo + n) to sig.
+task kk_slh_ht_sign(c: List<int>, ks: List<int>, bb: ByteBuffer, m: List<int>, mo: int, idx_tree: int, idx_leaf: int, sig: List<int>) -> void {
+    pilot n = c[KK_S_N]
+    pilot d = c[KK_S_D]
+    pilot hp = c[KK_S_HP]
+    pilot adrs = kk_slh_adrs()
+    kk_slh_set_tree(adrs, idx_tree)
+    pilot start = sig.length()
+    kk_slh_xmss_sign(c, ks, bb, m, mo, idx_leaf, adrs, sig)
+    pilot root = kk_zeros(n)
+    kk_slh_xmss_pk_from_sig(c, ks, bb, idx_leaf, sig, start, m, mo, adrs, root, 0)
+    pilot mut tree = idx_tree
+    pilot leaf_mask = (1 << hp) - 1
+    pilot mut j = 1
+    repeat while j < d {
+        pilot leaf = tree & leaf_mask
+        tree = kk_lsr(tree, hp)
+        adrs[0] = j
+        kk_slh_set_tree(adrs, tree)
+        pilot at = sig.length()
+        kk_slh_xmss_sign(c, ks, bb, root, 0, leaf, adrs, sig)
+        if j < d - 1 {
+            kk_slh_xmss_pk_from_sig(c, ks, bb, leaf, sig, at, root, 0, adrs, root, 0)
+        }
+        j += 1
+    }
+}
+
+-- ht_verify (Algorithm 13): -1 when SIG_HT = sig[so ..] is valid for
+-- m[mo ..] under PK.root, else 0.
+task kk_slh_ht_verify(c: List<int>, ks: List<int>, bb: ByteBuffer, m: List<int>, mo: int, sig: List<int>, so: int, idx_tree: int, idx_leaf: int) -> int {
+    pilot n = c[KK_S_N]
+    pilot d = c[KK_S_D]
+    pilot hp = c[KK_S_HP]
+    pilot len = c[KK_S_LEN]
+    pilot step = (len + hp) * n
+    pilot adrs = kk_slh_adrs()
+    kk_slh_set_tree(adrs, idx_tree)
+    pilot node = kk_zeros(n)
+    kk_slh_xmss_pk_from_sig(c, ks, bb, idx_leaf, sig, so, m, mo, adrs, node, 0)
+    pilot mut tree = idx_tree
+    pilot leaf_mask = (1 << hp) - 1
+    pilot mut j = 1
+    repeat while j < d {
+        pilot leaf = tree & leaf_mask
+        tree = kk_lsr(tree, hp)
+        adrs[0] = j
+        kk_slh_set_tree(adrs, tree)
+        kk_slh_xmss_pk_from_sig(c, ks, bb, leaf, sig, so + j * step, node, 0, adrs, node, 0)
+        j += 1
+    }
+    pilot root = kk_zeros(n)
+    pilot mut i = 0
+    repeat while i < n {
+        pilot v = c[KK_S_PKR + i]
+        root[i] = v
+        i += 1
+    }
+    give back kk_ct_list_eq_mask(node, root, n)
+}
+
+-- ---------------- FORS (§8) ----------------
+
+-- fors_skGen (Algorithm 14) into out[oo ..].
+task kk_slh_fors_sk(c: List<int>, ks: List<int>, bb: ByteBuffer, adrs: List<int>, idx: int, out: List<int>, oo: int) -> void {
+    pilot sk_adrs = kk_slh_adrs_copy(adrs)
+    kk_slh_set_type(sk_adrs, KK_S_FORS_PRF)
+    sk_adrs[5] = adrs[5]
+    sk_adrs[7] = idx
+    kk_slh_prf(c, ks, bb, sk_adrs, out, oo)
+}
+
+-- fors_node (Algorithm 15) into out[oo ..].
+task kk_slh_fors_node(c: List<int>, ks: List<int>, bb: ByteBuffer, i: int, z: int, adrs: List<int>, out: List<int>, oo: int) -> void {
+    pilot n = c[KK_S_N]
+    if z == 0 {
+        pilot sk = kk_zeros(n)
+        kk_slh_fors_sk(c, ks, bb, adrs, i, sk, 0)
+        adrs[6] = 0
+        adrs[7] = i
+        kk_slh_thash(c, ks, bb, adrs, sk, 0, n, false, out, oo)
+        kk_wipe_list(sk)
+    } else {
+        pilot two = kk_zeros(2 * n)
+        kk_slh_fors_node(c, ks, bb, 2 * i, z - 1, adrs, two, 0)
+        kk_slh_fors_node(c, ks, bb, 2 * i + 1, z - 1, adrs, two, n)
+        adrs[6] = z
+        adrs[7] = i
+        kk_slh_thash(c, ks, bb, adrs, two, 0, 2 * n, true, out, oo)
+    }
+}
+
+-- fors_sign (Algorithm 16): appends k (1 + a) n bytes to sig.
+task kk_slh_fors_sign(c: List<int>, ks: List<int>, bb: ByteBuffer, md: List<int>, adrs: List<int>, sig: List<int>) -> void {
+    pilot n = c[KK_S_N]
+    pilot a = c[KK_S_A]
+    pilot k = c[KK_S_K]
+    pilot indices = kk_slh_base_2b(md, 0, a, k)
+    pilot v = kk_zeros(n)
+    pilot mut i = 0
+    repeat while i < k {
+        kk_slh_fors_sk(c, ks, bb, adrs, (i << a) + indices[i], v, 0)
+        for each b in v { sig.push(b) }
+        pilot mut j = 0
+        repeat while j < a {
+            pilot s = (indices[i] >> j) ^ 1
+            kk_slh_fors_node(c, ks, bb, (i << (a - j)) + s, j, adrs, v, 0)
+            for each b in v { sig.push(b) }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+-- fors_pkFromSig (Algorithm 17) into out[oo ..]. SIG_FORS = sig[so ..].
+task kk_slh_fors_pk_from_sig(c: List<int>, ks: List<int>, bb: ByteBuffer, sig: List<int>, so: int, md: List<int>, adrs: List<int>, out: List<int>, oo: int) -> void {
+    pilot n = c[KK_S_N]
+    pilot a = c[KK_S_A]
+    pilot k = c[KK_S_K]
+    pilot indices = kk_slh_base_2b(md, 0, a, k)
+    pilot roots = kk_zeros(k * n)
+    pilot node = kk_zeros(n)
+    pilot two = kk_zeros(2 * n)
+    pilot mut i = 0
+    repeat while i < k {
+        pilot at = so + i * (a + 1) * n
+        adrs[6] = 0
+        adrs[7] = (i << a) + indices[i]
+        kk_slh_thash(c, ks, bb, adrs, sig, at, n, false, node, 0)
+        pilot mut j = 0
+        repeat while j < a {
+            adrs[6] = j + 1
+            pilot ap = at + (j + 1) * n
+            pilot mut t = 0
+            if ((indices[i] >> j) & 1) == 0 {
+                adrs[7] = adrs[7] >> 1
+                repeat while t < n {
+                    pilot x = node[t]
+                    pilot y = sig[ap + t]
+                    two[t] = x
+                    two[n + t] = y
+                    t += 1
+                }
+            } else {
+                adrs[7] = (adrs[7] - 1) >> 1
+                repeat while t < n {
+                    pilot x = node[t]
+                    pilot y = sig[ap + t]
+                    two[t] = y
+                    two[n + t] = x
+                    t += 1
+                }
+            }
+            kk_slh_thash(c, ks, bb, adrs, two, 0, 2 * n, true, node, 0)
+            j += 1
+        }
+        pilot mut t = 0
+        repeat while t < n {
+            pilot v = node[t]
+            roots[i * n + t] = v
+            t += 1
+        }
+        i += 1
+    }
+    pilot pk_adrs = kk_slh_adrs_copy(adrs)
+    kk_slh_set_type(pk_adrs, KK_S_FORS_ROOTS)
+    pk_adrs[5] = adrs[5]
+    kk_slh_thash(c, ks, bb, pk_adrs, roots, 0, k * n, true, out, oo)
+}
+
+-- ---------------- Message hashing (§11) ----------------
+
+-- The bytes of M' = head || ctx || msg || tail into a ByteBuffer-free
+-- absorb: each hash below takes these four parts in order.
+
+-- H_msg(R, PK.seed, PK.root, M') -> m bytes.
+task kk_slh_hmsg(c: List<int>, r: List<int>, head: List<int>, ctx: ByteBuffer, msg: ByteBuffer, tail: List<int>) -> List<int> {
+    pilot n = c[KK_S_N]
+    pilot m = c[KK_S_M]
+    pilot out: List<int> = []
+    if c[KK_S_FAM] == 0 {
+        pilot xof = kk_shake_init(256)
+        kk_sponge_absorb_list(xof, r, 0, n)
+        kk_sponge_absorb_list(xof, c, KK_S_PKS, n)
+        kk_sponge_absorb_list(xof, c, KK_S_PKR, n)
+        kk_sponge_absorb_list(xof, head, 0, head.length())
+        kk_sponge_absorb_range(xof, ctx, 0, ctx.length())
+        kk_sponge_absorb_range(xof, msg, 0, msg.length())
+        kk_sponge_absorb_list(xof, tail, 0, tail.length())
+        kk_shake_squeeze_list(xof, m, out)
+        kk_sponge_wipe(xof)
+        give back out
+    }
+    -- MGF1-SHA-x(R || PK.seed || SHA-x(R || PK.seed || PK.root || M'), m).
+    pilot mut bits = 256
+    if n > 16 { bits = 512 }
+    pilot st = kk_sha2_init(bits)
+    pilot pre = kk_slh_bytes(r, 0, n)
+    kk_slh_list_into(pre, c, KK_S_PKS, n)
+    pilot seedpart = kk_slh_buf(pre)
+    kk_slh_list_into(pre, c, KK_S_PKR, n)
+    kk_slh_list_into(pre, head, 0, head.length())
+    pilot first = kk_slh_buf(pre)
+    kk_sha2_absorb(st, first)
+    kk_sha2_absorb_range(st, ctx, 0, ctx.length())
+    kk_sha2_absorb_range(st, msg, 0, msg.length())
+    pilot tb = kk_slh_buf(tail)
+    kk_sha2_absorb(st, tb)
+    pilot mut inner = ByteBuffer::with_capacity(64)
+    kk_sha2_final(st, inner)
+    -- seed = R || PK.seed || inner
+    pilot mut seed = seedpart
+    seed.seek(0)
+    inner.seek(0)
+    repeat inner.length() times { seed.write_byte(inner.read_byte()) }
+    pilot sl = seed.length()
+    pilot mut ctr = 0
+    repeat while out.length() < m {
+        seed.truncate(sl)
+        seed.write_byte((ctr >> 24) & 255)
+        seed.write_byte((ctr >> 16) & 255)
+        seed.write_byte((ctr >> 8) & 255)
+        seed.write_byte(ctr & 255)
+        pilot s2 = kk_sha2_init(bits)
+        kk_sha2_absorb(s2, seed)
+        pilot mut blk = ByteBuffer::with_capacity(64)
+        kk_sha2_final(s2, blk)
+        blk.seek(0)
+        repeat blk.length() times {
+            pilot v = blk.read_byte()
+            if out.length() < m { out.push(v) }
+        }
+        blk.release()
+        ctr += 1
+    }
+    first.release()
+    tb.release()
+    inner.release()
+    seed.release()
+    give back out
+}
+
+-- PRF_msg(SK.prf, opt_rand, M') -> n bytes.
+task kk_slh_prf_msg(c: List<int>, opt: List<int>, head: List<int>, ctx: ByteBuffer, msg: ByteBuffer, tail: List<int>) -> List<int> {
+    pilot n = c[KK_S_N]
+    pilot out: List<int> = []
+    if c[KK_S_FAM] == 0 {
+        pilot xof = kk_shake_init(256)
+        kk_sponge_absorb_list(xof, c, KK_S_SKP, n)
+        kk_sponge_absorb_list(xof, opt, 0, n)
+        kk_sponge_absorb_list(xof, head, 0, head.length())
+        kk_sponge_absorb_range(xof, ctx, 0, ctx.length())
+        kk_sponge_absorb_range(xof, msg, 0, msg.length())
+        kk_sponge_absorb_list(xof, tail, 0, tail.length())
+        kk_shake_squeeze_list(xof, n, out)
+        kk_sponge_wipe(xof)
+        give back out
+    }
+    -- Trunc_n(HMAC-SHA-x(SK.prf, opt_rand || M')).
+    pilot mut bits = 256
+    if n > 16 { bits = 512 }
+    pilot key = kk_slh_bytes(c, KK_S_SKP, n)
+    pilot kb = kk_slh_buf(key)
+    pilot st = kk_hmac_init(bits, kb)
+    pilot pre = kk_slh_bytes(opt, 0, n)
+    kk_slh_list_into(pre, head, 0, head.length())
+    pilot pb = kk_slh_buf(pre)
+    kk_hmac_absorb(st, pb)
+    kk_hmac_absorb_range(st, ctx, 0, ctx.length())
+    kk_hmac_absorb_range(st, msg, 0, msg.length())
+    pilot tb = kk_slh_buf(tail)
+    kk_hmac_absorb(st, tb)
+    pilot mut tag = ByteBuffer::with_capacity(64)
+    kk_hmac_final(st, tag)
+    tag.seek(0)
+    repeat n times { out.push(tag.read_byte()) }
+    kk_wipe_list(key)
+    kk_wipe_bytes(kb)
+    kb.release()
+    pb.release()
+    tb.release()
+    tag.release()
+    give back out
+}
+
+task kk_slh_bytes(xs: List<int>, off: int, count: int) -> List<int> {
+    pilot out: List<int> = []
+    out.reserve(count)
+    kk_slh_list_into(out, xs, off, count)
+    give back out
+}
+task kk_slh_list_into(dst: List<int>, xs: List<int>, off: int, count: int) -> void {
+    pilot mut i = 0
+    repeat while i < count {
+        dst.push(xs[off + i])
+        i += 1
+    }
+}
+task kk_slh_buf(xs: List<int>) -> ByteBuffer {
+    pilot mut b = ByteBuffer::with_capacity(xs.length() + 64)
+    for each v in xs { b.write_byte(v) }
+    b.seek(0)
+    give back b
+}
+
+-- The big-endian value of xs[off .. off + count) (count <= 8) as a 64-bit
+-- pattern, reduced mod 2^bits.
+task kk_slh_to_int(xs: List<int>, off: int, count: int, bits: int) -> int {
+    pilot mut v = 0
+    pilot mut i = 0
+    repeat while i < count {
+        v = (v << 8) | xs[off + i]
+        i += 1
+    }
+    give back v & kk_lsr(0 - 1, 64 - bits)
+}
+
+-- ---------------- SLH-DSA internal (§9) ----------------
+
+-- slh_keygen_internal (Algorithm 18): appends pk to pk and sk to sk.
+task kk_slh_keygen(ps: int, sks: List<int>, skp: List<int>, pks: List<int>, pk: List<int>, sk: List<int>) -> void {
+    pilot c = kk_slh_ctx(ps, pks, 0, sks, 0, skp, 0)
+    pilot n = c[KK_S_N]
+    pilot ks = kk_zeros(25)
+    pilot mut bb = ByteBuffer::with_capacity(320)
+    pilot adrs = kk_slh_adrs()
+    adrs[0] = c[KK_S_D] - 1
+    pilot root = kk_zeros(n)
+    kk_slh_xmss_node(c, ks, bb, 0, c[KK_S_HP], adrs, root, 0)
+    kk_slh_list_into(sk, sks, 0, n)
+    kk_slh_list_into(sk, skp, 0, n)
+    kk_slh_list_into(sk, pks, 0, n)
+    kk_slh_list_into(sk, root, 0, n)
+    kk_slh_list_into(pk, pks, 0, n)
+    kk_slh_list_into(pk, root, 0, n)
+    kk_wipe_list(c)
+    kk_wipe_list(ks)
+    kk_wipe_bytes(bb)
+    bb.release()
+}
+
+-- The FORS message part and the hypertree indices of a digest
+-- (Algorithm 19 lines 6-10): md is digest[0 : ceil(k a / 8)]; returns
+-- [idx_tree, idx_leaf].
+task kk_slh_split(c: List<int>, digest: List<int>, md: List<int>) -> List<int> {
+    pilot h = c[KK_S_H]
+    pilot hp = c[KK_S_HP]
+    pilot mdb = (c[KK_S_K] * c[KK_S_A] + 7) / 8
+    pilot tb = (h - hp + 7) / 8
+    pilot lb = (hp + 7) / 8
+    kk_slh_list_into(md, digest, 0, mdb)
+    pilot t = kk_slh_to_int(digest, mdb, tb, h - hp)
+    pilot l = kk_slh_to_int(digest, mdb + tb, lb, hp)
+    pilot out: List<int> = [t, l]
+    give back out
+}
+
+-- slh_sign_internal (Algorithm 19) for M' = head || ctx || msg || tail:
+-- appends the signature to sig. sk is the 4n-byte private key, opt the
+-- n-byte opt_rand (addrnd, or PK.seed for the deterministic variant).
+task kk_slh_sign_core(ps: int, sk: List<int>, opt: List<int>, head: List<int>, ctx: ByteBuffer, msg: ByteBuffer, tail: List<int>, sig: List<int>) -> void {
+    pilot n = kk_slh_row(ps, 0)
+    pilot c = kk_slh_ctx(ps, sk, 2 * n, sk, 0, sk, n)
+    kk_slh_set_root(c, sk, 3 * n)
+    pilot ks = kk_zeros(25)
+    pilot mut bb = ByteBuffer::with_capacity(320)
+    pilot r = kk_slh_prf_msg(c, opt, head, ctx, msg, tail)
+    for each b in r { sig.push(b) }
+    pilot digest = kk_slh_hmsg(c, r, head, ctx, msg, tail)
+    pilot md: List<int> = []
+    pilot idx = kk_slh_split(c, digest, md)
+    pilot adrs = kk_slh_adrs()
+    kk_slh_set_tree(adrs, idx[0])
+    kk_slh_set_type(adrs, KK_S_FORS_TREE)
+    adrs[5] = idx[1]
+    pilot fo = sig.length()
+    kk_slh_fors_sign(c, ks, bb, md, adrs, sig)
+    pilot pk_fors = kk_zeros(n)
+    kk_slh_fors_pk_from_sig(c, ks, bb, sig, fo, md, adrs, pk_fors, 0)
+    kk_slh_ht_sign(c, ks, bb, pk_fors, 0, idx[0], idx[1], sig)
+    kk_wipe_list(c)
+    kk_wipe_list(ks)
+    kk_wipe_bytes(bb)
+    bb.release()
+}
+
+-- slh_verify_internal (Algorithm 20).
+task kk_slh_verify_core(ps: int, pk: List<int>, head: List<int>, ctx: ByteBuffer, msg: ByteBuffer, tail: List<int>, sig: List<int>) -> bool {
+    if sig.length() != kk_slhdsa_sig_bytes(ps) { give back false }
+    pilot n = kk_slh_row(ps, 0)
+    pilot c = kk_slh_ctx(ps, pk, 0, pk, 0 - 1, pk, 0 - 1)
+    kk_slh_set_root(c, pk, n)
+    pilot ks = kk_zeros(25)
+    pilot mut bb = ByteBuffer::with_capacity(320)
+    pilot r = kk_slh_bytes(sig, 0, n)
+    pilot digest = kk_slh_hmsg(c, r, head, ctx, msg, tail)
+    pilot md: List<int> = []
+    pilot idx = kk_slh_split(c, digest, md)
+    pilot adrs = kk_slh_adrs()
+    kk_slh_set_tree(adrs, idx[0])
+    kk_slh_set_type(adrs, KK_S_FORS_TREE)
+    adrs[5] = idx[1]
+    pilot pk_fors = kk_zeros(n)
+    kk_slh_fors_pk_from_sig(c, ks, bb, sig, n, md, adrs, pk_fors, 0)
+    pilot ho = (1 + c[KK_S_K] * (1 + c[KK_S_A])) * n
+    pilot ok_mask = kk_slh_ht_verify(c, ks, bb, pk_fors, 0, sig, ho, idx[0], idx[1])
+    bb.release()
+    give back ok_mask != 0
+}
+
+-- ---------------- External API (§10) ----------------
+
+task kk_slh_args_ok(ps: int, key: ByteBuffer, ctx: ByteBuffer, msg: ByteBuffer, out: ByteBuffer) -> bool {
+    if kk_slh_row(ps, 0) == 0 { give back false }
+    if key.status() != 0 or ctx.status() != 0 or msg.status() != 0 or out.status() != 0 { give back false }
+    if ctx.length() > 255 { give back false }
+    if kk_same_buffer(out, key) or kk_same_buffer(out, ctx) or kk_same_buffer(out, msg) { give back false }
+    give back true
+}
+
+task kk_slh_sign_with(ps: int, sk_in: ByteBuffer, head: List<int>, ctx: ByteBuffer, msg: ByteBuffer, tail: List<int>, opt_in: List<int>, deterministic: bool, sig_out: ByteBuffer) -> bool {
+    if not kk_slh_args_ok(ps, sk_in, ctx, msg, sig_out) { give back false }
+    pilot n = kk_slh_row(ps, 0)
+    pilot sk = kk_dl_take(sk_in, 4 * n)
+    if sk.length() != 4 * n { give back false }
+    pilot mut opt = opt_in
+    if deterministic { opt = kk_slh_bytes(sk, 2 * n, n) }
+    if opt.length() != n {
+        kk_wipe_list(sk)
+        give back false
+    }
+    pilot sig: List<int> = []
+    sig.reserve(kk_slhdsa_sig_bytes(ps))
+    kk_slh_sign_core(ps, sk, opt, head, ctx, msg, tail, sig)
+    pilot fine = kk_dl_emit(sig, sig_out)
+    kk_wipe_list(sk)
+    give back fine
+}
+
+task kk_slh_verify_with(ps: int, pk_in: ByteBuffer, head: List<int>, ctx: ByteBuffer, msg: ByteBuffer, tail: List<int>, sig_in: ByteBuffer) -> bool {
+    if not kk_slh_args_ok(ps, pk_in, ctx, msg, sig_in) { give back false }
+    pilot n = kk_slh_row(ps, 0)
+    pilot pk = kk_dl_take(pk_in, 2 * n)
+    if pk.length() != 2 * n { give back false }
+    pilot sig = kk_dl_take(sig_in, kk_slhdsa_sig_bytes(ps))
+    if sig.length() == 0 { give back false }
+    give back kk_slh_verify_core(ps, pk, head, ctx, msg, tail, sig)
+}
+
+task kk_slh_rnd(n: int) -> List<int> {
+    pilot mut b = ByteBuffer::with_capacity(n)
+    pilot out: List<int> = []
+    if kk_random_fill(b, n) {
+        b.seek(0)
+        repeat n times { out.push(b.read_byte()) }
+    }
+    kk_wipe_bytes(b)
+    b.release()
+    give back out
+}
+task kk_slh_head(kind: int, ctx: ByteBuffer) -> List<int> {
+    pilot h: List<int> = [kind, ctx.length()]
+    give back h
+}
+task kk_slh_none() -> List<int> {
+    pilot xs: List<int> = []
+    give back xs
+}
+
+-- slh_keygen (Algorithm 21) from given seeds: SK.seed, SK.prf, PK.seed
+-- (n bytes each).
+task kk_slhdsa_keygen_from_seed(ps: int, sk_seed: ByteBuffer, sk_prf: ByteBuffer, pk_seed: ByteBuffer, pk_out: ByteBuffer, sk_out: ByteBuffer) -> bool {
+    pilot n = kk_slh_row(ps, 0)
+    if n == 0 or pk_out.status() != 0 or sk_out.status() != 0 { give back false }
+    if kk_same_buffer(pk_out, sk_out) or not kk_room_for(sk_out, 4 * n) { give back false }
+    if kk_same_buffer(sk_seed, pk_out) or kk_same_buffer(sk_seed, sk_out) { give back false }
+    if kk_same_buffer(sk_prf, pk_out) or kk_same_buffer(sk_prf, sk_out) { give back false }
+    if kk_same_buffer(pk_seed, pk_out) or kk_same_buffer(pk_seed, sk_out) { give back false }
+    pilot a = kk_dl_take(sk_seed, n)
+    pilot b = kk_dl_take(sk_prf, n)
+    pilot p = kk_dl_take(pk_seed, n)
+    if a.length() != n or b.length() != n or p.length() != n {
+        kk_wipe_list(a)
+        kk_wipe_list(b)
+        give back false
+    }
+    pilot pk: List<int> = []
+    pilot sk: List<int> = []
+    pk.reserve(2 * n)
+    sk.reserve(4 * n)
+    kk_slh_keygen(ps, a, b, p, pk, sk)
+    pilot mut so = sk_out
+    so.reserve(so.length() + sk.length())
+    for each v in sk { so.write_byte(v) }
+    pilot fine = kk_dl_emit(pk, pk_out) and so.status() == 0
+    kk_wipe_list(a)
+    kk_wipe_list(b)
+    kk_wipe_list(sk)
+    give back fine
+}
+
+-- slh_keygen (Algorithm 21) with seeds from the OS.
+task kk_slhdsa_keygen(ps: int, pk_out: ByteBuffer, sk_out: ByteBuffer) -> bool {
+    pilot n = kk_slh_row(ps, 0)
+    if n == 0 { give back false }
+    pilot mut s = ByteBuffer::with_capacity(3 * n)
+    if not kk_random_fill(s, 3 * n) {
+        s.release()
+        give back false
+    }
+    pilot all = kk_dl_take(s, 3 * n)
+    kk_wipe_bytes(s)
+    s.release()
+    -- The seed lists are secret copies too: wipe them once copied.
+    pilot sa = kk_slh_bytes(all, 0, n)
+    pilot mut a = kk_slh_buf(sa)
+    kk_wipe_list(sa)
+    pilot sb = kk_slh_bytes(all, n, n)
+    pilot mut b = kk_slh_buf(sb)
+    kk_wipe_list(sb)
+    pilot p = kk_slh_buf(kk_slh_bytes(all, 2 * n, n))
+    pilot fine = kk_slhdsa_keygen_from_seed(ps, a, b, p, pk_out, sk_out)
+    kk_wipe_list(all)
+    kk_wipe_bytes(a)
+    kk_wipe_bytes(b)
+    a.release()
+    b.release()
+    p.release()
+    give back fine
+}
+
+-- slh_sign (Algorithm 22), hedged: opt_rand from the OS.
+task kk_slhdsa_sign(ps: int, sk: ByteBuffer, msg: ByteBuffer, ctx: ByteBuffer, sig_out: ByteBuffer) -> bool {
+    pilot rnd = kk_slh_rnd(kk_slh_row(ps, 0))
+    if rnd.length() == 0 { give back false }
+    give back kk_slh_sign_with(ps, sk, kk_slh_head(0, ctx), ctx, msg, kk_slh_none(), rnd, false, sig_out)
+}
+-- slh_sign, deterministic variant (opt_rand = PK.seed).
+task kk_slhdsa_sign_deterministic(ps: int, sk: ByteBuffer, msg: ByteBuffer, ctx: ByteBuffer, sig_out: ByteBuffer) -> bool {
+    give back kk_slh_sign_with(ps, sk, kk_slh_head(0, ctx), ctx, msg, kk_slh_none(), kk_slh_none(), true, sig_out)
+}
+-- slh_verify (Algorithm 24).
+task kk_slhdsa_verify(ps: int, pk: ByteBuffer, msg: ByteBuffer, ctx: ByteBuffer, sig: ByteBuffer) -> bool {
+    give back kk_slh_verify_with(ps, pk, kk_slh_head(0, ctx), ctx, msg, kk_slh_none(), sig)
+}
+
+task kk_hashslhdsa_sign_with(ps: int, sk: ByteBuffer, msg: ByteBuffer, ctx: ByteBuffer, ph: int, opt: List<int>, deterministic: bool, sig_out: ByteBuffer) -> bool {
+    if not kk_slh_args_ok(ps, sk, ctx, msg, sig_out) { give back false }
+    pilot tail = kk_dl_prehash(ph, msg)
+    if tail.length() == 0 { give back false }
+    pilot none = ByteBuffer::with_capacity(1)
+    pilot fine = kk_slh_sign_with(ps, sk, kk_slh_head(1, ctx), ctx, none, tail, opt, deterministic, sig_out)
+    none.release()
+    give back fine
+}
+-- hash_slh_sign (Algorithm 23), hedged.
+task kk_hashslhdsa_sign(ps: int, sk: ByteBuffer, msg: ByteBuffer, ctx: ByteBuffer, ph: int, sig_out: ByteBuffer) -> bool {
+    pilot rnd = kk_slh_rnd(kk_slh_row(ps, 0))
+    if rnd.length() == 0 { give back false }
+    give back kk_hashslhdsa_sign_with(ps, sk, msg, ctx, ph, rnd, false, sig_out)
+}
+task kk_hashslhdsa_sign_deterministic(ps: int, sk: ByteBuffer, msg: ByteBuffer, ctx: ByteBuffer, ph: int, sig_out: ByteBuffer) -> bool {
+    give back kk_hashslhdsa_sign_with(ps, sk, msg, ctx, ph, kk_slh_none(), true, sig_out)
+}
+-- hash_slh_verify (Algorithm 25).
+task kk_hashslhdsa_verify(ps: int, pk: ByteBuffer, msg: ByteBuffer, ctx: ByteBuffer, ph: int, sig: ByteBuffer) -> bool {
+    if kk_slh_row(ps, 0) == 0 or msg.status() != 0 { give back false }
+    pilot tail = kk_dl_prehash(ph, msg)
+    if tail.length() == 0 { give back false }
+    pilot none = ByteBuffer::with_capacity(1)
+    pilot fine = kk_slh_verify_with(ps, pk, kk_slh_head(1, ctx), ctx, none, tail, sig)
+    none.release()
+    give back fine
+}
+
+-- ---------------- Test interfaces (fixed randomness) ----------------
+-- For the vector tests and differentials only: opt_rand comes from the
+-- caller. A real signer uses kk_slhdsa_sign / kk_hashslhdsa_sign.
+
+task kk_slhdsa_sign_derand(ps: int, sk: ByteBuffer, msg: ByteBuffer, ctx: ByteBuffer, rnd_in: ByteBuffer, sig_out: ByteBuffer) -> bool {
+    pilot rnd = kk_dl_take(rnd_in, kk_slh_row(ps, 0))
+    give back kk_slh_sign_with(ps, sk, kk_slh_head(0, ctx), ctx, msg, kk_slh_none(), rnd, false, sig_out)
+}
+task kk_hashslhdsa_sign_derand(ps: int, sk: ByteBuffer, msg: ByteBuffer, ctx: ByteBuffer, ph: int, rnd_in: ByteBuffer, sig_out: ByteBuffer) -> bool {
+    pilot rnd = kk_dl_take(rnd_in, kk_slh_row(ps, 0))
+    give back kk_hashslhdsa_sign_with(ps, sk, msg, ctx, ph, rnd, false, sig_out)
+}
+-- slh_sign_internal / slh_verify_internal on a given M.
+task kk_slhdsa_sign_internal_derand(ps: int, sk: ByteBuffer, m: ByteBuffer, rnd_in: ByteBuffer, sig_out: ByteBuffer) -> bool {
+    pilot rnd = kk_dl_take(rnd_in, kk_slh_row(ps, 0))
+    pilot none = ByteBuffer::with_capacity(1)
+    pilot fine = kk_slh_sign_with(ps, sk, kk_slh_none(), none, m, kk_slh_none(), rnd, false, sig_out)
+    none.release()
+    give back fine
+}
+task kk_slhdsa_verify_internal(ps: int, pk: ByteBuffer, m: ByteBuffer, sig: ByteBuffer) -> bool {
+    pilot none = ByteBuffer::with_capacity(1)
+    pilot fine = kk_slh_verify_with(ps, pk, kk_slh_none(), none, m, kk_slh_none(), sig)
+    none.release()
+    give back fine
+}

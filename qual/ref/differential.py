@@ -938,6 +938,102 @@ def mldsa(args):
     return run_kekkai(args, "tests/mldsa_test.fk", "KEKKAI_MLDSA_FILE", rows, "mldsa", report)
 
 
+# SLH-DSA pre-hashes by the last byte of their OID (FIPS 205 §10.2.2),
+# Kekkai's ph codes: name for hashlib.new and output length (XOFs only).
+SLH_PH = {1: ("sha256", None), 2: ("sha384", None), 3: ("sha512", None), 4: ("sha224", None),
+          5: ("sha512_224", None), 6: ("sha512_256", None), 7: ("sha3_224", None),
+          8: ("sha3_256", None), 9: ("sha3_384", None), 10: ("sha3_512", None),
+          11: ("shake_128", 32), 12: ("shake_256", 64)}
+# Kekkai's parameter set numbers (odd SHA2, even SHAKE) to slh-dsa's names.
+SLH_NAMES = {1: "sha2_128s", 2: "shake_128s", 3: "sha2_128f", 4: "shake_128f",
+             5: "sha2_192s", 6: "shake_192s", 7: "sha2_192f", 8: "shake_192f",
+             9: "sha2_256s", 10: "shake_256s", 11: "sha2_256f", 12: "shake_256f"}
+
+
+def slhdsa(args):
+    """Against slh-dsa (colinxu2020, FIPS 205; its low-level sign/verify on
+    an M' built here from FIPS 205 Algorithms 22-23, and its own pure
+    interface as a check on that M'). Keys from seeds, deterministic pure,
+    HashSLH-DSA (all twelve pre-hashes) and internal signatures matched byte
+    for byte; reference signatures verified and one-bit changes refused.
+    The small ("s") sets come up one case in six, pure only (seconds each)."""
+    try:
+        import slhdsa as slh
+        from slhdsa.lowlevel import slhdsa as ll
+        from slhdsa.lowlevel.xmss import XMSS
+        from slhdsa.lowlevel.addresses import Address
+    except ImportError:
+        sys.exit("not testable: slh-dsa (pip install slh-dsa) is needed")
+    seed = args.seed if args.seed is not None else random.SystemRandom().randrange(2**32)
+    rng = random.Random(seed)
+    f = lambda b: b.hex() or "-"
+
+    def rb(n):
+        return bytes(rng.getrandbits(8) for _ in range(n))
+
+    def prehash(ph, msg):
+        name, out = SLH_PH[ph]
+        h = hashlib.new(name, msg)
+        digest = h.digest(out) if out else h.digest()
+        return bytes([6, 9, 96, 134, 72, 1, 101, 3, 4, 2, ph]) + digest
+
+    rows, bad = [], []
+    for _ in range(args.cases):
+        small = rng.randrange(6) == 0
+        ps = rng.choice((1, 2, 5, 6, 9, 10) if small else (3, 4, 7, 8, 11, 12))
+        par = getattr(slh, SLH_NAMES[ps])
+        n = par.n
+        a, b, p = rb(n), rb(n), rb(n)
+        root = XMSS(par).node(a, 0, par.h_m, p, Address(par.d - 1, 0))
+        key, sk, pk, pk_t = (a, b, p, root), a + b + p + root, p + root, (p, root)
+        msg = rb(rng.choice((0, 1, 32, rng.randint(0, 300))))
+        ctx = rb(rng.choice((0, 0, 1, 32, 255, rng.randint(0, 64))))
+        problems = []
+        pure = ll.sign(bytes([0, len(ctx)]) + ctx + msg, key, par)
+        if slh.SecretKey(key, par).sign_pure(msg, False, ctx) != pure:
+            problems.append("slh-dsa's pure interface disagrees with M' built from FIPS 205")
+        if not ll.verify(bytes([0, len(ctx)]) + ctx + msg, pure, pk_t, par):
+            problems.append("slh-dsa refuses its own signature")
+        flip = rng.randrange(8 * (len(pure) + len(msg)))
+        bad_sig, bad_msg = bytearray(pure), bytearray(msg)
+        if flip < 8 * len(pure):
+            bad_sig[flip >> 3] ^= 1 << (flip & 7)
+        else:
+            flip -= 8 * len(pure)
+            bad_msg[flip >> 3] ^= 1 << (flip & 7)
+        bad_sig, bad_msg = bytes(bad_sig), bytes(bad_msg)
+        if ll.verify(bytes([0, len(ctx)]) + ctx + bad_msg, bad_sig, pk_t, par):
+            problems.append("slh-dsa accepts a changed signature")
+        extra = []
+        if not small:
+            ph = rng.choice(sorted(SLH_PH))
+            hsig = ll.sign(bytes([1, len(ctx)]) + ctx + prehash(ph, msg), key, par)
+            m = rb(rng.choice((0, 1, 64, rng.randint(0, 200))))
+            isig = ll.sign(m, key, par)
+            extra = [f"sign {ps} hash {ph} - {sk.hex()} {f(msg)} {f(ctx)} {hsig.hex()}",
+                     f"verify {ps} hash {ph} {pk.hex()} {f(msg)} {f(ctx)} {hsig.hex()} 1",
+                     f"sign {ps} internal 0 - {sk.hex()} {f(m)} - {isig.hex()}",
+                     f"verify {ps} internal 0 {pk.hex()} {f(m)} - {isig.hex()} 1"]
+        if problems:
+            bad.append({"set": ps, "seeds": [a.hex(), b.hex(), p.hex()], "msg": f(msg),
+                        "ctx": f(ctx), "problems": problems})
+            continue
+        rows.append(f"keygen {ps} {a.hex()} {b.hex()} {p.hex()} {sk.hex()} {pk.hex()}")
+        rows.append(f"sign {ps} pure 0 - {sk.hex()} {f(msg)} {f(ctx)} {pure.hex()}")
+        rows.append(f"verify {ps} pure 0 {pk.hex()} {f(msg)} {f(ctx)} {pure.hex()} 1")
+        rows.append(f"verify {ps} pure 0 {pk.hex()} {f(bad_msg)} {f(ctx)} {bad_sig.hex()} 0")
+        rows.extend(extra)
+    report = {"seed": seed, "cases": len(rows), "reference_disagreements": bad,
+              "backend": args.backend, "opt": args.opt}
+    if bad:
+        path = keep_failure("slhdsa-reference-disagreements", json.dumps(bad, indent=2) + "\n", ".json")
+        report["reference_disagreements"] = f"{len(bad)} cases, kept in {path}"
+        report["disagreements_kept"] = str(path)
+        print(json.dumps(report, indent=2))
+        sys.exit("the references disagree: investigate against FIPS 205 before anything else")
+    return run_kekkai(args, "tests/slhdsa_test.fk", "KEKKAI_SLHDSA_FILE", rows, "slhdsa", report)
+
+
 def positive_int(text):
     """--cases: a run with no cases would compare nothing and still pass."""
     n = int(text)
@@ -990,7 +1086,8 @@ def main():
                           ("ecdh", 400, "P-256/P-384 ECDH against pyca + PyCryptodome"),
                           ("ecdsa", 400, "P-256/P-384 ECDSA against pyca + PyCryptodome"),
                           ("rsa", 200, "RSA-PSS verification against pyca + PyCryptodome"),
-                          ("mldsa", 120, "ML-DSA against pyca + dilithium-py")):
+                          ("mldsa", 120, "ML-DSA against pyca + dilithium-py"),
+                          ("slhdsa", 30, "SLH-DSA against slh-dsa")):
         c = sub.add_parser(name, help=what)
         c.add_argument("--freak", required=True)
         c.add_argument("--cases", type=positive_int, default=n)
@@ -1010,6 +1107,8 @@ def main():
         return rsa(args)
     if args.mode == "mldsa":
         return mldsa(args)
+    if args.mode == "slhdsa":
+        return slhdsa(args)
     if args.mode == "argon2":
         return argon2(args)
     if args.mode == "aead":

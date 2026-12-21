@@ -95,6 +95,11 @@ BRANCH_FREE = {
     "mldsa": ("mldsa", tuple(f"kk_dl_{h}" for h in (
         "mont", "reduce", "caddq", "freeze", "center", "decompose",
         "lowbits", "make_hint"))),
+    # SLH-DSA's H for the SHA2 sets: one SHA-256 or SHA-512 block, generated
+    # straight-line (tools/gen_slh.py). F and the WOTS+ chains loop on the
+    # public chain counters and the SHAKE functions on Keccak's round
+    # counter around the same kind of circuit, so they aren't listed.
+    "slhchain": ("slhdsa", ("kk_slh_h256_16", "kk_slh_h512_24", "kk_slh_h512_32")),
 }
 # An x86 conditional jump: mnemonic and target address.
 X86_JCC = re.compile(r"^\s*[0-9a-f]+:\s+(j(?!mp\b)[a-z]+)\s+([0-9a-f]+)\b")
